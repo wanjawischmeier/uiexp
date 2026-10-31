@@ -1,3 +1,4 @@
 - [x] Request sudo for fifo etc as needed
 - [ ] Implement flex layout
 - [ ] Add lag spike button (with hit test client side)
+- [ ] Multi-Client? (window system)
