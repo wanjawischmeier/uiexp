@@ -1,3 +1,4 @@
+mod elevate;
 mod gfx;
 mod ipc;
 mod rt;
@@ -360,8 +361,9 @@ impl ApplicationHandler for App {
     }
 }
 
-fn parse_rt_args() -> rt::RtConfig {
+fn parse_rt_args() -> (rt::RtConfig, elevate::Method) {
     let mut cfg = rt::RtConfig { fifo: true, mlock: true, prio: 20 };
+    let mut method = elevate::Method::Auto;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -377,8 +379,14 @@ fn parse_rt_args() -> rt::RtConfig {
                     std::process::exit(2);
                 });
             }
+            "--elevate" => {
+                method = args.next().and_then(|v| elevate::Method::parse(&v)).unwrap_or_else(|| {
+                    eprintln!("--elevate needs one of: auto, pkexec, sudo, none");
+                    std::process::exit(2);
+                });
+            }
             "-h" | "--help" => {
-                println!("usage: renderd [--no-rt] [--no-fifo] [--no-mlock] [--rt-prio N]\n\nenv: RUST_LOG, RENDERD_SOCKET, RENDERD_PRESENT=fifo|mailbox|immediate");
+                println!("usage: renderd [--no-rt] [--no-fifo] [--no-mlock] [--rt-prio N] [--elevate auto|pkexec|sudo|none]\n\nenv: RUST_LOG, RENDERD_SOCKET, RENDERD_PRESENT=fifo|mailbox|immediate");
                 std::process::exit(0);
             }
             other => {
@@ -387,20 +395,26 @@ fn parse_rt_args() -> rt::RtConfig {
             }
         }
     }
-    cfg
+    (cfg, method)
 }
 
 fn main() {
+    // Helper mode (runs as root via pkexec/sudo): must come before anything else.
+    if let Some(code) = elevate::maybe_run_helper() {
+        std::process::exit(code);
+    }
+
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,renderd=debug,proto=debug"))
         .format_timestamp_micros()
         .init();
 
-    let cfg = parse_rt_args();
+    let (cfg, elevate_method) = parse_rt_args();
     info!("renderd starting, pid {}", std::process::id());
     for var in ["XDG_SESSION_TYPE", "WAYLAND_DISPLAY", "DISPLAY", "XDG_RUNTIME_DIR"] {
         info!("env {var}={}", std::env::var(var).unwrap_or_else(|_| "<unset>".into()));
     }
 
+    elevate::request_limits(elevate_method, &cfg);
     rt::apply(&cfg);
 
     unsafe {
