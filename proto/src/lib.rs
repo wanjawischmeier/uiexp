@@ -36,7 +36,8 @@ pub const VERSION: u32 = 1;
 pub const MAX_RECTS: usize = 4096;
 pub const HEADER_SIZE: usize = size_of::<Header>();
 pub const SNAP_OFFSET: usize = HEADER_SIZE + MAX_RECTS * size_of::<Rect>();
-pub const REGION_SIZE: usize = SNAP_OFFSET + size_of::<scene::SceneSnapshot>();
+pub const EVENT_OFFSET: usize = SNAP_OFFSET + size_of::<scene::SceneSnapshot>();
+pub const REGION_SIZE: usize = EVENT_OFFSET + size_of::<BehaviorEnded>();
 const MAX_READ_TRIES: u32 = 16;
 
 // ---------------------------------------------------------------------------------------
@@ -78,11 +79,21 @@ pub struct Header {
     pub snap_seq: AtomicU64,
     pub snap_generation: AtomicU64,
     pub snap_commit_ns: AtomicU64,
-    pub _reserved: [u8; 24],
+    pub ended_seq: AtomicU64,
+    pub ended_id: AtomicU32,
+    pub _reserved: [u8; 12],
 }
 
 const _: () = assert!(size_of::<Header>() == 128);
 const _: () = assert!(size_of::<Rect>() == 32);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct EndedValue { pub node: u32, pub prop: u8, pub _pad: [u8; 3], pub value: f32 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct BehaviorEnded { pub seq: u64, pub id: u32, pub n_values: u32, pub values: [EndedValue; 8] }
 
 impl Header {
     fn new() -> Header {
@@ -106,7 +117,9 @@ impl Header {
             snap_seq: AtomicU64::new(0),
             snap_generation: AtomicU64::new(0),
             snap_commit_ns: AtomicU64::new(0),
-            _reserved: [0; 24],
+            ended_seq: AtomicU64::new(0),
+            ended_id: AtomicU32::new(0),
+            _reserved: [0; 12],
         }
     }
 }
@@ -295,6 +308,34 @@ impl Shm {
     pub fn window(&self) -> (u32, u32) {
         let hd = self.header();
         (hd.win_w.load(Ordering::Relaxed), hd.win_h.load(Ordering::Relaxed))
+    }
+
+    /// Publish the latest behavior completion for the client to observe and acknowledge.
+    pub fn publish_behavior_ended(&self, seq: u64, id: u32, values: &[(program::NodeId, u8, f32)]) {
+        let h = self.header();
+        let mut event = BehaviorEnded::zeroed();
+        event.seq = seq;
+        event.id = id;
+        event.n_values = values.len().min(event.values.len()) as u32;
+        for (i, (node, prop, value)) in values.iter().take(event.values.len()).enumerate() {
+            event.values[i] = EndedValue { node: *node, prop: *prop, _pad: [0; 3], value: *value };
+        }
+        let words: &[u64] = bytemuck::cast_slice(bytemuck::bytes_of(&event));
+        let dst = unsafe { self.base.add(EVENT_OFFSET) as *mut u64 };
+        for (i, word) in words.iter().enumerate() { unsafe { ptr::write_volatile(dst.add(i), *word) }; }
+        h.ended_id.store(id, Ordering::Relaxed);
+        h.ended_seq.store(seq, Ordering::Release);
+    }
+
+    pub fn behavior_ended(&self) -> Option<BehaviorEnded> {
+        let h = self.header();
+        let seq = h.ended_seq.load(Ordering::Acquire);
+        if seq == 0 { return None; }
+        let src = unsafe { self.base.add(EVENT_OFFSET) as *const u64 };
+        let mut event = BehaviorEnded::zeroed();
+        let dst: &mut [u64] = bytemuck::cast_slice_mut(bytemuck::bytes_of_mut(&mut event));
+        for (i, word) in dst.iter_mut().enumerate() { *word = unsafe { ptr::read_volatile(src.add(i)) }; }
+        (event.seq == seq).then_some(event)
     }
 
     pub fn set_mouse(&self, x: f32, y: f32, buttons: u32) {

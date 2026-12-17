@@ -15,6 +15,7 @@ use std::ops::{Add, Div, Mul, Neg, Sub};
 
 pub use proto::program::{NodeId, Prop, Reject, RectField, NO_NODE};
 pub use proto::scene::{Cut, Len};
+pub use proto::BehaviorEnded;
 
 // ---------------------------------------------------------------------------------------
 // Errors

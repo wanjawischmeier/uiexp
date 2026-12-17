@@ -1,0 +1,49 @@
+//! Latest-wins background full-scene layout and draw-list construction.
+
+use crate::layout::{abs_rect, full_layout, Overrides, Solved};
+use proto::{scene::{SceneIndex, SceneSnapshot}, Rect};
+use std::{sync::mpsc::{self, Receiver, Sender}, thread, time::Duration};
+
+pub struct LayoutResult {
+    pub version: u64,
+    pub rects: Vec<Rect>,
+    pub solved: Solved,
+}
+
+pub struct LayoutWorker {
+    tx: Sender<(u64, Box<SceneSnapshot>, (f32, f32), Overrides)>,
+    rx: Receiver<Result<LayoutResult, String>>,
+}
+
+impl LayoutWorker {
+    pub fn new() -> Self {
+        let (tx, jobs) = mpsc::channel::<(u64, Box<SceneSnapshot>, (f32, f32), Overrides)>();
+        let (done, rx) = mpsc::channel();
+        thread::Builder::new().name("layout-worker".into()).spawn(move || {
+            let delay = std::env::var("RENDERD_LAYOUT_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            while let Ok((mut version, mut snap, mut size, mut overrides)) = jobs.recv() {
+                // Drain queued work before starting: only the newest scene is useful.
+                while let Ok(job) = jobs.try_recv() { (version, snap, size, overrides) = job; }
+                if delay != 0 { thread::sleep(Duration::from_millis(delay)); }
+                let result = (|| {
+                    let idx = SceneIndex::build(&snap).map_err(|e| format!("invalid scene: {e:?}"))?;
+                    let solved = full_layout(&snap, &idx, &overrides, size).map_err(|e| format!("layout failed: {e:?}"))?;
+                    let mut rects = Vec::with_capacity(idx.n);
+                    for (i, node) in snap.nodes().iter().enumerate() {
+                        let r = abs_rect(&idx, &solved, i);
+                        rects.push(Rect { x: r.x, y: r.y, w: r.w, h: r.h, color: node.color });
+                    }
+                    Ok(LayoutResult { version, rects, solved })
+                })();
+                if done.send(result).is_err() { break; }
+            }
+        }).expect("spawn layout worker");
+        Self { tx, rx }
+    }
+
+    pub fn submit(&self, version: u64, snap: Box<SceneSnapshot>, size: (f32, f32), overrides: Overrides) {
+        let _ = self.tx.send((version, snap, size, overrides));
+    }
+
+    pub fn try_result(&self) -> Option<Result<LayoutResult, String>> { self.rx.try_recv().ok() }
+}
