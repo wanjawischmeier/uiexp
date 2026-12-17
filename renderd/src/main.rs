@@ -2,6 +2,8 @@ mod elevate;
 mod gfx;
 mod ipc;
 mod rt;
+mod gesture;
+mod layout;
 
 use gfx::Gfx;
 use ipc::IpcEvent;

@@ -1,0 +1,673 @@
+//! Scene snapshot: node tree + behaviors, published by the app through a second seqlock.
+//! Everything is fixed-size `Pod`, so it lives directly in shared memory. The daemon treats
+//! it as untrusted: `SceneIndex::build` validates the tree, `resolve_behavior` the programs.
+
+use crate::program::{self, NodeId, Reject, WireProgram, NO_NODE};
+use crate::{now_ns, ReadOutcome, Shm, SNAP_OFFSET};
+use bytemuck::{Pod, Zeroable};
+use std::collections::{HashMap, HashSet};
+use std::ptr;
+use std::sync::atomic::{fence, Ordering};
+
+pub const MAX_NODES: usize = 1024;
+pub const MAX_BEHAVIORS: usize = 8;
+pub const MAX_CUTS: usize = 16;
+pub const MAX_DEPTH: usize = 64;
+pub const MAX_LEASE_NODES: usize = 500; // rough guess
+
+// ---------------------------------------------------------------------------------------
+// Wire types
+// ---------------------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct Len {
+    pub kind: u32, // 0 auto, 1 px, 2 percent (0..1)
+    pub value: f32,
+}
+impl Len {
+    pub const AUTO: Len = Len { kind: 0, value: 0.0 };
+    pub fn px(v: f32) -> Len {
+        Len { kind: 1, value: v }
+    }
+    pub fn percent(v: f32) -> Len {
+        Len { kind: 2, value: v }
+    }
+}
+
+pub const NODE_KIND_BOX: u8 = 0; // other kinds (text, input, surface) are reserved: rejected
+pub const FLAG_HIT: u32 = 1; // node takes part in hit-testing
+pub const DIR_ROW: u8 = 0;
+pub const DIR_COLUMN: u8 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct WireNode {
+    pub id: NodeId,     // app-assigned, unique, stable across commits
+    pub parent: NodeId, // NO_NODE for the single root; array order = sibling order
+    pub flags: u32,
+    pub kind: u8,
+    pub direction: u8,   // DIR_*
+    pub wrap: u8,        // 0 nowrap, 1 wrap
+    pub align_items: u8, // 0 stretch, 1 start, 2 center, 3 end
+    pub justify: u8,     // 0 start, 1 center, 2 end, 3 space-between
+    pub _pad: [u8; 3],
+    pub width: Len,
+    pub height: Len,
+    pub flex_basis: Len,
+    pub flex_grow: f32,
+    pub flex_shrink: f32,
+    pub gap: f32,
+    pub padding: [f32; 4], // l, t, r, b
+    pub color: [f32; 4],   // fill; alpha 0 = nothing drawn
+}
+impl WireNode {
+    pub fn new(id: NodeId, parent: NodeId) -> WireNode {
+        WireNode {
+            id,
+            parent,
+            flags: 0,
+            kind: NODE_KIND_BOX,
+            direction: DIR_ROW,
+            wrap: 0,
+            align_items: 0,
+            justify: 0,
+            _pad: [0; 3],
+            width: Len::AUTO,
+            height: Len::AUTO,
+            flex_basis: Len::AUTO,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            gap: 0.0,
+            padding: [0.0; 4],
+            color: [0.0; 4],
+        }
+    }
+}
+
+pub const CUT_NODE: u32 = 0;
+pub const CUT_CHILDREN_OF: u32 = 1;
+pub const END_KEEP: u8 = 0;
+pub const END_REVERT: u8 = 1;
+pub const END_RELAYOUT_AND_RELEASE: u8 = 2;
+pub const KEY_NONE: u8 = 0;
+pub const KEY_ESCAPE: u8 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct WireCut {
+    pub kind: u32, // CUT_*
+    pub node: NodeId,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct WireBehavior {
+    pub id: u32,
+    pub trigger_node: NodeId, // pointer-down on this node starts the gesture
+    pub button: u8,           // 0 left, 1 right, 2 middle
+    pub on_end: u8,           // END_*
+    pub cancel_key: u8,       // KEY_*
+    pub _pad: u8,
+    pub slop_px: f32,
+    pub scope_root: NodeId, // layout boundary; NO_NODE = not layout-driving (rejected for now)
+    pub n_cuts: u32,
+    pub cuts: [WireCut; MAX_CUTS],
+    pub program: WireProgram,
+}
+impl WireBehavior {
+    pub fn new(id: u32, trigger_node: NodeId, program: WireProgram) -> WireBehavior {
+        let mut b: WireBehavior = Zeroable::zeroed();
+        b.id = id;
+        b.trigger_node = trigger_node;
+        b.scope_root = NO_NODE;
+        b.program = program;
+        b
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct SceneSnapshot {
+    pub ack_seq: u64, // last BehaviorEnded seq the app has processed
+    pub n_nodes: u32,
+    pub n_behaviors: u32,
+    pub nodes: [WireNode; MAX_NODES],
+    pub behaviors: [WireBehavior; MAX_BEHAVIORS],
+}
+impl SceneSnapshot {
+    pub fn boxed() -> Box<SceneSnapshot> {
+        Box::new(Zeroable::zeroed())
+    }
+    pub fn nodes(&self) -> &[WireNode] {
+        &self.nodes[..(self.n_nodes as usize).min(MAX_NODES)]
+    }
+    pub fn behaviors(&self) -> &[WireBehavior] {
+        &self.behaviors[..(self.n_behaviors as usize).min(MAX_BEHAVIORS)]
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Seqlock publish / read (same scheme as the rect path, second sequence counter)
+// ---------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SnapMeta {
+    pub generation: u64,
+    pub commit_ns: u64,
+}
+
+impl Shm {
+    fn snap_ptr(&self) -> *mut u64 {
+        unsafe { self.base.add(SNAP_OFFSET) as *mut u64 }
+    }
+
+    /// App side. Wait-free, single writer. Returns the new generation.
+    pub fn commit_snapshot(&self, snap: &SceneSnapshot) -> u64 {
+        let h = self.header();
+        let seq = h.snap_seq.load(Ordering::Relaxed) & !1;
+        h.snap_seq.store(seq.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+
+        let words: &[u64] = bytemuck::cast_slice(bytemuck::bytes_of(snap));
+        let dst = self.snap_ptr();
+        for (i, w) in words.iter().enumerate() {
+            unsafe { ptr::write_volatile(dst.add(i), *w) };
+        }
+        let generation = h.snap_generation.load(Ordering::Relaxed) + 1;
+        h.snap_generation.store(generation, Ordering::Relaxed);
+        h.snap_commit_ns.store(now_ns(), Ordering::Relaxed);
+
+        h.snap_seq.store(seq.wrapping_add(2), Ordering::Release);
+        generation
+    }
+
+    /// Daemon side. Never blocks; gives up after a bounded number of retries.
+    pub fn read_snapshot(&self, last_gen: u64, out: &mut SceneSnapshot, meta: &mut SnapMeta) -> (ReadOutcome, u32) {
+        let h = self.header();
+        let mut retries = 0;
+        for _ in 0..crate::MAX_READ_TRIES {
+            let s1 = h.snap_seq.load(Ordering::Acquire);
+            if s1 & 1 == 1 {
+                retries += 1;
+                std::hint::spin_loop();
+                continue;
+            }
+            let generation = h.snap_generation.load(Ordering::Relaxed);
+            if generation == last_gen {
+                return (ReadOutcome::Unchanged, retries);
+            }
+            let commit_ns = h.snap_commit_ns.load(Ordering::Relaxed);
+
+            let dst: &mut [u64] = bytemuck::cast_slice_mut(bytemuck::bytes_of_mut(out));
+            let src = self.snap_ptr() as *const u64;
+            for (i, w) in dst.iter_mut().enumerate() {
+                *w = unsafe { ptr::read_volatile(src.add(i)) };
+            }
+
+            fence(Ordering::Acquire);
+            if h.snap_seq.load(Ordering::Relaxed) == s1 {
+                meta.generation = generation;
+                meta.commit_ns = commit_ns;
+                return (ReadOutcome::Updated, retries);
+            }
+            retries += 1;
+        }
+        (ReadOutcome::Torn, retries)
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Tree index and validation
+// ---------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapReject {
+    TooManyNodes,
+    NoRoot,
+    MultipleRoots,
+    ReservedId,
+    DuplicateId(NodeId),
+    MissingParent(NodeId),
+    ReservedKind(NodeId),
+    Disconnected, // cycle or unreachable node
+    TooDeep,
+}
+
+pub struct SceneIndex {
+    pub n: usize,
+    pub root: usize,
+    pub index_of: HashMap<NodeId, usize>,
+    pub parent: Vec<Option<usize>>,
+    pub children: Vec<Vec<usize>>, // in document order
+    pub preorder: Vec<usize>,
+    pub depth: Vec<u16>,
+    pub subtree_size: Vec<u32>,
+}
+
+impl SceneIndex {
+    pub fn build(snap: &SceneSnapshot) -> Result<SceneIndex, SnapReject> {
+        if snap.n_nodes as usize > MAX_NODES {
+            return Err(SnapReject::TooManyNodes);
+        }
+        let nodes = snap.nodes();
+        let n = nodes.len();
+        if n == 0 {
+            return Err(SnapReject::NoRoot);
+        }
+
+        let mut index_of = HashMap::with_capacity(n);
+        for (i, nd) in nodes.iter().enumerate() {
+            if nd.id == NO_NODE {
+                return Err(SnapReject::ReservedId);
+            }
+            if nd.kind != NODE_KIND_BOX {
+                return Err(SnapReject::ReservedKind(nd.id));
+            }
+            if index_of.insert(nd.id, i).is_some() {
+                return Err(SnapReject::DuplicateId(nd.id));
+            }
+        }
+
+        let mut parent = vec![None; n];
+        let mut children = vec![Vec::new(); n];
+        let mut root = None;
+        for (i, nd) in nodes.iter().enumerate() {
+            if nd.parent == NO_NODE {
+                if root.is_some() {
+                    return Err(SnapReject::MultipleRoots);
+                }
+                root = Some(i);
+            } else {
+                let p = *index_of.get(&nd.parent).ok_or(SnapReject::MissingParent(nd.id))?;
+                parent[i] = Some(p);
+                children[p].push(i);
+            }
+        }
+        let root = root.ok_or(SnapReject::NoRoot)?;
+
+        let mut preorder = Vec::with_capacity(n);
+        let mut depth = vec![0u16; n];
+        let mut stack = vec![root];
+        while let Some(i) = stack.pop() {
+            preorder.push(i);
+            for &c in children[i].iter().rev() {
+                depth[c] = depth[i] + 1;
+                if depth[c] as usize > MAX_DEPTH {
+                    return Err(SnapReject::TooDeep);
+                }
+                stack.push(c);
+            }
+        }
+        if preorder.len() != n {
+            return Err(SnapReject::Disconnected);
+        }
+
+        let mut subtree_size = vec![1u32; n];
+        for &i in preorder.iter().rev() {
+            if let Some(p) = parent[i] {
+                subtree_size[p] += subtree_size[i];
+            }
+        }
+        Ok(SceneIndex { n, root, index_of, parent, children, preorder, depth, subtree_size })
+    }
+
+    /// Is `node` inside the subtree of `ancestor` (or equal to it)?
+    pub fn in_subtree(&self, ancestor: usize, node: usize) -> bool {
+        let mut cur = Some(node);
+        while let Some(c) = cur {
+            if c == ancestor {
+                return true;
+            }
+            cur = self.parent[c];
+        }
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Lease scope: island = subtree minus what the cuts freeze
+// ---------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cut {
+    Node(NodeId),       // the node's interior is frozen; the box itself still flexes in its parent
+    ChildrenOf(NodeId), // each child keeps its last-solved size and interior; the parent still relayouts
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Demotion {
+    SubtreeTooLarge, // everything below the root was cut instead
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScopeReject {
+    UnknownNode(NodeId),
+    TooManyCuts,
+    BadCutKind,
+    CutIsRoot,
+    CutOutsideRoot(NodeId),
+    TooLarge(usize),
+}
+
+pub struct Scope {
+    pub root: usize,
+    pub nodes: Vec<usize>, // island in preorder; frozen boxes included as leaves
+    /// Interior frozen: the node is a leaf in the island, its children are not relaid out.
+    pub frozen: Vec<bool>, // parallel to `nodes`
+    /// The node's own size is also frozen at its last-solved value (children of a `ChildrenOf` cut).
+    pub fixed_size: Vec<bool>, // parallel to `nodes`
+    writable: HashSet<NodeId>, // ids of non-frozen island nodes
+}
+impl Scope {
+    pub fn contains_writable(&self, id: NodeId) -> bool {
+        self.writable.contains(&id)
+    }
+}
+
+fn build_scope(idx: &SceneIndex, snap: &SceneSnapshot, root: usize, cuts: &[Cut]) -> Result<Scope, ScopeReject> {
+    let lookup = |id: NodeId| idx.index_of.get(&id).copied().ok_or(ScopeReject::UnknownNode(id));
+    let mut is_frozen = vec![false; idx.n];
+    let mut is_fixed = vec![false; idx.n];
+    for cut in cuts {
+        match *cut {
+            Cut::Node(id) => {
+                let i = lookup(id)?;
+                if i == root {
+                    return Err(ScopeReject::CutIsRoot);
+                }
+                if !idx.in_subtree(root, i) {
+                    return Err(ScopeReject::CutOutsideRoot(id));
+                }
+                is_frozen[i] = true;
+            }
+            Cut::ChildrenOf(id) => {
+                let i = lookup(id)?;
+                if !idx.in_subtree(root, i) {
+                    return Err(ScopeReject::CutOutsideRoot(id));
+                }
+                for &c in &idx.children[i] {
+                    is_frozen[c] = true;
+                    is_fixed[c] = true;
+                }
+            }
+        }
+    }
+
+    let (mut nodes, mut frozen, mut fixed_size, mut writable) = (Vec::new(), Vec::new(), Vec::new(), HashSet::new());
+    let mut stack = vec![root];
+    while let Some(i) = stack.pop() {
+        nodes.push(i);
+        frozen.push(is_frozen[i]);
+        fixed_size.push(is_fixed[i]);
+        if is_frozen[i] {
+            continue;
+        }
+        writable.insert(snap.nodes()[i].id);
+        for &c in idx.children[i].iter().rev() {
+            stack.push(c);
+        }
+    }
+    Ok(Scope { root, nodes, frozen, fixed_size, writable })
+}
+
+/// Build the island for `root` and `cuts`. If it exceeds the node cap, demote
+/// deterministically: cut all children of the root (frame-only resize).
+pub fn resolve_scope(
+    idx: &SceneIndex,
+    snap: &SceneSnapshot,
+    root_id: NodeId,
+    cuts: &[Cut],
+) -> Result<(Scope, Option<Demotion>), ScopeReject> {
+    if cuts.len() > MAX_CUTS {
+        return Err(ScopeReject::TooManyCuts);
+    }
+    let root = *idx.index_of.get(&root_id).ok_or(ScopeReject::UnknownNode(root_id))?;
+    let scope = build_scope(idx, snap, root, cuts)?;
+    if scope.nodes.len() <= MAX_LEASE_NODES {
+        return Ok((scope, None));
+    }
+    let demoted = build_scope(idx, snap, root, &[Cut::ChildrenOf(root_id)])?;
+    if demoted.nodes.len() <= MAX_LEASE_NODES {
+        Ok((demoted, Some(Demotion::SubtreeTooLarge)))
+    } else {
+        Err(ScopeReject::TooLarge(demoted.nodes.len()))
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Behavior resolution
+// ---------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BehaviorReject {
+    UnknownTrigger(NodeId),
+    NotLayoutDriving,
+    Scope(ScopeReject),
+    Program(Reject),
+}
+
+pub struct ResolvedBehavior {
+    pub scope: Scope,
+    pub demotion: Option<Demotion>,
+}
+
+/// Validate one behavior against the current tree. The program is checked against the
+/// *final* scope, so after a demotion a program that writes a now-frozen node is rejected.
+pub fn resolve_behavior(b: &WireBehavior, snap: &SceneSnapshot, idx: &SceneIndex) -> Result<ResolvedBehavior, BehaviorReject> {
+    if !idx.index_of.contains_key(&b.trigger_node) {
+        return Err(BehaviorReject::UnknownTrigger(b.trigger_node));
+    }
+    if b.scope_root == NO_NODE {
+        return Err(BehaviorReject::NotLayoutDriving);
+    }
+    let mut cuts = Vec::new();
+    for c in &b.cuts[..(b.n_cuts as usize).min(MAX_CUTS)] {
+        cuts.push(match c.kind {
+            CUT_NODE => Cut::Node(c.node),
+            CUT_CHILDREN_OF => Cut::ChildrenOf(c.node),
+            _ => return Err(BehaviorReject::Scope(ScopeReject::BadCutKind)),
+        });
+    }
+    if b.n_cuts as usize > MAX_CUTS {
+        return Err(BehaviorReject::Scope(ScopeReject::TooManyCuts));
+    }
+    let (scope, demotion) = resolve_scope(idx, snap, b.scope_root, &cuts).map_err(BehaviorReject::Scope)?;
+    program::validate(&b.program, &|id| scope.contains_writable(id)).map_err(BehaviorReject::Program)?;
+    Ok(ResolvedBehavior { scope, demotion })
+}
+
+// ---------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::program::{Instr, Op, Output, Prop, PropRef};
+
+    fn snap_of(spec: &[(NodeId, NodeId)]) -> Box<SceneSnapshot> {
+        let mut s = SceneSnapshot::boxed();
+        s.n_nodes = spec.len() as u32;
+        for (i, &(id, parent)) in spec.iter().enumerate() {
+            s.nodes[i] = WireNode::new(id, parent);
+        }
+        s
+    }
+
+    // window(1) -> row(2) -> [left(3), divider(4), right(5)]; right(5) -> 3 cards (6,7,8)
+    fn app_tree() -> Box<SceneSnapshot> {
+        snap_of(&[(1, NO_NODE), (2, 1), (3, 2), (4, 2), (5, 2), (6, 5), (7, 5), (8, 5)])
+    }
+
+    #[test]
+    fn index_basics() {
+        let s = app_tree();
+        let idx = SceneIndex::build(&s).unwrap();
+        assert_eq!(idx.n, 8);
+        assert_eq!(idx.subtree_size[idx.index_of[&1]], 8);
+        assert_eq!(idx.subtree_size[idx.index_of[&5]], 4);
+        assert_eq!(idx.depth[idx.index_of[&6]], 3);
+        // document order: window, row, left, divider, right, cards
+        let ids: Vec<NodeId> = idx.preorder.iter().map(|&i| s.nodes[i].id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn index_rejects_bad_trees() {
+        let build = |spec: &[(NodeId, NodeId)]| SceneIndex::build(&snap_of(spec)).err();
+        assert_eq!(build(&[(1, NO_NODE), (1, NO_NODE)]), Some(SnapReject::DuplicateId(1)));
+        assert_eq!(build(&[(1, NO_NODE), (2, 9)]), Some(SnapReject::MissingParent(2)));
+        assert_eq!(build(&[(1, NO_NODE), (2, NO_NODE)]), Some(SnapReject::MultipleRoots));
+        assert_eq!(build(&[(1, 2), (2, 1)]), Some(SnapReject::NoRoot));
+        assert_eq!(build(&[(1, NO_NODE), (2, 3), (3, 2)]), Some(SnapReject::Disconnected));
+        assert_eq!(build(&[(1, NO_NODE), (2, 2)]), Some(SnapReject::Disconnected)); // own parent
+        assert_eq!(build(&[(NO_NODE, NO_NODE)]), Some(SnapReject::ReservedId));
+        assert_eq!(build(&[]), Some(SnapReject::NoRoot));
+
+        let mut s = snap_of(&[(1, NO_NODE)]);
+        s.nodes[0].kind = 7;
+        assert_eq!(SceneIndex::build(&s).err(), Some(SnapReject::ReservedKind(1)));
+        s.n_nodes = (MAX_NODES + 1) as u32;
+        assert_eq!(SceneIndex::build(&s).err(), Some(SnapReject::TooManyNodes));
+    }
+
+    #[test]
+    fn cuts_shape_the_island() {
+        let s = app_tree();
+        let idx = SceneIndex::build(&s).unwrap();
+        let ids = |sc: &Scope| -> Vec<NodeId> { sc.nodes.iter().map(|&i| s.nodes[i].id).collect() };
+
+        // no cuts: the whole row subtree
+        let (sc, d) = resolve_scope(&idx, &s, 2, &[]).unwrap();
+        assert_eq!(ids(&sc), vec![2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(d, None);
+
+        // Cut::Node(right): right stays as a frozen leaf, its cards are excluded
+        let (sc, _) = resolve_scope(&idx, &s, 2, &[Cut::Node(5)]).unwrap();
+        assert_eq!(ids(&sc), vec![2, 3, 4, 5]);
+        assert!(!sc.contains_writable(5) && sc.contains_writable(3));
+
+        // Cut::ChildrenOf(right): the cards are frozen leaves, right relayouts live
+        let (sc, _) = resolve_scope(&idx, &s, 2, &[Cut::ChildrenOf(5)]).unwrap();
+        assert_eq!(ids(&sc), vec![2, 3, 4, 5, 6, 7, 8]);
+        assert!(sc.contains_writable(5) && !sc.contains_writable(6));
+        assert_eq!(sc.frozen.iter().filter(|f| **f).count(), 3);
+
+        assert_eq!(resolve_scope(&idx, &s, 2, &[Cut::Node(2)]).err(), Some(ScopeReject::CutIsRoot));
+        assert_eq!(resolve_scope(&idx, &s, 2, &[Cut::Node(1)]).err(), Some(ScopeReject::CutOutsideRoot(1)));
+        assert_eq!(resolve_scope(&idx, &s, 2, &[Cut::Node(99)]).err(), Some(ScopeReject::UnknownNode(99)));
+        let many = vec![Cut::Node(3); MAX_CUTS + 1];
+        assert_eq!(resolve_scope(&idx, &s, 2, &many).err(), Some(ScopeReject::TooManyCuts));
+    }
+
+    #[test]
+    fn oversized_scope_demotes_to_frame_only() {
+        // root(1) -> 3 panels (2,3,4), each with 200 leaves: 604 nodes > cap
+        let mut spec = vec![(1, NO_NODE), (2, 1), (3, 1), (4, 1)];
+        let mut next = 10;
+        for panel in 2..=4 {
+            for _ in 0..200 {
+                spec.push((next, panel));
+                next += 1;
+            }
+        }
+        let s = snap_of(&spec);
+        let idx = SceneIndex::build(&s).unwrap();
+        let (sc, d) = resolve_scope(&idx, &s, 1, &[]).unwrap();
+        assert_eq!(d, Some(Demotion::SubtreeTooLarge));
+        assert_eq!(sc.nodes.len(), 4); // root + 3 frozen panels
+        assert!(sc.contains_writable(1) && !sc.contains_writable(2));
+    }
+
+    fn width_program(node: NodeId) -> WireProgram {
+        // writes pointer_dx + start(node.width) to node.width
+        WireProgram::from_parts(
+            &[
+                Instr::new(Op::Input, 2, 0, 0, 0.0),
+                Instr::new(Op::Start, 0, 0, 0, 0.0),
+                Instr::new(Op::Add, 0, 1, 0, 0.0),
+            ],
+            &[PropRef::new(node, Prop::Width)],
+            &[],
+            &[Output::new(PropRef::new(node, Prop::Width), 2)],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn behavior_resolution() {
+        let s = app_tree();
+        let idx = SceneIndex::build(&s).unwrap();
+
+        let mut b = WireBehavior::new(1, 4, width_program(3));
+        assert_eq!(resolve_behavior(&b, &s, &idx).err(), Some(BehaviorReject::NotLayoutDriving));
+
+        b.scope_root = 2;
+        assert!(resolve_behavior(&b, &s, &idx).is_ok());
+
+        // program writes a node outside the scope root
+        let outside = WireBehavior { scope_root: 2, ..WireBehavior::new(2, 4, width_program(1)) };
+        assert_eq!(
+            resolve_behavior(&outside, &s, &idx).err(),
+            Some(BehaviorReject::Program(Reject::OutsideScope(1)))
+        );
+
+        // program writes a node that a cut froze
+        let mut frozen = WireBehavior::new(3, 4, width_program(5));
+        frozen.scope_root = 2;
+        frozen.n_cuts = 1;
+        frozen.cuts[0] = WireCut { kind: CUT_NODE, node: 5 };
+        assert_eq!(
+            resolve_behavior(&frozen, &s, &idx).err(),
+            Some(BehaviorReject::Program(Reject::OutsideScope(5)))
+        );
+
+        let unknown = WireBehavior { scope_root: 2, ..WireBehavior::new(4, 99, width_program(3)) };
+        assert_eq!(resolve_behavior(&unknown, &s, &idx).err(), Some(BehaviorReject::UnknownTrigger(99)));
+
+        let mut bad_cut = WireBehavior::new(5, 4, width_program(3));
+        bad_cut.scope_root = 2;
+        bad_cut.n_cuts = 1;
+        bad_cut.cuts[0].kind = 9;
+        assert_eq!(
+            resolve_behavior(&bad_cut, &s, &idx).err(),
+            Some(BehaviorReject::Scope(ScopeReject::BadCutKind))
+        );
+    }
+
+    #[test]
+    fn snapshot_roundtrip_through_shared_memory() {
+        let (server, fd) = Shm::create().unwrap();
+        let client = Shm::from_fd(fd).unwrap();
+
+        let mut snap = app_tree();
+        snap.ack_seq = 7;
+        assert_eq!(client.commit_snapshot(&snap), 1);
+
+        let mut out = SceneSnapshot::boxed();
+        let mut meta = SnapMeta::default();
+        let (outcome, _) = server.read_snapshot(0, &mut out, &mut meta);
+        assert_eq!(outcome, ReadOutcome::Updated);
+        assert_eq!(meta.generation, 1);
+        assert_eq!(out.ack_seq, 7);
+        assert_eq!(out.n_nodes, 8);
+        assert_eq!(out.nodes[5], snap.nodes[5]);
+
+        let (outcome, _) = server.read_snapshot(meta.generation, &mut out, &mut meta);
+        assert_eq!(outcome, ReadOutcome::Unchanged);
+
+        snap.ack_seq = 8;
+        assert_eq!(client.commit_snapshot(&snap), 2);
+        let (outcome, _) = server.read_snapshot(1, &mut out, &mut meta);
+        assert_eq!((outcome, meta.generation, out.ack_seq), (ReadOutcome::Updated, 2, 8));
+    }
+
+    #[test]
+    fn wire_sizes_are_pinned() {
+        assert_eq!(std::mem::size_of::<WireNode>(), 88);
+        assert_eq!(std::mem::size_of::<WireBehavior>(), 1160);
+        assert_eq!(std::mem::size_of::<SceneSnapshot>(), 16 + 1024 * 88 + 8 * 1160);
+        assert_eq!(std::mem::size_of::<SceneSnapshot>() % 8, 0);
+    }
+}

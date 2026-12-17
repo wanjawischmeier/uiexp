@@ -28,11 +28,15 @@ use std::{
     sync::atomic::{fence, AtomicU32, AtomicU64, Ordering},
 };
 
+pub mod program;
+pub mod scene;
+
 pub const MAGIC: u32 = 0x5244_3031; // "RD01"
 pub const VERSION: u32 = 1;
 pub const MAX_RECTS: usize = 4096;
 pub const HEADER_SIZE: usize = size_of::<Header>();
-pub const REGION_SIZE: usize = HEADER_SIZE + MAX_RECTS * size_of::<Rect>();
+pub const SNAP_OFFSET: usize = HEADER_SIZE + MAX_RECTS * size_of::<Rect>();
+pub const REGION_SIZE: usize = SNAP_OFFSET + size_of::<scene::SceneSnapshot>();
 const MAX_READ_TRIES: u32 = 16;
 
 // ---------------------------------------------------------------------------------------
@@ -70,7 +74,11 @@ pub struct Header {
     pub mouse_buttons: AtomicU32, // bit0 left, bit1 right, bit2 middle
     pub _pad2: u32,
     pub frames_presented: AtomicU64,
-    pub _reserved: [u8; 48],
+    // second seqlock for the scene snapshot (node tree + behaviors)
+    pub snap_seq: AtomicU64,
+    pub snap_generation: AtomicU64,
+    pub snap_commit_ns: AtomicU64,
+    pub _reserved: [u8; 24],
 }
 
 const _: () = assert!(size_of::<Header>() == 128);
@@ -95,7 +103,10 @@ impl Header {
             mouse_buttons: AtomicU32::new(0),
             _pad2: 0,
             frames_presented: AtomicU64::new(0),
-            _reserved: [0; 48],
+            snap_seq: AtomicU64::new(0),
+            snap_generation: AtomicU64::new(0),
+            snap_commit_ns: AtomicU64::new(0),
+            _reserved: [0; 24],
         }
     }
 }
