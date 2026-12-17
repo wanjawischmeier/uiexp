@@ -131,6 +131,7 @@ dependencies = [
  "env_logger",
  "log",
  "proto",
+ "sdk",
 ]
 
 [[package]]
