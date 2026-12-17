@@ -38,6 +38,8 @@ fn start_value(snap: &SceneSnapshot, idx: &SceneIndex, solved: &Solved, base: &O
     let r = solved.rects[i];
     match Prop::from_u8(p.prop) {
         Some(Prop::Width) => r.w,
+        Some(Prop::MinWidth) => nd.min_width.value,
+        Some(Prop::MaxWidth) => nd.max_width.value,
         Some(Prop::Height) => r.h,
         Some(Prop::FlexBasis) => {
             if nd.flex_basis.kind == 1 {
@@ -305,8 +307,8 @@ mod tests {
         close(card(9).y, card(6).y);
 
         let mut g = ActiveGesture::begin(&snap, &idx, &solved, &Overrides::new(), 0, (304.0, 300.0)).unwrap();
-        g.step((504.0, 300.0), 0.016, 0.016).unwrap(); // left becomes 500, right 600 wide
-        close(g.island.rect(5).unwrap().w, 600.0);
+        g.step((500.0, 300.0), 0.016, 0.016).unwrap(); // left snaps to 496, right becomes 604 wide
+        close(g.island.rect(5).unwrap().w, 604.0);
         for id in 6..=9u32 {
             close(g.island.rect(id).unwrap().w, 200.0); // frozen width
         }

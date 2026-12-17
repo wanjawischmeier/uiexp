@@ -54,6 +54,8 @@ pub struct WireNode {
     pub _pad: [u8; 3],
     pub width: Len,
     pub height: Len,
+    pub min_width: Len,
+    pub max_width: Len,
     pub flex_basis: Len,
     pub flex_grow: f32,
     pub flex_shrink: f32,
@@ -75,6 +77,8 @@ impl WireNode {
             _pad: [0; 3],
             width: Len::AUTO,
             height: Len::AUTO,
+            min_width: Len::AUTO,
+            max_width: Len::AUTO,
             flex_basis: Len::AUTO,
             flex_grow: 0.0,
             flex_shrink: 1.0,
@@ -665,9 +669,10 @@ mod tests {
 
     #[test]
     fn wire_sizes_are_pinned() {
-        assert_eq!(std::mem::size_of::<WireNode>(), 88);
+        // Two additional Len fields carry min/max width through the shared-memory snapshot.
+        assert_eq!(std::mem::size_of::<WireNode>(), 104);
         assert_eq!(std::mem::size_of::<WireBehavior>(), 1160);
-        assert_eq!(std::mem::size_of::<SceneSnapshot>(), 16 + 1024 * 88 + 8 * 1160);
+        assert_eq!(std::mem::size_of::<SceneSnapshot>(), 16 + 1024 * 104 + 8 * 1160);
         assert_eq!(std::mem::size_of::<SceneSnapshot>() % 8, 0);
     }
 }

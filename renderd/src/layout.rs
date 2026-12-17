@@ -71,6 +71,14 @@ fn dim(l: Len) -> Dimension {
     }
 }
 
+fn lpa(l: Len) -> LengthPercentageAuto {
+    match l.kind {
+        1 => LengthPercentageAuto::length(sane(l.value)),
+        2 => LengthPercentageAuto::percent(sane(l.value)),
+        _ => LengthPercentageAuto::auto(),
+    }
+}
+
 fn lp(v: f32) -> LengthPercentage {
     LengthPercentage::length(sane(v))
 }
@@ -85,6 +93,8 @@ fn base_style(nd: &WireNode, ov: &Overrides) -> Style {
         flex_direction: if nd.direction == DIR_COLUMN { FlexDirection::Column } else { FlexDirection::Row },
         flex_wrap: if nd.wrap == 1 { FlexWrap::Wrap } else { FlexWrap::NoWrap },
         size: Size { width: dim(nd.width), height: dim(nd.height) },
+        min_size: Size { width: lpa(nd.min_width), height: LengthPercentageAuto::auto() },
+        max_size: Size { width: lpa(nd.max_width), height: LengthPercentageAuto::auto() },
         flex_basis: dim(nd.flex_basis),
         flex_grow: sane(nd.flex_grow),
         flex_shrink: sane(nd.flex_shrink),
@@ -99,6 +109,12 @@ fn base_style(nd: &WireNode, ov: &Overrides) -> Style {
     };
     if let Some(v) = ovr(ov, nd.id, Prop::Width) {
         s.size.width = Dimension::length(sane(v));
+    }
+    if let Some(v) = ovr(ov, nd.id, Prop::MinWidth) {
+        s.min_size.width = LengthPercentageAuto::length(sane(v));
+    }
+    if let Some(v) = ovr(ov, nd.id, Prop::MaxWidth) {
+        s.max_size.width = LengthPercentageAuto::length(sane(v));
     }
     if let Some(v) = ovr(ov, nd.id, Prop::Height) {
         s.size.height = Dimension::length(sane(v));

@@ -384,6 +384,14 @@ impl NodeSpec {
         self.0.height = h;
         self
     }
+    pub fn min_width(mut self, w: Len) -> Self {
+        self.0.min_width = w;
+        self
+    }
+    pub fn max_width(mut self, w: Len) -> Self {
+        self.0.max_width = w;
+        self
+    }
     pub fn size(self, w: Len, h: Len) -> Self {
         self.width(w).height(h)
     }

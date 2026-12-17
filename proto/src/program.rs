@@ -31,6 +31,8 @@ pub enum Prop {
     FlexGrow = 3,
     Gap = 4,
     Padding = 5,
+    MinWidth = 6,
+    MaxWidth = 7,
 }
 
 impl Prop {
@@ -42,6 +44,8 @@ impl Prop {
             3 => Prop::FlexGrow,
             4 => Prop::Gap,
             5 => Prop::Padding,
+            6 => Prop::MinWidth,
+            7 => Prop::MaxWidth,
             _ => return None,
         })
     }
