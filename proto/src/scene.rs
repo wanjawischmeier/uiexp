@@ -51,7 +51,8 @@ pub struct WireNode {
     pub wrap: u8,        // 0 nowrap, 1 wrap
     pub align_items: u8, // 0 stretch, 1 start, 2 center, 3 end
     pub justify: u8,     // 0 start, 1 center, 2 end, 3 space-between
-    pub _pad: [u8; 3],
+    pub visible: u8,
+    pub _pad: [u8; 2],
     pub width: Len,
     pub height: Len,
     pub min_width: Len,
@@ -74,7 +75,8 @@ impl WireNode {
             wrap: 0,
             align_items: 0,
             justify: 0,
-            _pad: [0; 3],
+            visible: 1,
+            _pad: [0; 2],
             width: Len::AUTO,
             height: Len::AUTO,
             min_width: Len::AUTO,

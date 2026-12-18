@@ -40,6 +40,7 @@ fn start_value(snap: &SceneSnapshot, idx: &SceneIndex, solved: &Solved, base: &O
         Some(Prop::Width) => r.w,
         Some(Prop::MinWidth) => nd.min_width.value,
         Some(Prop::MaxWidth) => nd.max_width.value,
+        Some(Prop::Visibility) => 1.0,
         Some(Prop::Height) => r.h,
         Some(Prop::FlexBasis) => {
             if nd.flex_basis.kind == 1 {

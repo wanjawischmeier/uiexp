@@ -31,7 +31,19 @@ impl LayoutWorker {
                     let mut rects = Vec::with_capacity(idx.n);
                     for (i, node) in snap.nodes().iter().enumerate() {
                         let r = abs_rect(&idx, &solved, i);
-                        rects.push(Rect { x: r.x, y: r.y, w: r.w, h: r.h, color: node.color });
+                        let hidden = idx.in_subtree(idx.root, i) && {
+                            let mut cur = Some(i);
+                            let mut hidden = false;
+                            while let Some(j) = cur {
+                                let visible = overrides.get(&(snap.nodes()[j].id, proto::program::Prop::Visibility as u8)).copied().unwrap_or(snap.nodes()[j].visible as f32);
+                                if visible <= 0.0 { hidden = true; break; }
+                                cur = idx.parent[j];
+                            }
+                            hidden
+                        };
+                        let mut color = node.color;
+                        if hidden { color[3] = 0.0; }
+                        rects.push(Rect { x: r.x, y: r.y, w: r.w, h: r.h, color });
                     }
                     Ok(LayoutResult { version, rects, solved })
                 })();

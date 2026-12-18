@@ -447,6 +447,10 @@ impl NodeSpec {
         self.0.color = rgba;
         self
     }
+    pub fn visible(mut self, visible: bool) -> Self {
+        self.0.visible = u8::from(visible);
+        self
+    }
     /// Make the node take part in hit-testing.
     pub fn hit(mut self) -> Self {
         self.0.flags |= proto::scene::FLAG_HIT;

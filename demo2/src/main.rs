@@ -59,6 +59,11 @@ fn build_scene(tick: u64, ack: u64, sidebar_width: f32, slider_width: f32, menu_
     let click = |id, node| on_click(id, node).lease(3).record(|g| {
         g.set(node, Prop::Height, g.start(node, Prop::Height));
     }).unwrap();
+    let menu_click = on_click(102, 9).lease(3).record(|g| {
+        g.set(10, Prop::Visibility, 1.0 - g.start(10, Prop::Visibility));
+    }).unwrap();
+    let option_a = on_click(103, 11).lease(3).record(|g| { g.set(10, Prop::Visibility, 0.0); }).unwrap();
+    let option_b = on_click(104, 12).lease(3).record(|g| { g.set(10, Prop::Visibility, 0.0); }).unwrap();
     let panel_h = if menu_open { 112.0 } else { 0.0 };
     let button_a = if selected == 100 { [0.35, 0.58, 0.9, 1.0] } else { [0.25, 0.28, 0.38, 1.0] };
     let button_b = if selected == 101 { [0.35, 0.75, 0.48, 1.0] } else { [0.25, 0.28, 0.38, 1.0] };
@@ -73,7 +78,7 @@ fn build_scene(tick: u64, ack: u64, sidebar_width: f32, slider_width: f32, menu_
         .node(NodeSpec::new(7, 4).height(Len::px(48.0)).shrink(0.0).hit().color(button_a))
         .node(NodeSpec::new(8, 4).height(Len::px(48.0)).shrink(0.0).hit().color(button_b))
         .node(NodeSpec::new(9, 6).height(Len::px(42.0)).shrink(0.0).hit().color([0.3, 0.25, 0.4, 1.0]))
-        .node(NodeSpec::new(10, 6).height(Len::px(panel_h)).shrink(0.0).column().color([0.22, 0.2, 0.31, 1.0]))
+        .node(NodeSpec::new(10, 6).height(Len::px(panel_h)).shrink(0.0).column().visible(menu_open).color([0.22, 0.2, 0.31, 1.0]))
         .node(NodeSpec::new(11, 10).height(Len::px(52.0)).shrink(0.0).hit().color([0.45, 0.32, 0.55, 1.0]))
         .node(NodeSpec::new(12, 10).height(Len::px(52.0)).shrink(0.0).hit().color([0.35, 0.28, 0.46, 1.0]))
         .node(NodeSpec::new(13, 6).grow(1.0).basis(Len::px(0.0)).row().wrap().gap(8.0).color([0.13, 0.16, 0.2, 1.0]))
@@ -85,8 +90,8 @@ fn build_scene(tick: u64, ack: u64, sidebar_width: f32, slider_width: f32, menu_
         .node(NodeSpec::new(20, 18).width(Len::px(slider_width)).shrink(0.0).hit().color([0.3, 0.62, 0.8 + (tick % 2) as f32 * 0.05, 1.0]))
         .node(NodeSpec::new(19, 18).grow(1.0).basis(Len::px(0.0)).color([0.24, 0.26, 0.32, 1.0]))
         .behavior(split).behavior(slider)
-        .behavior(click(100, 7)).behavior(click(101, 8)).behavior(click(102, 9))
-        .behavior(click(103, 11)).behavior(click(104, 12));
+        .behavior(click(100, 7)).behavior(click(101, 8)).behavior(menu_click)
+        .behavior(option_a).behavior(option_b);
     scene.finish().expect("valid divider scene")
 }
 

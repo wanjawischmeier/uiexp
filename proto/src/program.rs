@@ -33,6 +33,7 @@ pub enum Prop {
     Padding = 5,
     MinWidth = 6,
     MaxWidth = 7,
+    Visibility = 8,
 }
 
 impl Prop {
@@ -46,6 +47,7 @@ impl Prop {
             5 => Prop::Padding,
             6 => Prop::MinWidth,
             7 => Prop::MaxWidth,
+            8 => Prop::Visibility,
             _ => return None,
         })
     }
