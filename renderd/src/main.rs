@@ -396,7 +396,7 @@ impl ApplicationHandler for App {
                     let sf = g.window.scale_factor();
                     self.mouse = ((position.x / sf) as f32, (position.y / sf) as f32);
                 }
-                if self.active_gesture.is_none() {
+                if self.active_gesture.is_none() && self.pending_ack.is_none() {
                     if let Some(origin) = self.press_origin {
                         if let Some(solved) = self.solved.as_ref() {
                             if let Ok(idx) = SceneIndex::build(&self.snapshot) {

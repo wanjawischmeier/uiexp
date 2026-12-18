@@ -48,7 +48,7 @@ fn parse_args() -> Args {
     args
 }
 
-fn build_scene(tick: u64, ack: u64) -> Box<proto::scene::SceneSnapshot> {
+fn build_scene(tick: u64, ack: u64, left_width: f32) -> Box<proto::scene::SceneSnapshot> {
     let behavior = on_drag(1, 4).lease(2).cut(Cut::ChildrenOf(5)).record(|g| {
         let w = (g.start(3, Prop::Width) + g.pointer_dx())
             .clamp(120.0, g.read(2, RectField::W) - 128.0).snap(8.0);
@@ -58,7 +58,6 @@ fn build_scene(tick: u64, ack: u64) -> Box<proto::scene::SceneSnapshot> {
     scene.ack(ack)
         .node(NodeSpec::new(1, NO_NODE).size(Len::px(800.0), Len::px(600.0)).color([0.12, 0.12, 0.18, 1.0]))
         .node(NodeSpec::new(2, 1).size(Len::px(800.0), Len::px(600.0)).row())
-        .node(NodeSpec::new(3, 2).width(Len::px(300.0)).shrink(0.0).color([0.18, 0.22, 0.36, 1.0]))
         .node(NodeSpec::new(4, 2).width(Len::px(8.0)).shrink(0.0).hit().color([0.8, 0.65, 0.2, 1.0]))
         .node(NodeSpec::new(5, 2).grow(1.0).basis(Len::px(0.0)).min_width(Len::px(120.0)).color([0.15, 0.3 + (tick % 3) as f32 * 0.05, 0.22, 1.0]))
         .behavior(behavior);
@@ -93,6 +92,7 @@ fn run_session(mut stream: UnixStream, shm: Shm, hello: Hello, args: &Args) {
     let mut tick = 0u64;
     let mut last_win = (0u32, 0u32);
     let mut last_end_seq = 0u64;
+    let mut left_width = 300.0f32;
     let mut buf = [0u8; 64];
 
     info!("session {}: publishing a layout every {:?}", hello.session_id, period);
@@ -117,6 +117,11 @@ fn run_session(mut stream: UnixStream, shm: Shm, hello: Hello, args: &Args) {
                 last_end_seq = event.seq;
                 let values = &event.values[..(event.n_values as usize).min(event.values.len())];
                 info!("behavior {} ended at seq {} with {} final value(s): {:?}", event.id, event.seq, values.len(), values);
+                for value in values {
+                    if value.node == 3 && value.prop == Prop::Width as u8 && value.value.is_finite() {
+                        left_width = value.value.clamp(120.0, 672.0);
+                    }
+                }
             }
         }
 
@@ -125,7 +130,7 @@ fn run_session(mut stream: UnixStream, shm: Shm, hello: Hello, args: &Args) {
             thread::sleep(Duration::from_secs(2));
         }
 
-        let scene = build_scene(tick, last_end_seq);
+        let scene = build_scene(tick, last_end_seq, left_width);
 
         let t0 = Instant::now();
         let generation = shm.commit_snapshot(&scene);
