@@ -12,7 +12,7 @@ use layout::{full_layout, Overrides, Solved};
 use ipc::IpcEvent;
 use log::{debug, error, info, warn};
 use proto::{ReadOutcome, Rect, Shm};
-use proto::scene::{SceneIndex, SceneSnapshot, SnapMeta, END_REVERT};
+use proto::scene::{SceneIndex, SceneSnapshot, SnapMeta, END_REVERT, TRIGGER_CLICK, TRIGGER_DRAG};
 use proto::program::Prop;
 use std::{
     collections::VecDeque,
@@ -85,6 +85,7 @@ struct App {
     solved: Option<Solved>,
     overrides: Overrides,
     active_gesture: Option<ActiveGesture>,
+    active_click: bool,
     press_origin: Option<(f32, f32)>,
     end_seq: u64,
     pending_events: VecDeque<(u64, Vec<(u32, u8, f32)>)>,
@@ -113,6 +114,7 @@ impl App {
             solved: None,
             overrides: Overrides::new(),
             active_gesture: None,
+            active_click: false,
             press_origin: None,
             end_seq: 0,
             pending_events: VecDeque::new(),
@@ -261,7 +263,7 @@ impl App {
         // 3. renderd -> client state
         let (lw, lh) = gfx.logical_size();
         let mut gesture_failed = false;
-        if let Some(g) = self.active_gesture.as_mut() {
+        if let Some(g) = self.active_gesture.as_mut().filter(|_| !self.active_click) {
             if let Err(e) = g.step(self.mouse, self.start.elapsed().as_secs_f32(), interval.as_secs_f32()) {
                 warn!("gesture layout failed: {e:?}");
                 gesture_failed = true;
@@ -422,7 +424,7 @@ impl ApplicationHandler for App {
                                 }).map(|(_, nd)| nd.id);
                                 if let Some(hit) = hit {
                                     let behaviors = self.snapshot.behaviors();
-                                    if let Some((bi, b)) = behaviors.iter().enumerate().find(|(_, b)| b.trigger_node == hit && b.button == 0) {
+                    if let Some((bi, b)) = behaviors.iter().enumerate().find(|(_, b)| b.trigger_node == hit && b.button == 0 && b.trigger_kind == TRIGGER_DRAG) {
                                         if let Some(press) = self.press_origin {
                                             let dx = self.mouse.0 - press.0;
                                             let dy = self.mouse.1 - press.1;
@@ -451,12 +453,28 @@ impl ApplicationHandler for App {
                     self.buttons |= bit;
                     if button == MouseButton::Left && self.active_gesture.is_none() {
                         self.press_origin = Some(self.mouse);
+                        if let (Some(solved), Ok(idx)) = (self.solved.as_ref(), SceneIndex::build(&self.snapshot)) {
+                            let hit = self.snapshot.nodes().iter().enumerate().rev().find(|(i, nd)| nd.flags & proto::scene::FLAG_HIT != 0 && {
+                                let r = layout::abs_rect(&idx, solved, *i);
+                                self.mouse.0 >= r.x && self.mouse.0 <= r.x + r.w && self.mouse.1 >= r.y && self.mouse.1 <= r.y + r.h
+                            }).map(|(_, nd)| nd.id);
+                            if let Some(hit) = hit {
+                                if let Some((bi, _)) = self.snapshot.behaviors().iter().enumerate().find(|(_, b)| b.trigger_node == hit && b.button == 0 && b.trigger_kind == TRIGGER_CLICK) {
+                                    match ActiveGesture::begin(&self.snapshot, &idx, solved, &self.overrides, bi, self.mouse) {
+                                        Ok(g) => { self.active_gesture = Some(g); self.active_click = true; }
+                                        Err(e) => warn!("click rejected: {e:?}"),
+                                    }
+                                }
+                            }
+                        }
                     }
                 } else {
                     self.buttons &= !bit;
                     if button == MouseButton::Left {
                         self.press_origin = None;
-                        if let Some(g) = self.active_gesture.take() {
+                        if let Some(mut g) = self.active_gesture.take() {
+                            if self.active_click { let _ = g.step(self.mouse, self.start.elapsed().as_secs_f32(), 0.0); }
+                            self.active_click = false;
                             self.end_seq = self.end_seq.wrapping_add(1).max(1);
                             let behavior_id = g.behavior_id;
                             let ended_values: Vec<(u32, u8, f32)> = if g.on_end == END_REVERT { Vec::new() } else {

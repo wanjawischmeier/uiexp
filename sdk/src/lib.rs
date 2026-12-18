@@ -304,6 +304,13 @@ pub fn on_drag(id: u32, node: NodeId) -> DragBuilder {
     DragBuilder { b, cuts: Vec::new() }
 }
 
+/// A pointer click that runs its recorded program once on release.
+pub fn on_click(id: u32, node: NodeId) -> DragBuilder {
+    let mut b = WireBehavior::new(id, node, WireProgram::from_parts(&[], &[], &[], &[]).unwrap());
+    b.trigger_kind = proto::scene::TRIGGER_CLICK;
+    DragBuilder { b, cuts: Vec::new() }
+}
+
 impl DragBuilder {
     pub fn button(mut self, button: Button) -> Self {
         self.b.button = button as u8;

@@ -96,6 +96,8 @@ pub const END_REVERT: u8 = 1;
 pub const END_RELAYOUT_AND_RELEASE: u8 = 2;
 pub const KEY_NONE: u8 = 0;
 pub const KEY_ESCAPE: u8 = 1;
+pub const TRIGGER_DRAG: u8 = 0;
+pub const TRIGGER_CLICK: u8 = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -112,7 +114,7 @@ pub struct WireBehavior {
     pub button: u8,           // 0 left, 1 right, 2 middle
     pub on_end: u8,           // END_*
     pub cancel_key: u8,       // KEY_*
-    pub _pad: u8,
+    pub trigger_kind: u8, // TRIGGER_DRAG or TRIGGER_CLICK; keeps the wire layout unchanged
     pub slop_px: f32,
     pub scope_root: NodeId, // layout boundary; NO_NODE = not layout-driving (rejected for now)
     pub n_cuts: u32,
