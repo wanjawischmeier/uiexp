@@ -8,7 +8,7 @@ mod worker;
 
 use gfx::Gfx;
 use gesture::ActiveGesture;
-use layout::{full_layout, Overrides, Solved};
+use layout::{full_layout, LRect, Overrides, Solved};
 use ipc::IpcEvent;
 use log::{debug, error, info, warn};
 use proto::{ReadOutcome, Rect, Shm};
@@ -272,7 +272,17 @@ impl App {
                 if let Ok(idx) = idx {
                     let mut draw = Vec::with_capacity(idx.n);
                     for (i, nd) in self.snapshot.nodes().iter().enumerate() {
-                        let r = g.island.rect(nd.id).unwrap_or_else(|| self.solved.as_ref().map(|s| layout::abs_rect(&idx, s, i)).unwrap_or_default());
+                        let solved = self.solved.as_ref();
+                        let mut r = LRect::default();
+                        let mut cur = Some(i);
+                        while let Some(j) = cur {
+                            let local = g.island.rect(self.snapshot.nodes()[j].id)
+                                .or_else(|| solved.map(|s| s.rects[j])).unwrap_or_default();
+                            r.x += local.x;
+                            r.y += local.y;
+                            if j == i { r.w = local.w; r.h = local.h; }
+                            cur = idx.parent[j];
+                        }
                         draw.push(Rect { x: r.x, y: r.y, w: r.w, h: r.h, color: nd.color });
                     }
                     gfx.upload_client(&draw);
