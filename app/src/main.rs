@@ -113,7 +113,7 @@ fn run_session(mut stream: UnixStream, shm: Shm, hello: Hello, args: &Args) {
             }
         }
 
-        if let Some(event) = shm.behavior_ended() {
+        for event in shm.behavior_ended_since(last_end_seq) {
             if event.seq > last_end_seq {
                 last_end_seq = event.seq;
                 let values = &event.values[..(event.n_values as usize).min(event.values.len())];

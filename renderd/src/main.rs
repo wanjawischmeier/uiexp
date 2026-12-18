@@ -15,6 +15,7 @@ use proto::{ReadOutcome, Rect, Shm};
 use proto::scene::{SceneIndex, SceneSnapshot, SnapMeta, END_REVERT};
 use proto::program::Prop;
 use std::{
+    collections::VecDeque,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
@@ -86,7 +87,7 @@ struct App {
     active_gesture: Option<ActiveGesture>,
     press_origin: Option<(f32, f32)>,
     end_seq: u64,
-    pending_ack: Option<u64>,
+    pending_events: VecDeque<(u64, Vec<(u32, u8, f32)>)>,
     client_rects: u32,
     stats: Stats,
     total_frames: u64,
@@ -114,7 +115,7 @@ impl App {
             active_gesture: None,
             press_origin: None,
             end_seq: 0,
-            pending_ack: None,
+            pending_events: VecDeque::new(),
             client_rects: 0,
             stats: Stats::default(),
             total_frames: 0,
@@ -137,6 +138,10 @@ impl App {
                     info!("client attached: session {session}, pid {pid}");
                     self.session = Some(Session { id: session, pid, shm, last_gen: 0, last_update: None });
                     self.client_rects = 0;
+                    self.end_seq = 0;
+                    self.pending_events.clear();
+                    self.overrides.clear();
+                    self.snap_meta = SnapMeta::default();
                 }
                 IpcEvent::Detached { session } => {
                     if self.session.as_ref().map(|s| s.id) == Some(session) {
@@ -223,9 +228,17 @@ impl App {
         self.stats.read_max_us = self.stats.read_max_us.max(read_us);
 
         if updated {
-            if self.pending_ack.is_some_and(|seq| self.snapshot.ack_seq >= seq) {
-                self.overrides.clear();
-                self.pending_ack = None;
+            while self.pending_events.front().is_some_and(|(seq, _)| self.snapshot.ack_seq >= *seq) {
+                if let Some((_, values)) = self.pending_events.pop_front() {
+                    for (node, prop, value) in values {
+                        let key = (node, prop);
+                        if let Some((_, _, latest)) = self.pending_events.iter().rev().flat_map(|(_, vs)| vs.iter()).find(|(n, p, _)| (*n, *p) == key) {
+                            self.overrides.insert(key, *latest);
+                        } else if self.overrides.get(&key).is_some_and(|v| *v == value) {
+                            self.overrides.remove(&key);
+                        }
+                    }
+                }
             }
             self.layout_version = self.layout_version.wrapping_add(1);
             self.layout_worker.submit(self.layout_version, Box::new(*self.snapshot), gfx.logical_size(), self.overrides.clone());
@@ -396,7 +409,8 @@ impl ApplicationHandler for App {
                     let sf = g.window.scale_factor();
                     self.mouse = ((position.x / sf) as f32, (position.y / sf) as f32);
                 }
-                if self.active_gesture.is_none() && self.pending_ack.is_none() {
+                let event_queue_full = self.snapshot.ack_seq.saturating_add(proto::EVENT_CAPACITY as u64) <= self.end_seq;
+                if self.active_gesture.is_none() && !event_queue_full {
                     if let Some(origin) = self.press_origin {
                         if let Some(solved) = self.solved.as_ref() {
                             if let Ok(idx) = SceneIndex::build(&self.snapshot) {
@@ -462,7 +476,7 @@ impl ApplicationHandler for App {
                             }
                             if let Some(session) = &self.session {
                                 session.shm.publish_behavior_ended(self.end_seq, behavior_id, &ended_values);
-                                self.pending_ack = Some(self.end_seq);
+                                self.pending_events.push_back((self.end_seq, ended_values));
                             }
                         }
                     }

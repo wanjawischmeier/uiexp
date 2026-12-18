@@ -37,7 +37,8 @@ pub const MAX_RECTS: usize = 4096;
 pub const HEADER_SIZE: usize = size_of::<Header>();
 pub const SNAP_OFFSET: usize = HEADER_SIZE + MAX_RECTS * size_of::<Rect>();
 pub const EVENT_OFFSET: usize = SNAP_OFFSET + size_of::<scene::SceneSnapshot>();
-pub const REGION_SIZE: usize = EVENT_OFFSET + size_of::<BehaviorEnded>();
+pub const EVENT_CAPACITY: usize = 32;
+pub const REGION_SIZE: usize = EVENT_OFFSET + EVENT_CAPACITY * size_of::<BehaviorEnded>();
 const MAX_READ_TRIES: u32 = 16;
 
 // ---------------------------------------------------------------------------------------
@@ -310,7 +311,7 @@ impl Shm {
         (hd.win_w.load(Ordering::Relaxed), hd.win_h.load(Ordering::Relaxed))
     }
 
-    /// Publish the latest behavior completion for the client to observe and acknowledge.
+    /// Publish a completion into this client's bounded, sequence-indexed event ring.
     pub fn publish_behavior_ended(&self, seq: u64, id: u32, values: &[(program::NodeId, u8, f32)]) {
         let h = self.header();
         let mut event = BehaviorEnded::zeroed();
@@ -321,21 +322,23 @@ impl Shm {
             event.values[i] = EndedValue { node: *node, prop: *prop, _pad: [0; 3], value: *value };
         }
         let words: &[u64] = bytemuck::cast_slice(bytemuck::bytes_of(&event));
-        let dst = unsafe { self.base.add(EVENT_OFFSET) as *mut u64 };
+        let dst = unsafe { self.base.add(EVENT_OFFSET + (seq as usize % EVENT_CAPACITY) * size_of::<BehaviorEnded>()) as *mut u64 };
         for (i, word) in words.iter().enumerate() { unsafe { ptr::write_volatile(dst.add(i), *word) }; }
         h.ended_id.store(id, Ordering::Relaxed);
         h.ended_seq.store(seq, Ordering::Release);
     }
 
-    pub fn behavior_ended(&self) -> Option<BehaviorEnded> {
+    pub fn behavior_ended_since(&self, last_seq: u64) -> Vec<BehaviorEnded> {
         let h = self.header();
-        let seq = h.ended_seq.load(Ordering::Acquire);
-        if seq == 0 { return None; }
-        let src = unsafe { self.base.add(EVENT_OFFSET) as *const u64 };
-        let mut event = BehaviorEnded::zeroed();
-        let dst: &mut [u64] = bytemuck::cast_slice_mut(bytemuck::bytes_of_mut(&mut event));
-        for (i, word) in dst.iter_mut().enumerate() { *word = unsafe { ptr::read_volatile(src.add(i)) }; }
-        (event.seq == seq).then_some(event)
+        let latest = h.ended_seq.load(Ordering::Acquire);
+        let first = last_seq.saturating_add(1).max(latest.saturating_sub(EVENT_CAPACITY as u64 - 1));
+        (first..=latest).filter_map(|seq| {
+            let src = unsafe { self.base.add(EVENT_OFFSET + (seq as usize % EVENT_CAPACITY) * size_of::<BehaviorEnded>()) as *const u64 };
+            let mut event = BehaviorEnded::zeroed();
+            let dst: &mut [u64] = bytemuck::cast_slice_mut(bytemuck::bytes_of_mut(&mut event));
+            for (i, word) in dst.iter_mut().enumerate() { *word = unsafe { ptr::read_volatile(src.add(i)) }; }
+            (event.seq == seq).then_some(event)
+        }).collect()
     }
 
     pub fn set_mouse(&self, x: f32, y: f32, buttons: u32) {
