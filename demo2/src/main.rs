@@ -8,7 +8,7 @@
 
 use log::{debug, info, warn};
 use proto::{Hello, Shm};
-use sdk::{on_click, on_drag, Freeze, Len, NodeSpec, Prop, RectField, SceneBuilder, NO_NODE};
+use sdk::{on_click, on_drag, Freeze, Len, NodeSpec, Prop, SceneBuilder, NO_NODE};
 use std::{
     io::{self, ErrorKind, Read},
     os::unix::net::UnixStream,
@@ -50,7 +50,7 @@ fn parse_args() -> Args {
 
 fn build_scene(tick: u64, ack: u64, sidebar_width: f32, slider_width: f32, menu_open: bool, selected: u32) -> Box<proto::scene::SceneSnapshot> {
     let split = on_drag(1, 5).lease(3).record(|g| {
-        g.set(4, Prop::Width, (g.start(4, Prop::Width) + g.pointer_dx()).clamp(130.0, 360.0).snap(8.0));
+        g.set(4, Prop::Width, (g.start(4, Prop::Width) + g.pointer_dx()).clamp(130.0, 360.0));
     }).unwrap();
     let slider = on_drag(2, 20).lease(18).record(|g| {
         g.set(20, Prop::Width, (g.start(20, Prop::Width) + g.pointer_dx()).clamp(24.0, 220.0));
