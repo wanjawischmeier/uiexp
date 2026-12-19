@@ -8,12 +8,12 @@ mod worker;
 
 use gfx::Gfx;
 use gesture::ActiveGesture;
-use layout::{full_layout, LRect, Overrides, Solved};
+use layout::{LRect, Overrides};
+use worker::Displayed;
 use ipc::IpcEvent;
 use log::{debug, error, info, warn};
 use proto::{ReadOutcome, Rect, Shm};
-use proto::scene::{SceneIndex, SceneSnapshot, SnapMeta, END_REVERT, TRIGGER_CLICK, TRIGGER_DRAG};
-use proto::program::Prop;
+use proto::scene::{SceneSnapshot, SnapMeta, END_REVERT, TRIGGER_CLICK, TRIGGER_DRAG};
 use std::{
     collections::VecDeque,
     sync::{
@@ -82,7 +82,8 @@ struct App {
     snap_meta: SnapMeta,
     layout_worker: worker::LayoutWorker,
     layout_version: u64,
-    solved: Option<Solved>,
+    displayed: Option<Displayed>,
+    draw_buf: Vec<Rect>,
     overrides: Overrides,
     active_gesture: Option<ActiveGesture>,
     active_click: bool,
@@ -111,7 +112,8 @@ impl App {
             snap_meta: SnapMeta::default(),
             layout_worker: worker::LayoutWorker::new(),
             layout_version: 0,
-            solved: None,
+            displayed: None,
+            draw_buf: Vec::with_capacity(proto::scene::MAX_NODES),
             overrides: Overrides::new(),
             active_gesture: None,
             active_click: false,
@@ -144,12 +146,18 @@ impl App {
                     self.pending_events.clear();
                     self.overrides.clear();
                     self.snap_meta = SnapMeta::default();
+                    self.displayed = None;
+                    self.active_gesture = None;
+                    self.active_click = false;
                 }
                 IpcEvent::Detached { session } => {
                     if self.session.as_ref().map(|s| s.id) == Some(session) {
                         info!("client detached: session {session}; clearing its scene");
                         self.session = None;
                         self.client_rects = 0;
+                        self.displayed = None;
+                        self.active_gesture = None;
+                        self.active_click = false;
                     } else {
                         debug!("ignoring detach of stale session {session}");
                     }
@@ -245,15 +253,13 @@ impl App {
             self.layout_version = self.layout_version.wrapping_add(1);
             self.layout_worker.submit(self.layout_version, Box::new(*self.snapshot), gfx.logical_size(), self.overrides.clone());
         }
-
-        // Consume completed layouts without waiting. Results older than the newest submitted
-        // snapshot are discarded; the previous draw list stays live while work is pending.
+        
         while let Some(result) = self.layout_worker.try_result() {
             match result {
-                Ok(result) if result.version == self.layout_version && self.active_gesture.is_none() => {
-                    gfx.upload_client(&result.rects);
-                    self.client_rects = result.rects.len() as u32;
-                    self.solved = Some(result.solved);
+                Ok(d) if d.version == self.layout_version && self.active_gesture.is_none() => {
+                    gfx.upload_client(&d.rects);
+                    self.client_rects = d.rects.len() as u32;
+                    self.displayed = Some(d); // snapshot, index, solved and draw list swap together
                 }
                 Ok(_) => debug!("discarding stale or leased layout result"),
                 Err(e) => warn!("layout worker: {e}"),
@@ -267,27 +273,23 @@ impl App {
             if let Err(e) = g.step(self.mouse, self.start.elapsed().as_secs_f32(), interval.as_secs_f32()) {
                 warn!("gesture layout failed: {e:?}");
                 gesture_failed = true;
-            } else {
-                let idx = SceneIndex::build(&self.snapshot);
-                if let Ok(idx) = idx {
-                    let mut draw = Vec::with_capacity(idx.n);
-                    for (i, nd) in self.snapshot.nodes().iter().enumerate() {
-                        let solved = self.solved.as_ref();
-                        let mut r = LRect::default();
-                        let mut cur = Some(i);
-                        while let Some(j) = cur {
-                            let local = g.island.rect(self.snapshot.nodes()[j].id)
-                                .or_else(|| solved.map(|s| s.rects[j])).unwrap_or_default();
-                            r.x += local.x;
-                            r.y += local.y;
-                            if j == i { r.w = local.w; r.h = local.h; }
-                            cur = idx.parent[j];
-                        }
-                        draw.push(Rect { x: r.x, y: r.y, w: r.w, h: r.h, color: nd.color });
+            } else if let Some(d) = self.displayed.as_ref() {
+                let nodes = d.snapshot.nodes();
+                self.draw_buf.clear();
+                for (i, nd) in nodes.iter().enumerate() {
+                    let mut r = LRect::default();
+                    let mut cur = Some(i);
+                    while let Some(j) = cur {
+                        let local = g.island.rect(nodes[j].id).unwrap_or(d.solved.rects[j]);
+                        r.x += local.x;
+                        r.y += local.y;
+                        if j == i { r.w = local.w; r.h = local.h; }
+                        cur = d.index.parent[j];
                     }
-                    gfx.upload_client(&draw);
-                    self.client_rects = draw.len() as u32;
+                    self.draw_buf.push(Rect { x: r.x, y: r.y, w: r.w, h: r.h, color: nd.color });
                 }
+                gfx.upload_client(&self.draw_buf);
+                self.client_rects = self.draw_buf.len() as u32;
             }
         }
         if gesture_failed { self.active_gesture = None; }
@@ -368,6 +370,17 @@ impl App {
         self.stats = Stats { lat_last_us: self.stats.lat_last_us, ..Stats::default() };
         self.last_report = Instant::now();
     }
+
+    /// Topmost hittable node under `p`, resolved against the displayed scene only.
+    fn hit_test(&self, p: (f32, f32)) -> Option<u32> {
+        let d = self.displayed.as_ref()?;
+        d.snapshot.nodes().iter().enumerate().rev().find(|(i, nd)| {
+            nd.flags & proto::scene::FLAG_HIT != 0 && {
+                let r = layout::abs_rect(&d.index, &d.solved, *i);
+                p.0 >= r.x && p.0 <= r.x + r.w && p.1 >= r.y && p.1 <= r.y + r.h
+            }
+        }).map(|(_, nd)| nd.id)
+    }
 }
 
 impl ApplicationHandler for App {
@@ -424,29 +437,21 @@ impl ApplicationHandler for App {
                     let sf = g.window.scale_factor();
                     self.mouse = ((position.x / sf) as f32, (position.y / sf) as f32);
                 }
-                let event_queue_full = self.snapshot.ack_seq.saturating_add(proto::EVENT_CAPACITY as u64) <= self.end_seq;
+                                let event_queue_full = self.snapshot.ack_seq.saturating_add(proto::EVENT_CAPACITY as u64) <= self.end_seq;
                 if self.active_gesture.is_none() && !event_queue_full {
-                    if let Some(origin) = self.press_origin {
-                        if let Some(solved) = self.solved.as_ref() {
-                            if let Ok(idx) = SceneIndex::build(&self.snapshot) {
-                                let hit = self.snapshot.nodes().iter().enumerate().rev().find(|(i, nd)| {
-                                    nd.flags & proto::scene::FLAG_HIT != 0 && {
-                                        let r = layout::abs_rect(&idx, solved, *i);
-                                        origin.0 >= r.x && origin.0 <= r.x + r.w && origin.1 >= r.y && origin.1 <= r.y + r.h
-                                    }
-                                }).map(|(_, nd)| nd.id);
-                                if let Some(hit) = hit {
-                                    let behaviors = self.snapshot.behaviors();
-                    if let Some((bi, b)) = behaviors.iter().enumerate().find(|(_, b)| b.trigger_node == hit && b.button == 0 && b.trigger_kind == TRIGGER_DRAG) {
-                                        if let Some(press) = self.press_origin {
-                                            let dx = self.mouse.0 - press.0;
-                                            let dy = self.mouse.1 - press.1;
-                                            if dx * dx + dy * dy >= b.slop_px.max(0.0).powi(2) {
-                                                match ActiveGesture::begin(&self.snapshot, &idx, solved, &self.overrides, bi, press) {
-                                                    Ok(g) => self.active_gesture = Some(g),
-                                                    Err(e) => warn!("gesture rejected: {e:?}"),
-                                                }
-                                            }
+                    if let Some(press) = self.press_origin {
+                        if let Some(hit) = self.hit_test(press) {
+                            if let Some(d) = self.displayed.as_ref() {
+                                let found = d.snapshot.behaviors().iter().position(|b| {
+                                    b.trigger_node == hit && b.button == 0 && b.trigger_kind == TRIGGER_DRAG
+                                });
+                                if let Some(bi) = found {
+                                    let b = &d.snapshot.behaviors()[bi];
+                                    let (dx, dy) = (self.mouse.0 - press.0, self.mouse.1 - press.1);
+                                    if dx * dx + dy * dy >= b.slop_px.max(0.0).powi(2) {
+                                        match ActiveGesture::begin(&d.snapshot, &d.index, &d.solved, &self.overrides, bi, press) {
+                                            Ok(g) => self.active_gesture = Some(g),
+                                            Err(e) => warn!("gesture rejected: {e:?}"),
                                         }
                                     }
                                 }
@@ -466,14 +471,13 @@ impl ApplicationHandler for App {
                     self.buttons |= bit;
                     if button == MouseButton::Left && self.active_gesture.is_none() {
                         self.press_origin = Some(self.mouse);
-                        if let (Some(solved), Ok(idx)) = (self.solved.as_ref(), SceneIndex::build(&self.snapshot)) {
-                            let hit = self.snapshot.nodes().iter().enumerate().rev().find(|(i, nd)| nd.flags & proto::scene::FLAG_HIT != 0 && {
-                                let r = layout::abs_rect(&idx, solved, *i);
-                                self.mouse.0 >= r.x && self.mouse.0 <= r.x + r.w && self.mouse.1 >= r.y && self.mouse.1 <= r.y + r.h
-                            }).map(|(_, nd)| nd.id);
-                            if let Some(hit) = hit {
-                                if let Some((bi, _)) = self.snapshot.behaviors().iter().enumerate().find(|(_, b)| b.trigger_node == hit && b.button == 0 && b.trigger_kind == TRIGGER_CLICK) {
-                                    match ActiveGesture::begin(&self.snapshot, &idx, solved, &self.overrides, bi, self.mouse) {
+                        if let Some(hit) = self.hit_test(self.mouse) {
+                            if let Some(d) = self.displayed.as_ref() {
+                                let found = d.snapshot.behaviors().iter().position(|b| {
+                                    b.trigger_node == hit && b.button == 0 && b.trigger_kind == TRIGGER_CLICK
+                                });
+                                if let Some(bi) = found {
+                                    match ActiveGesture::begin(&d.snapshot, &d.index, &d.solved, &self.overrides, bi, self.mouse) {
                                         Ok(g) => { self.active_gesture = Some(g); self.active_click = true; }
                                         Err(e) => warn!("click rejected: {e:?}"),
                                     }

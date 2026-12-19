@@ -4,15 +4,19 @@ use crate::layout::{abs_rect, full_layout, Overrides, Solved};
 use proto::{scene::{SceneIndex, SceneSnapshot}, Rect};
 use std::{sync::mpsc::{self, Receiver, Sender}, thread, time::Duration};
 
-pub struct LayoutResult {
+/// Everything the render thread may look at, produced together from one snapshot.
+/// Hit-testing, gesture start and gesture drawing use only this, never the newest commit.
+pub struct Displayed {
     pub version: u64,
-    pub rects: Vec<Rect>,
+    pub snapshot: Box<SceneSnapshot>,
+    pub index: SceneIndex,
     pub solved: Solved,
+    pub rects: Vec<Rect>, // draw list for this snapshot
 }
 
 pub struct LayoutWorker {
     tx: Sender<(u64, Box<SceneSnapshot>, (f32, f32), Overrides)>,
-    rx: Receiver<Result<LayoutResult, String>>,
+    rx: Receiver<Result<Displayed, String>>,
 }
 
 impl LayoutWorker {
@@ -45,7 +49,7 @@ impl LayoutWorker {
                         if hidden { color[3] = 0.0; }
                         rects.push(Rect { x: r.x, y: r.y, w: r.w, h: r.h, color });
                     }
-                    Ok(LayoutResult { version, rects, solved })
+                    Ok(Displayed { version, snapshot: snap, index: idx, solved, rects })
                 })();
                 if done.send(result).is_err() { break; }
             }
@@ -57,5 +61,5 @@ impl LayoutWorker {
         let _ = self.tx.send((version, snap, size, overrides));
     }
 
-    pub fn try_result(&self) -> Option<Result<LayoutResult, String>> { self.rx.try_recv().ok() }
+        pub fn try_result(&self) -> Option<Result<Displayed, String>> { self.rx.try_recv().ok() }
 }

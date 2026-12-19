@@ -8,7 +8,7 @@
 
 use log::{debug, info, warn};
 use proto::{Hello, Shm};
-use sdk::{on_click, on_drag, Cut, Len, NodeSpec, Prop, RectField, SceneBuilder, NO_NODE};
+use sdk::{on_click, on_drag, Cut, Len, NodeSpec, Prop, SceneBuilder, NO_NODE};
 use std::{
     io::{self, ErrorKind, Read},
     os::unix::net::UnixStream,
