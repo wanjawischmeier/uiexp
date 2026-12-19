@@ -125,16 +125,16 @@ fn base_style(nd: &WireNode, ov: &Overrides) -> Style {
         ..Default::default()
     };
     s.align_items = match nd.align_items {
-        1 => Some(AlignItems::Start),
-        2 => Some(AlignItems::Center),
-        3 => Some(AlignItems::End),
-        _ => None, // stretch
+        1 => AlignItems::START,
+        2 => AlignItems::CENTER,
+        3 => AlignItems::END,
+        _ => AlignItems::STRETCH,
     };
     s.justify_content = match nd.justify {
-        1 => Some(JustifyContent::Center),
-        2 => Some(JustifyContent::End),
-        3 => Some(JustifyContent::SpaceBetween),
-        _ => None, // start
+        1 => JustifyContent::CENTER,
+        2 => JustifyContent::END,
+        3 => JustifyContent::SPACE_BETWEEN,
+        _ => JustifyContent::START,
     };
     if let Some(v) = ovr(ov, nd.id, Prop::Width) {
         s.size.width = Dimension::length(sane(v));
@@ -222,8 +222,10 @@ pub fn full_layout_text(
     }
 
     let root = tn[idx.root].expect("root built");
-    tree.compute_layout_with_measure(root, definite(rw, rh), |k, a, _, c, _| measure_cb(k, a, c))
-        .map_err(te)?;
+    tree.compute_layout_with_measure(root, definite(rw, rh), |inputs, _, ctx, style| {
+        taffy::compute_leaf_layout(inputs, style, |_, _| 0.0, |k, a| measure_cb(k, a, ctx))
+    })
+    .map_err(te)?;
 
     let mut out = Solved { rects: vec![LRect::default(); idx.n], texts: texts.to_vec() };
     out.texts.resize(idx.n, None);
@@ -392,7 +394,9 @@ impl Island {
         let w = sane(ovr(&self.overrides, id, Prop::Width).unwrap_or(root.w));
         let h = sane(ovr(&self.overrides, id, Prop::Height).unwrap_or(root.h));
         self.tree
-            .compute_layout_with_measure(self.tn[0], definite(w, h), |k, a, _, c, _| measure_cb(k, a, c))
+            .compute_layout_with_measure(self.tn[0], definite(w, h), |inputs, _, ctx, style| {
+                taffy::compute_leaf_layout(inputs, style, |_, _| 0.0, |k, a| measure_cb(k, a, ctx))
+            })
             .map_err(te)?;
         for k in 0..self.tn.len() {
             self.rects[k] = read_rect(&self.tree, self.tn[k])?;

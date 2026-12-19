@@ -130,7 +130,6 @@ pub fn break_lines(s: &Shaped, max_w: Option<f32>, mut f: impl FnMut(Range<usize
             f(start..i, vis); // a single word wider than the box: break mid-word
             start = i;
             x = 0.0;
-            vis = 0.0;
             last_break = None;
         }
         x += gl.advance;
