@@ -1,0 +1,31 @@
+name: uiexp
+version: "0.1"
+summary: Renderd graphical app with demo2 backend
+description: |
+  A graphical Wayland application and its backend service.
+base: core24
+confinement: strict
+grade: devel
+
+apps:
+  renderd:
+    extensions: [gpu]
+    command-chain: [bin/wayland-launch]
+    command: bin/renderd
+    plugs:
+      - wayland
+      - opengl
+
+  demo2:
+    daemon: simple
+    restart-condition: always
+    command: bin/demo2
+
+parts:
+  app:
+    plugin: rust
+    source: .
+    rust-path:
+      - renderd
+      - demo2
+    rust-channel: stable

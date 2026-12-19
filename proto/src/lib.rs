@@ -85,7 +85,9 @@ pub struct Header {
     pub snap_commit_ns: AtomicU64,
     pub ended_seq: AtomicU64,
     pub ended_id: AtomicU32,
-    pub _reserved: [u8; 12],
+    pub dropped_frames: AtomicU32,
+    pub fps_milli: AtomicU32,
+    pub _reserved: u32,
 }
 
 const _: () = assert!(size_of::<Header>() == 128);
@@ -123,7 +125,9 @@ impl Header {
             snap_commit_ns: AtomicU64::new(0),
             ended_seq: AtomicU64::new(0),
             ended_id: AtomicU32::new(0),
-            _reserved: [0; 12],
+            dropped_frames: AtomicU32::new(0),
+            fps_milli: AtomicU32::new(0),
+            _reserved: 0,
         }
     }
 }

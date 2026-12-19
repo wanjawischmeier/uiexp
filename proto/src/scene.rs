@@ -13,7 +13,7 @@ pub const MAX_NODES: usize = 1024;
 pub const MAX_BEHAVIORS: usize = 8;
 pub const MAX_CUTS: usize = 16;
 pub const MAX_DEPTH: usize = 64;
-pub const MAX_LEASE_NODES: usize = 500; // rough guess
+pub const MAX_LEASE_NODES: usize = 18; // rough guess
 pub const MAX_TEXTS: usize = 64;
 pub const MAX_TEXT_BYTES: usize = 120;
 

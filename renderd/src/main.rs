@@ -207,6 +207,7 @@ struct App {
     client_rects: u32,
     stats: Stats,
     total_frames: u64,
+    dropped_frames: u64,
     start: Instant,
     last_frame: Instant,
     last_report: Instant,
@@ -244,6 +245,7 @@ impl App {
             client_rects: 0,
             stats: Stats::default(),
             total_frames: 0,
+            dropped_frames: 0,
             start: now,
             last_frame: now,
             last_report: now,
@@ -326,6 +328,7 @@ impl App {
         self.stats.interval_max_us = self.stats.interval_max_us.max(interval_us);
         if interval > Duration::from_millis(20) {
             self.stats.slow_frames += 1;
+            self.dropped_frames += ((interval.as_secs_f64() * 60.0).floor() as u64).saturating_sub(1).max(1);
         }
 
         // 1. attach/detach events
@@ -450,6 +453,7 @@ impl App {
             s.shm.set_window(lw as u32, lh as u32);
             s.shm.set_mouse(self.mouse.0, self.mouse.1, self.buttons);
             s.shm.header().frames_presented.store(self.total_frames, Ordering::Relaxed);
+            s.shm.header().dropped_frames.store(self.dropped_frames.min(u32::MAX as u64) as u32, Ordering::Relaxed);
         }
 
         // 4. renderd-local overlay: proves the daemon keeps animating independent of the app
@@ -494,13 +498,17 @@ impl App {
         }
         let st = &self.stats;
         let n = st.frames.max(1) as u64;
+        let fps = st.frames as f64 / elapsed.as_secs_f64();
+        if let Some(s) = &self.session {
+            s.shm.header().fps_milli.store((fps * 1000.0).round() as u32, Ordering::Relaxed);
+        }
         let (sid, gen, pid) = match &self.session {
             Some(s) => (s.id as i64, s.last_gen, s.pid),
             None => (-1, 0, 0),
         };
         info!(
             "stats: fps={:.1} frame_ms avg={:.2} max={:.2} slow(>20ms)={} | cpu_us read avg={} max={} work avg={} max={} | acquire_max={}us present_max={}us | client session={} pid={} gen={} rects={} updates={} torn={} retries={} latency_us last={} max={}",
-            st.frames as f64 / elapsed.as_secs_f64(),
+            fps,
             st.interval_sum_us as f64 / n as f64 / 1000.0,
             st.interval_max_us as f64 / 1000.0,
             st.slow_frames,
@@ -694,6 +702,7 @@ impl ApplicationHandler for App {
                 if let Some(g) = self.gfx.as_mut() {
                     g.resize(s.width, s.height);
                 }
+                self.layout_retry = self.session.is_some();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 info!("scale factor changed to {scale_factor}");

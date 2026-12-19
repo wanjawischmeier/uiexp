@@ -48,7 +48,7 @@ fn parse_args() -> Args {
     args
 }
 
-fn build_scene(tick: u64, ack: u64, sidebar_width: f32, slider_width: f32, menu_open: bool, selected: u32) -> Box<proto::scene::SceneSnapshot> {
+fn build_scene(tick: u64, ack: u64, sidebar_width: f32, slider_width: f32, menu_open: bool, selected: u32, dropped_frames: u64, fps: f32) -> Box<proto::scene::SceneSnapshot> {
     let split = on_drag(1, 5).lease(3).record(|g| {
         g.set(4, Prop::Width, (g.start(4, Prop::Width) + g.pointer_dx()).clamp(130.0, 360.0));
     }).unwrap();
@@ -56,18 +56,18 @@ fn build_scene(tick: u64, ack: u64, sidebar_width: f32, slider_width: f32, menu_
         g.set(20, Prop::Width, (g.start(20, Prop::Width) + g.pointer_dx()).clamp(24.0, 220.0));
     }).unwrap();
     // Clicks need a valid program/output; writing the node's captured height back is a no-op.
-    let click = |id, node| on_click(id, node).lease(3).record(|g| {
+    let click = |id, node| on_click(id, node).lease(node).record(|g| {
         g.set(node, Prop::Height, g.start(node, Prop::Height));
     }).unwrap();
-    let menu_click = on_click(102, 9).lease(3).record(|g| {
+    let menu_click = on_click(102, 9).lease(10).record(|g| {
         g.set(10, Prop::Height, 112.0);
         g.set(10, Prop::Visibility, 1.0);
     }).unwrap();
-    let option_a = on_click(103, 11).lease(3).record(|g| {
+    let option_a = on_click(103, 11).lease(10).record(|g| {
         g.set(10, Prop::Visibility, 0.0);
         g.set(10, Prop::Height, 0.0);
     }).unwrap();
-    let option_b = on_click(104, 12).lease(3).record(|g| {
+    let option_b = on_click(104, 12).lease(10).record(|g| {
         g.set(10, Prop::Visibility, 0.0);
         g.set(10, Prop::Height, 0.0);
     }).unwrap();
@@ -77,10 +77,12 @@ fn build_scene(tick: u64, ack: u64, sidebar_width: f32, slider_width: f32, menu_
     let label = [0.92, 0.94, 1.0, 1.0];
     let mut scene = SceneBuilder::new();
     scene.ack(ack)
-        .node(NodeSpec::new(1, NO_NODE).size(Len::px(800.0), Len::px(600.0)).column().color([0.08, 0.09, 0.13, 1.0]))
+        .node(NodeSpec::new(1, NO_NODE).column().color([0.08, 0.09, 0.13, 1.0]))
         .node(NodeSpec::new(2, 1).height(Len::px(42.0)).shrink(0.0).padding(8.0).gap(16.0).align_items(AlignItems::Center).color([0.18, 0.2, 0.29, 1.0]))
         .node(NodeSpec::text(30, 2, "renderd text demo", 18.0).text_color(label))
         .node(NodeSpec::text(37, 2, &format!("tick {tick}"), 14.0).text_color([0.6, 0.7, 0.9, 1.0]))
+        .node(NodeSpec::text(39, 2, &format!("renderd {fps:.1} fps"), 13.0).text_color([0.65, 0.85, 0.72, 1.0]))
+        .node(NodeSpec::text(40, 2, &format!("dropped {dropped_frames}"), 13.0).text_color([0.95, 0.68, 0.5, 1.0]))
         .node(NodeSpec::new(3, 1).grow(1.0).basis(Len::px(0.0)).row())
         .node(NodeSpec::new(4, 3).width(Len::px(sidebar_width)).min_width(Len::px(130.0)).max_width(Len::px(360.0)).shrink(0.0).column().color([0.13, 0.15, 0.22, 1.0]).radius(14.0).border(1.0, [0.32, 0.36, 0.5, 1.0]))
         .node(NodeSpec::new(5, 3).width(Len::px(8.0)).shrink(0.0).hit().color([0.85, 0.68, 0.25, 1.0]))
@@ -108,10 +110,22 @@ fn build_scene(tick: u64, ack: u64, sidebar_width: f32, slider_width: f32, menu_
                 .shrink(0.0),
         )
         .node(NodeSpec::new(13, 6).grow(1.0).basis(Len::px(0.0)).row().wrap().gap(8.0).freeze(Freeze::Sizes).color([0.13, 0.16, 0.2, 1.0]))
-        .node(NodeSpec::new(14, 13).size(Len::px(160.0), Len::px(90.0)).color([0.35, 0.2, 0.22, 1.0]).radius(12.0).border(2.0, [0.8, 0.42, 0.42, 1.0]))
-        .node(NodeSpec::new(15, 13).size(Len::px(160.0), Len::px(90.0)).color([0.2, 0.32, 0.35, 1.0]).radius(12.0).border(2.0, [0.36, 0.75, 0.72, 1.0]))
-        .node(NodeSpec::new(16, 13).size(Len::px(160.0), Len::px(90.0)).color([0.34, 0.3, 0.18, 1.0]).radius(12.0).border(2.0, [0.78, 0.68, 0.34, 1.0]))
-        .node(NodeSpec::new(17, 13).size(Len::px(160.0), Len::px(90.0)).color([0.25, 0.23, 0.36, 1.0]).radius(12.0).border(2.0, [0.58, 0.5, 0.82, 1.0]))
+        .node(NodeSpec::new(14, 13).height(Len::px(90.0)).min_width(Len::px(140.0)).max_width(Len::px(240.0)).grow(1.0).basis(Len::px(160.0)).column().padding(8.0).color([0.35, 0.2, 0.22, 1.0]).radius(12.0).border(2.0, [0.8, 0.42, 0.42, 1.0]))
+        .node(NodeSpec::new(41, 14).grow(1.0).basis(Len::px(0.0)).row().gap(6.0).color([0.52, 0.25, 0.28, 1.0]).radius(5.0))
+        .node(NodeSpec::new(42, 41).grow(1.0).color([0.9, 0.48, 0.42, 1.0]).radius(4.0))
+        .node(NodeSpec::new(43, 41).grow(1.0).color([0.72, 0.32, 0.34, 1.0]).radius(4.0))
+        .node(NodeSpec::new(15, 13).height(Len::px(90.0)).min_width(Len::px(140.0)).max_width(Len::px(240.0)).grow(1.0).basis(Len::px(160.0)).column().padding(8.0).color([0.2, 0.32, 0.35, 1.0]).radius(12.0).border(2.0, [0.36, 0.75, 0.72, 1.0]))
+        .node(NodeSpec::new(44, 15).grow(1.0).basis(Len::px(0.0)).row().gap(6.0).color([0.2, 0.43, 0.44, 1.0]).radius(5.0))
+        .node(NodeSpec::new(45, 44).grow(1.0).color([0.3, 0.72, 0.68, 1.0]).radius(4.0))
+        .node(NodeSpec::new(46, 44).grow(1.0).color([0.24, 0.54, 0.58, 1.0]).radius(4.0))
+        .node(NodeSpec::new(16, 13).height(Len::px(90.0)).min_width(Len::px(140.0)).max_width(Len::px(240.0)).grow(1.0).basis(Len::px(160.0)).column().padding(8.0).color([0.34, 0.3, 0.18, 1.0]).radius(12.0).border(2.0, [0.78, 0.68, 0.34, 1.0]))
+        .node(NodeSpec::new(47, 16).grow(1.0).basis(Len::px(0.0)).row().gap(6.0).color([0.48, 0.4, 0.2, 1.0]).radius(5.0))
+        .node(NodeSpec::new(48, 47).grow(1.0).color([0.82, 0.68, 0.34, 1.0]).radius(4.0))
+        .node(NodeSpec::new(49, 47).grow(1.0).color([0.66, 0.52, 0.25, 1.0]).radius(4.0))
+        .node(NodeSpec::new(17, 13).height(Len::px(90.0)).min_width(Len::px(140.0)).max_width(Len::px(240.0)).grow(1.0).basis(Len::px(160.0)).column().padding(8.0).color([0.25, 0.23, 0.36, 1.0]).radius(12.0).border(2.0, [0.58, 0.5, 0.82, 1.0]))
+        .node(NodeSpec::new(50, 17).grow(1.0).basis(Len::px(0.0)).row().gap(6.0).color([0.36, 0.32, 0.5, 1.0]).radius(5.0))
+        .node(NodeSpec::new(51, 50).grow(1.0).color([0.66, 0.56, 0.86, 1.0]).radius(4.0))
+        .node(NodeSpec::new(52, 50).grow(1.0).color([0.48, 0.4, 0.7, 1.0]).radius(4.0))
         .node(NodeSpec::new(18, 6).height(Len::px(44.0)).shrink(0.0).row().color([0.16, 0.18, 0.24, 1.0]))
         .node(NodeSpec::new(20, 18).width(Len::px(slider_width)).shrink(0.0).hit().color([0.3, 0.62, 0.8 + (tick % 2) as f32 * 0.05, 1.0]))
         .node(NodeSpec::new(19, 18).grow(1.0).basis(Len::px(0.0)).color([0.24, 0.26, 0.32, 1.0]))
@@ -200,7 +214,9 @@ fn run_session(mut stream: UnixStream, shm: Shm, hello: Hello, args: &Args) {
             thread::sleep(Duration::from_secs(2));
         }
 
-        let scene = build_scene(tick, last_end_seq, sidebar_width, slider_width, menu_open, selected);
+        let dropped = shm.header().dropped_frames.load(Ordering::Relaxed) as u64;
+        let fps = shm.header().fps_milli.load(Ordering::Relaxed) as f32 / 1000.0;
+        let scene = build_scene(tick, last_end_seq, sidebar_width, slider_width, menu_open, selected, dropped, fps);
 
         let t0 = Instant::now();
         let generation = shm.commit_snapshot(&scene);
