@@ -8,7 +8,7 @@
 
 use log::{debug, info, warn};
 use proto::{Hello, Shm};
-use sdk::{on_drag, Cut, Len, NodeSpec, Prop, RectField, SceneBuilder, NO_NODE};
+use sdk::{on_drag, Freeze, Len, NodeSpec, Prop, RectField, SceneBuilder, NO_NODE};
 use std::{
     io::{self, ErrorKind, Read},
     os::unix::net::UnixStream,
@@ -49,7 +49,7 @@ fn parse_args() -> Args {
 }
 
 fn build_scene(tick: u64, ack: u64, left_width: f32) -> Box<proto::scene::SceneSnapshot> {
-    let behavior = on_drag(1, 4).lease(2).cut(Cut::ChildrenOf(5)).record(|g| {
+    let behavior = on_drag(1, 4).lease(2).record(|g| {
         let w = (g.start(3, Prop::Width) + g.pointer_dx())
             .clamp(120.0, g.read(2, RectField::W) - 128.0).snap(8.0);
         g.set(3, Prop::Width, w);
@@ -60,7 +60,7 @@ fn build_scene(tick: u64, ack: u64, left_width: f32) -> Box<proto::scene::SceneS
         .node(NodeSpec::new(2, 1).size(Len::px(800.0), Len::px(600.0)).row())
         .node(NodeSpec::new(3, 2).width(Len::px(left_width)).shrink(0.0).color([0.18, 0.22, 0.36, 1.0]))
         .node(NodeSpec::new(4, 2).width(Len::px(8.0)).shrink(0.0).hit().color([0.8, 0.65, 0.2, 1.0]))
-        .node(NodeSpec::new(5, 2).grow(1.0).basis(Len::px(0.0)).min_width(Len::px(120.0)).color([0.15, 0.3 + (tick % 3) as f32 * 0.05, 0.22, 1.0]))
+        .node(NodeSpec::new(5, 2).grow(1.0).basis(Len::px(0.0)).min_width(Len::px(120.0)).freeze(Freeze::Sizes).color([0.15, 0.3 + (tick % 3) as f32 * 0.05, 0.22, 1.0]))
         .behavior(behavior);
     scene.finish().expect("valid divider scene")
 }

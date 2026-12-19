@@ -8,7 +8,7 @@ mod worker;
 
 use gfx::Gfx;
 use gesture::ActiveGesture;
-use layout::{LRect, Overrides};
+use layout::{Overrides, Solved};
 use worker::Displayed;
 use ipc::IpcEvent;
 use log::{debug, error, info, warn};
@@ -74,6 +74,76 @@ struct Session {
     last_update: Option<Instant>,
 }
 
+const HOLD_MAX: Duration = Duration::from_millis(1000);
+
+/// What the user sees after a behavior ended, until the worker's answer (version >=
+/// `release_version`) lands. Built once per gesture end, bounded by the node cap.
+struct Tail {
+    solved: Solved, // displayed layout patched with the island's last rects
+    own_visible: Vec<bool>,
+    hidden: Vec<bool>,
+    rects: Vec<Rect>, // the draw list currently on screen
+    release_version: u64,
+    deadline: Instant,
+}
+
+/// The layout the user is looking at: the tail if there is one, else the worker's bundle.
+struct View<'a> {
+    d: &'a Displayed,
+    solved: &'a Solved,
+    own_visible: &'a [bool],
+    hidden: &'a [bool],
+    rects: &'a [Rect],
+}
+
+fn view<'a>(d: &'a Option<Displayed>, t: &'a Option<Tail>) -> Option<View<'a>> {
+    let d = d.as_ref()?;
+    Some(match t {
+        Some(t) => View { d, solved: &t.solved, own_visible: &t.own_visible, hidden: &t.hidden, rects: &t.rects },
+        None => View { d, solved: &d.solved, own_visible: &d.own_visible, hidden: &d.hidden, rects: &d.rects },
+    })
+}
+
+/// One frame of a running behavior on top of the view it started from. O(nodes).
+fn compose(v: &View, g: &ActiveGesture, own: &mut Vec<bool>, hidden: &mut Vec<bool>, draw: &mut Vec<Rect>) {
+    let nodes = v.d.snapshot.nodes();
+    let idx = &v.d.index;
+    own.clear();
+    own.extend(nodes.iter().enumerate().map(|(i, n)| g.island.visibility(n.id).map_or(v.own_visible[i], |x| x > 0.0)));
+    hidden.clear();
+    hidden.resize(nodes.len(), false);
+    draw.clear();
+    draw.resize(nodes.len(), Rect::default());
+    for &i in &idx.preorder {
+        let p = idx.parent[i];
+        hidden[i] = !own[i] || p.is_some_and(|p| hidden[p]);
+        let local = g.island.rect(nodes[i].id).unwrap_or(v.solved.rects[i]);
+        let (px, py) = p.map_or((0.0, 0.0), |p| (draw[p].x, draw[p].y));
+        let mut color = nodes[i].color;
+        if hidden[i] {
+            color[3] = 0.0;
+        }
+        draw[i] = Rect { x: px + local.x, y: py + local.y, w: local.w, h: local.h, color };
+    }
+}
+
+fn make_tail(v: &View, g: &ActiveGesture, own: &[bool], hidden: &[bool], draw: &[Rect], release_version: u64) -> Tail {
+    let mut solved = v.solved.clone();
+    for (i, n) in v.d.snapshot.nodes().iter().enumerate() {
+        if let Some(r) = g.island.rect(n.id) {
+            solved.rects[i] = r;
+        }
+    }
+    Tail {
+        solved,
+        own_visible: own.to_vec(),
+        hidden: hidden.to_vec(),
+        rects: draw.to_vec(),
+        release_version,
+        deadline: Instant::now() + HOLD_MAX,
+    }
+}
+
 struct App {
     gfx: Option<Gfx>,
     rx: Receiver<IpcEvent>,
@@ -89,8 +159,10 @@ struct App {
     draw_buf: Vec<Rect>,
     overrides: Overrides,
     active_gesture: Option<ActiveGesture>,
-    active_click: bool,
+    tail: Option<Tail>,
     press_origin: Option<(f32, f32)>,
+    press_node: Option<u32>, // node under the pointer at press (resolved against what was visible)
+    own_buf: Vec<bool>,
     end_seq: u64,
     pending_events: VecDeque<(u64, Vec<(u32, u8, f32)>)>,
     client_rects: u32,
@@ -122,8 +194,10 @@ impl App {
             draw_buf: Vec::with_capacity(proto::scene::MAX_NODES),
             overrides: Overrides::new(),
             active_gesture: None,
-            active_click: false,
+            tail: None,
             press_origin: None,
+            press_node: None,
+            own_buf: Vec::with_capacity(proto::scene::MAX_NODES),
             end_seq: 0,
             pending_events: VecDeque::new(),
             client_rects: 0,
@@ -154,7 +228,8 @@ impl App {
                     self.snap_meta = SnapMeta::default();
                     self.displayed = None;
                     self.active_gesture = None;
-                    self.active_click = false;
+                    self.tail = None;
+                    self.press_node = None;
                     self.accept_from = self.layout_version.wrapping_add(1);
                     self.layout_retry = false;
                 }
@@ -165,7 +240,8 @@ impl App {
                         self.client_rects = 0;
                         self.displayed = None;
                         self.active_gesture = None;
-                        self.active_click = false;
+                        self.tail = None;
+                        self.press_node = None;
                     } else {
                         debug!("ignoring detach of stale session {session}");
                     }
@@ -267,64 +343,54 @@ impl App {
         while let Some(result) = self.layout_worker.try_result() {
             match result {
                 Ok(d) => {
+                    let hold = self.tail.as_ref().map_or(0, |t| t.release_version);
                     let newer = d.version >= self.accept_from
+                        && d.version >= hold
                         && self.displayed.as_ref().map_or(true, |cur| d.version > cur.version);
                     if newer && self.active_gesture.is_none() {
                         gfx.upload_client(&d.rects);
                         self.client_rects = d.rects.len() as u32;
+                        self.tail = None; // the real layout replaces the provisional one
                         if let Some(old) = self.displayed.replace(d) {
                             self.layout_worker.retire(old);
                         }
                     } else {
-                        debug!("discarding stale or leased layout result (version {})", d.version);
+                        debug!("discarding stale, held or leased layout result (version {})", d.version);
                         self.layout_worker.retire(d);
                     }
                 }
                 Err(e) => warn!("layout worker: {e}"),
             }
         }
+        if self.active_gesture.is_none() && self.tail.as_ref().is_some_and(|t| now >= t.deadline) {
+            warn!("hold expired before a layout result arrived; showing the last real layout");
+            self.tail = None;
+            if let Some(d) = self.displayed.as_ref() {
+                gfx.upload_client(&d.rects);
+                self.client_rects = d.rects.len() as u32;
+            }
+        }
 
         // 3. renderd -> client state
         let (lw, lh) = gfx.logical_size();
         let mut gesture_failed = false;
-        if let Some(g) = self.active_gesture.as_mut().filter(|_| !self.active_click) {
+        if let Some(g) = self.active_gesture.as_mut() {
             if let Err(e) = g.step(self.mouse, self.start.elapsed().as_secs_f32(), interval.as_secs_f32()) {
                 warn!("gesture layout failed: {e:?}");
                 gesture_failed = true;
-            } else if let Some(d) = self.displayed.as_ref() {
-                let nodes = d.snapshot.nodes();
-                self.hidden_buf.clear();
-                self.hidden_buf.resize(nodes.len(), false);
-                for &i in &d.index.preorder {
-                    let own = g.island.visibility(nodes[i].id).map_or(d.own_visible[i], |v| v > 0.0);
-                    self.hidden_buf[i] = !own || d.index.parent[i].is_some_and(|p| self.hidden_buf[p]);
-                }
-                self.draw_buf.clear();
-                for (i, nd) in nodes.iter().enumerate() {
-                    let mut r = LRect::default();
-                    let mut cur = Some(i);
-                    while let Some(j) = cur {
-                        let local = g.island.rect(nodes[j].id).unwrap_or(d.solved.rects[j]);
-                        r.x += local.x;
-                        r.y += local.y;
-                        if j == i { r.w = local.w; r.h = local.h; }
-                        cur = d.index.parent[j];
-                    }
-                    let mut color = nd.color;
-                    if self.hidden_buf[i] { color[3] = 0.0; }
-                    self.draw_buf.push(Rect { x: r.x, y: r.y, w: r.w, h: r.h, color });
-                }
+            } else if let Some(v) = view(&self.displayed, &self.tail) {
+                compose(&v, g, &mut self.own_buf, &mut self.hidden_buf, &mut self.draw_buf);
                 gfx.upload_client(&self.draw_buf);
                 self.client_rects = self.draw_buf.len() as u32;
             }
         }
         if gesture_failed {
             self.active_gesture = None;
-            self.active_click = false;
             self.press_origin = None;
-            if let Some(d) = self.displayed.as_ref() {
-                gfx.upload_client(&d.rects);
-                self.client_rects = d.rects.len() as u32;
+            self.press_node = None;
+            if let Some(v) = view(&self.displayed, &self.tail) {
+                gfx.upload_client(v.rects);
+                self.client_rects = v.rects.len() as u32;
             }
         }
         if let Some(s) = &self.session {
@@ -405,25 +471,115 @@ impl App {
         self.last_report = Instant::now();
     }
 
-    /// Topmost hittable node under `p`, resolved against the displayed scene only.
+    /// Topmost hittable node under `p`, resolved against what is on screen.
     fn hit_test(&self, p: (f32, f32)) -> Option<u32> {
-        let d = self.displayed.as_ref()?;
-        d.snapshot.nodes().iter().enumerate().rev().find(|(i, nd)| {
-            nd.flags & proto::scene::FLAG_HIT != 0 && !d.hidden[*i] && {
-                let r = layout::abs_rect(&d.index, &d.solved, *i);
+        let v = view(&self.displayed, &self.tail)?;
+        v.d.snapshot.nodes().iter().enumerate().rev().find(|(i, nd)| {
+            nd.flags & proto::scene::FLAG_HIT != 0 && !v.hidden[*i] && {
+                let r = layout::abs_rect(&v.d.index, v.solved, *i);
                 p.0 >= r.x && p.0 <= r.x + r.w && p.1 >= r.y && p.1 <= r.y + r.h
             }
         }).map(|(_, nd)| nd.id)
     }
 
-    /// After a gesture is abandoned: show the displayed scene again, and resubmit the newest
-    /// commit in case results were discarded while the gesture ran.
+    fn events_backlogged(&self) -> bool {
+        self.snapshot.ack_seq.saturating_add(proto::EVENT_CAPACITY as u64) <= self.end_seq
+    }
+
+    /// Index of a resolved behavior of `kind` triggered by `node`.
+    fn find_behavior(&self, node: u32, kind: u8) -> Option<usize> {
+        let d = self.displayed.as_ref()?;
+        d.snapshot.behaviors().iter().enumerate().position(|(bi, b)| {
+            b.trigger_node == node && b.button == 0 && b.trigger_kind == kind
+                && d.behaviors.get(bi).is_some_and(|r| r.is_some())
+        })
+    }
+
+    fn begin_behavior(&self, bi: usize, pointer: (f32, f32)) -> Option<ActiveGesture> {
+        let v = view(&self.displayed, &self.tail)?;
+        let resolved = v.d.behaviors.get(bi)?.as_ref()?;
+        match ActiveGesture::begin_resolved(&v.d.snapshot, &v.d.index, v.solved, &self.overrides, bi, resolved, pointer) {
+            Ok(g) => {
+                if let Some(dm) = g.demotion {
+                    warn!("behavior {} demoted: {dm:?}", g.behavior_id);
+                }
+                Some(g)
+            }
+            Err(e) => {
+                warn!("behavior rejected: {e:?}");
+                None
+            }
+        }
+    }
+
+    /// Left button released: end the running drag, or fire a click if the pointer is
+    /// still on the node that was pressed. A click is a behavior with one active frame.
+    fn release_left(&mut self) {
+        self.press_origin = None;
+        let pressed = self.press_node.take();
+        if let Some(g) = self.active_gesture.take() {
+            self.end_behavior(g);
+            return;
+        }
+        let Some(node) = pressed else { return };
+        if self.events_backlogged() || self.hit_test(self.mouse) != Some(node) {
+            return;
+        }
+        let Some(bi) = self.find_behavior(node, TRIGGER_CLICK) else { return };
+        let Some(mut g) = self.begin_behavior(bi, self.mouse) else { return };
+        if let Err(e) = g.step(self.mouse, self.start.elapsed().as_secs_f32(), 0.0) {
+            warn!("click layout failed: {e:?}");
+            return;
+        }
+        self.end_behavior(g);
+    }
+
+    fn end_behavior(&mut self, mut g: ActiveGesture) {
+        self.end_seq = self.end_seq.wrapping_add(1).max(1);
+        let behavior_id = g.behavior_id;
+        let revert = g.on_end == END_REVERT;
+        let ended_values: Vec<(u32, u8, f32)> = if revert {
+            Vec::new()
+        } else {
+            g.finals().iter().map(|(r, v)| (r.node, r.prop, *v)).collect()
+        };
+        if revert {
+            let _ = g.cancel();
+            self.abort_gesture_view();
+        } else {
+            for (target, value) in g.finals() {
+                self.overrides.insert((target.node, target.prop), *value);
+            }
+            self.enter_tail(&g);
+        }
+        if let Some(session) = &self.session {
+            session.shm.publish_behavior_ended(self.end_seq, behavior_id, &ended_values);
+            self.pending_events.push_back((self.end_seq, ended_values));
+        }
+    }
+
+    /// Submit the final layout job, show the gesture's last frame and hold it until a result
+    /// that contains the final overrides arrives.
+    fn enter_tail(&mut self, g: &ActiveGesture) {
+        self.submit_layout();
+        let release_version = self.layout_version;
+        let Some(gfx) = self.gfx.as_mut() else { return };
+        let Some(v) = view(&self.displayed, &self.tail) else { return };
+        compose(&v, g, &mut self.own_buf, &mut self.hidden_buf, &mut self.draw_buf);
+        gfx.upload_client(&self.draw_buf);
+        self.client_rects = self.draw_buf.len() as u32;
+        let tail = make_tail(&v, g, &self.own_buf, &self.hidden_buf, &self.draw_buf, release_version);
+        self.tail = Some(tail);
+    }
+
+    /// After a gesture is abandoned: show what was on screen before it, and resubmit the
+    /// newest commit in case results were discarded while it ran.
     fn abort_gesture_view(&mut self) {
-        self.active_click = false;
-        self.press_origin = None; // otherwise the next CursorMoved restarts the drag
-        if let (Some(gfx), Some(d)) = (self.gfx.as_mut(), self.displayed.as_ref()) {
-            gfx.upload_client(&d.rects);
-            self.client_rects = d.rects.len() as u32;
+        self.press_origin = None;
+        self.press_node = None;
+        if let (Some(gfx), Some(v)) = (self.gfx.as_mut(), view(&self.displayed, &self.tail)) {
+            gfx.upload_client(v.rects);
+            self.client_rects = v.rects.len() as u32;
         }
         if self.session.is_some() {
             self.submit_layout();
@@ -494,27 +650,13 @@ impl ApplicationHandler for App {
                     let sf = g.window.scale_factor();
                     self.mouse = ((position.x / sf) as f32, (position.y / sf) as f32);
                 }
-                                let event_queue_full = self.snapshot.ack_seq.saturating_add(proto::EVENT_CAPACITY as u64) <= self.end_seq;
-                if self.active_gesture.is_none() && !event_queue_full {
-                    if let Some(press) = self.press_origin {
-                        if let Some(hit) = self.hit_test(press) {
-                            if let Some(d) = self.displayed.as_ref() {
-                                let found = d.snapshot.behaviors().iter().enumerate().position(|(bi, b)| {
-                                    b.trigger_node == hit && b.button == 0 && b.trigger_kind == TRIGGER_DRAG
-                                        && d.behaviors.get(bi).is_some_and(|r| r.is_some())
-                                });
-                                if let Some(bi) = found {
-                                    let b = &d.snapshot.behaviors()[bi];
-                                    let (dx, dy) = (self.mouse.0 - press.0, self.mouse.1 - press.1);
-                                    if dx * dx + dy * dy >= b.slop_px.max(0.0).powi(2) {
-                                        if let Some(resolved) = d.behaviors[bi].as_ref() {
-                                            match ActiveGesture::begin_resolved(&d.snapshot, &d.index, &d.solved, &self.overrides, bi, resolved, press) {
-                                                Ok(g) => self.active_gesture = Some(g),
-                                                Err(e) => warn!("gesture rejected: {e:?}"),
-                                            }
-                                        }
-                                    }
-                                }
+                if self.active_gesture.is_none() && !self.events_backlogged() {
+                    if let (Some(press), Some(node)) = (self.press_origin, self.press_node) {
+                        if let Some(bi) = self.find_behavior(node, TRIGGER_DRAG) {
+                            let slop = self.displayed.as_ref().map_or(0.0, |d| d.snapshot.behaviors()[bi].slop_px.max(0.0));
+                            let (dx, dy) = (self.mouse.0 - press.0, self.mouse.1 - press.1);
+                            if dx * dx + dy * dy >= slop * slop {
+                                self.active_gesture = self.begin_behavior(bi, press);
                             }
                         }
                     }
@@ -531,50 +673,12 @@ impl ApplicationHandler for App {
                     self.buttons |= bit;
                     if button == MouseButton::Left && self.active_gesture.is_none() {
                         self.press_origin = Some(self.mouse);
-                        if let Some(hit) = self.hit_test(self.mouse) {
-                            if let Some(d) = self.displayed.as_ref() {
-                                let found = d.snapshot.behaviors().iter().enumerate().position(|(bi, b)| {
-                                    b.trigger_node == hit && b.button == 0 && b.trigger_kind == TRIGGER_CLICK
-                                        && d.behaviors.get(bi).is_some_and(|r| r.is_some())
-                                });
-                                if let Some(bi) = found {
-                                    if let Some(resolved) = d.behaviors[bi].as_ref() {
-                                        match ActiveGesture::begin_resolved(&d.snapshot, &d.index, &d.solved, &self.overrides, bi, resolved, self.mouse) {
-                                            Ok(g) => { self.active_gesture = Some(g); self.active_click = true; }
-                                            Err(e) => warn!("click rejected: {e:?}"),
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        self.press_node = self.hit_test(self.mouse);
                     }
                 } else {
                     self.buttons &= !bit;
                     if button == MouseButton::Left {
-                        self.press_origin = None;
-                        if let Some(mut g) = self.active_gesture.take() {
-                            if self.active_click { let _ = g.step(self.mouse, self.start.elapsed().as_secs_f32(), 0.0); }
-                            self.active_click = false;
-                            self.end_seq = self.end_seq.wrapping_add(1).max(1);
-                            let behavior_id = g.behavior_id;
-                            let ended_values: Vec<(u32, u8, f32)> = if g.on_end == END_REVERT { Vec::new() } else {
-                                g.finals().iter().map(|(r, v)| (r.node, r.prop, *v)).collect()
-                            };
-                            if g.on_end == END_REVERT {
-                                let mut g = g;
-                                let _ = g.cancel();
-                                self.abort_gesture_view();
-                            } else {
-                                for (target, value) in g.finals() {
-                                    self.overrides.insert((target.node, target.prop), *value);
-                                }
-                                self.submit_layout();
-                            }
-                            if let Some(session) = &self.session {
-                                session.shm.publish_behavior_ended(self.end_seq, behavior_id, &ended_values);
-                                self.pending_events.push_back((self.end_seq, ended_values));
-                            }
-                        }
+                        self.release_left();
                     }
                 }
                 debug!("mouse {button:?} {state:?} -> buttons={:#05b}", self.buttons);

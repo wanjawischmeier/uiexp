@@ -215,10 +215,10 @@ fn island_style(
     } else if frozen {
         if let Some(col) = parent_column {
             let content_sized = nd.flex_basis.kind == 0 && sane(nd.flex_grow) == 0.0;
-            if !col && nd.width.kind == 0 && content_sized {
+            if !col && nd.width.kind == 0 && content_sized && ovr(ov, nd.id, Prop::Width).is_none() {
                 s.size.width = Dimension::length(sane(solved.w));
             }
-            if col && nd.height.kind == 0 && content_sized {
+            if col && nd.height.kind == 0 && content_sized && ovr(ov, nd.id, Prop::Height).is_none() {
                 s.size.height = Dimension::length(sane(solved.h));
             }
         }
@@ -327,7 +327,7 @@ impl Island {
     /// programs away from them).
     pub fn set(&mut self, id: NodeId, prop: Prop, value: f32) -> Result<(), LayoutError> {
         let Some(&k) = self.pos_of.get(&id) else { return Ok(()) };
-        if self.frozen[k] {
+        if self.fixed[k] {
             return Ok(());
         }
         self.overrides.insert((id, prop as u8), if value.is_finite() { value } else { 0.0 });

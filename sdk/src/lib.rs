@@ -6,15 +6,14 @@
 
 use proto::program::{Instr, Op, Output, WireProgram, MAX_OPS, MAX_OUTPUTS, MAX_READS, MAX_STARTS};
 use proto::scene::{
-    resolve_behavior, BehaviorReject, SceneIndex, SceneSnapshot, SnapReject, WireBehavior, WireCut,
-    WireNode, CUT_CHILDREN_OF, CUT_NODE, END_KEEP, END_RELAYOUT_AND_RELEASE, END_REVERT, KEY_ESCAPE, MAX_BEHAVIORS,
-    MAX_CUTS, MAX_NODES,
+    resolve_behavior, BehaviorReject, SceneIndex, SceneSnapshot, SnapReject, WireBehavior, WireNode,
+    END_KEEP, END_RELAYOUT_AND_RELEASE, END_REVERT, KEY_ESCAPE, MAX_BEHAVIORS, MAX_NODES,
 };
 use std::cell::RefCell;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
 pub use proto::program::{NodeId, Prop, Reject, RectField, NO_NODE};
-pub use proto::scene::{Cut, Len};
+pub use proto::scene::Len;
 pub use proto::BehaviorEnded;
 
 // ---------------------------------------------------------------------------------------
@@ -24,11 +23,21 @@ pub use proto::BehaviorEnded;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SdkError {
     Program(Reject),
-    TooManyCuts,
     TooManyNodes,
     TooManyBehaviors,
     Scene(SnapReject),
     Behavior(u32, BehaviorReject), // behavior id
+}
+
+/// How a node's contents are treated while a behavior relayouts around it.
+#[derive(Clone, Copy, Debug)]
+pub enum Freeze {
+    /// Default. The box still flexes, but nothing inside it relayouts.
+    Interior = 0,
+    /// Children keep their size and interior, but their positions reflow (grids, card lists).
+    Sizes = 1,
+    /// Children relayout too, each following its own mode. Counts against the node cap.
+    Live = 2,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -293,7 +302,6 @@ pub enum End {
 
 pub struct DragBuilder {
     b: WireBehavior,
-    cuts: Vec<Cut>,
 }
 
 /// A pointer-drag gesture started by pressing on `node`.
@@ -301,14 +309,14 @@ pub fn on_drag(id: u32, node: NodeId) -> DragBuilder {
     let mut b = WireBehavior::new(id, node, WireProgram::from_parts(&[], &[], &[], &[]).unwrap());
     b.slop_px = 3.0;
     b.on_end = END_KEEP;
-    DragBuilder { b, cuts: Vec::new() }
+    DragBuilder { b }
 }
 
 /// A pointer click that runs its recorded program once on release.
 pub fn on_click(id: u32, node: NodeId) -> DragBuilder {
     let mut b = WireBehavior::new(id, node, WireProgram::from_parts(&[], &[], &[], &[]).unwrap());
     b.trigger_kind = proto::scene::TRIGGER_CLICK;
-    DragBuilder { b, cuts: Vec::new() }
+    DragBuilder { b }
 }
 
 impl DragBuilder {
@@ -325,10 +333,6 @@ impl DragBuilder {
         self.b.scope_root = root;
         self
     }
-    pub fn cut(mut self, cut: Cut) -> Self {
-        self.cuts.push(cut);
-        self
-    }
     pub fn cancel_on_escape(mut self) -> Self {
         self.b.cancel_key = KEY_ESCAPE;
         self
@@ -343,16 +347,6 @@ impl DragBuilder {
     }
     /// Record the per-frame program and finish the behavior.
     pub fn record(mut self, f: impl FnOnce(&Gesture)) -> Result<WireBehavior, SdkError> {
-        if self.cuts.len() > MAX_CUTS {
-            return Err(SdkError::TooManyCuts);
-        }
-        for (i, c) in self.cuts.iter().enumerate() {
-            self.b.cuts[i] = match *c {
-                Cut::Node(n) => WireCut { kind: CUT_NODE, node: n },
-                Cut::ChildrenOf(n) => WireCut { kind: CUT_CHILDREN_OF, node: n },
-            };
-        }
-        self.b.n_cuts = self.cuts.len() as u32;
         self.b.program = Gesture::record(f).map_err(SdkError::Program)?;
         Ok(self.b)
     }
@@ -449,6 +443,10 @@ impl NodeSpec {
     }
     pub fn visible(mut self, visible: bool) -> Self {
         self.0.visible = u8::from(visible);
+        self
+    }
+    pub fn freeze(mut self, f: Freeze) -> Self {
+        self.0.freeze = f as u8;
         self
     }
     /// Make the node take part in hit-testing.
@@ -620,22 +618,12 @@ mod tests {
     }
 
     #[test]
-    fn cuts_are_encoded_on_the_wire() {
-        let b = on_drag(2, 4)
-            .lease(2)
-            .cut(Cut::Node(5))
-            .cut(Cut::ChildrenOf(3))
-            .record(|g| g.set(3, Prop::Width, 1.0))
-            .unwrap();
-        assert_eq!(b.n_cuts, 2);
-        assert_eq!((b.cuts[0].kind, b.cuts[0].node), (CUT_NODE, 5));
-        assert_eq!((b.cuts[1].kind, b.cuts[1].node), (CUT_CHILDREN_OF, 3));
-
-        let mut d = on_drag(3, 4).lease(2);
-        for _ in 0..=MAX_CUTS {
-            d = d.cut(Cut::Node(5));
-        }
-        assert_eq!(d.record(|g| g.set(3, Prop::Width, 1.0)).err(), Some(SdkError::TooManyCuts));
+    fn freeze_modes_are_encoded_on_the_wire() {
+        use proto::scene::{FREEZE_INTERIOR, FREEZE_SIZES};
+        let mut s = SceneBuilder::new();
+        s.node(NodeSpec::new(1, NO_NODE)).node(NodeSpec::new(2, 1).freeze(Freeze::Sizes));
+        let snap = s.finish().unwrap();
+        assert_eq!((snap.nodes[0].freeze, snap.nodes[1].freeze), (FREEZE_INTERIOR, FREEZE_SIZES));
     }
 
     #[test]

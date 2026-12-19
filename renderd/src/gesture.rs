@@ -40,7 +40,7 @@ fn start_value(snap: &SceneSnapshot, idx: &SceneIndex, solved: &Solved, base: &O
         Some(Prop::Width) => r.w,
         Some(Prop::MinWidth) => nd.min_width.value,
         Some(Prop::MaxWidth) => nd.max_width.value,
-        Some(Prop::Visibility) => 1.0,
+        Some(Prop::Visibility) => nd.visible as f32,
         Some(Prop::Height) => r.h,
         Some(Prop::FlexBasis) => {
             if nd.flex_basis.kind == 1 {
@@ -158,53 +158,51 @@ impl ActiveGesture {
 mod tests {
     use super::*;
     use crate::layout::full_layout;
-    use sdk::{on_drag, Cut, Len, NodeSpec, Prop as P, RectField as RF, SceneBuilder, NO_NODE};
+    use sdk::{on_drag, Freeze, Len, NodeSpec, Prop as P, RectField as RF, SceneBuilder, NO_NODE};
 
     fn close(a: f32, b: f32) {
         assert!((a - b).abs() < 0.01, "{a} != {b}");
     }
 
     /// width(3) = snap(clamp(start + dx, 120, row.width - 120), 8)
-    fn drag(cut: Option<Cut>) -> proto::scene::WireBehavior {
-        let mut d = on_drag(1, 4).lease(2);
-        if let Some(c) = cut {
-            d = d.cut(c);
-        }
-        d.record(|g| {
-            let w = (g.start(3, P::Width) + g.pointer_dx())
-                .clamp(120.0, g.read(2, RF::W) - 120.0)
-                .snap(8.0);
-            g.set(3, P::Width, w);
-        })
-        .unwrap()
+    fn drag() -> proto::scene::WireBehavior {
+        on_drag(1, 4)
+            .lease(2)
+            .record(|g| {
+                let w = (g.start(3, P::Width) + g.pointer_dx())
+                    .clamp(120.0, g.read(2, RF::W) - 120.0)
+                    .snap(8.0);
+                g.set(3, P::Width, w);
+            })
+            .unwrap()
     }
 
     // window(1) 800x600 -> row(2) -> [left(3) 300px, divider(4) 8px, right(5) fills -> cards 6, 7]
-    fn divider_scene(cut: Option<Cut>) -> Box<SceneSnapshot> {
+    fn divider_scene(right: Freeze) -> Box<SceneSnapshot> {
         let mut s = SceneBuilder::new();
         s.node(NodeSpec::new(1, NO_NODE).size(Len::px(800.0), Len::px(600.0)))
             .node(NodeSpec::new(2, 1).size(Len::px(800.0), Len::px(600.0)))
             .node(NodeSpec::new(3, 2).width(Len::px(300.0)).shrink(0.0))
             .node(NodeSpec::new(4, 2).width(Len::px(8.0)).shrink(0.0).hit())
-            .node(NodeSpec::new(5, 2).grow(1.0).basis(Len::px(0.0)))
+            .node(NodeSpec::new(5, 2).grow(1.0).basis(Len::px(0.0)).freeze(right))
             .node(NodeSpec::new(6, 5).size(Len::px(50.0), Len::px(50.0)))
             .node(NodeSpec::new(7, 5).size(Len::px(50.0), Len::px(50.0)))
-            .behavior(drag(cut));
+            .behavior(drag());
         s.finish().unwrap()
     }
 
     // right(5) wraps four cards at 25% width each
-    fn cards_scene(cut: Option<Cut>) -> Box<SceneSnapshot> {
+    fn cards_scene() -> Box<SceneSnapshot> {
         let mut s = SceneBuilder::new();
         s.node(NodeSpec::new(1, NO_NODE).size(Len::px(1108.0), Len::px(600.0)))
             .node(NodeSpec::new(2, 1).size(Len::px(1108.0), Len::px(600.0)))
             .node(NodeSpec::new(3, 2).width(Len::px(300.0)).shrink(0.0))
             .node(NodeSpec::new(4, 2).width(Len::px(8.0)).shrink(0.0).hit())
-            .node(NodeSpec::new(5, 2).grow(1.0).basis(Len::px(0.0)).wrap());
+            .node(NodeSpec::new(5, 2).grow(1.0).basis(Len::px(0.0)).wrap().freeze(Freeze::Sizes));
         for id in 6..=9 {
             s.node(NodeSpec::new(id, 5).size(Len::percent(0.25), Len::px(50.0)));
         }
-        s.behavior(drag(cut));
+        s.behavior(drag());
         s.finish().unwrap()
     }
 
@@ -216,7 +214,7 @@ mod tests {
 
     #[test]
     fn full_layout_of_the_divider_scene() {
-        let snap = divider_scene(None);
+        let snap = divider_scene(Freeze::Live);
         let idx = SceneIndex::build(&snap).unwrap();
         let s = full_layout(&snap, &idx, &Overrides::new(), (800.0, 600.0)).unwrap();
         let r = |id: u32| s.rects[idx.index_of[&id]];
@@ -228,7 +226,7 @@ mod tests {
 
     #[test]
     fn layout_survives_hostile_values() {
-        let mut snap = divider_scene(None);
+        let mut snap = divider_scene(Freeze::Live);
         snap.nodes[2].width = Len::px(f32::NAN);
         snap.nodes[3].height = Len::percent(1.0e30);
         snap.nodes[4].flex_grow = -5.0;
@@ -240,7 +238,7 @@ mod tests {
 
     #[test]
     fn island_without_writes_reproduces_the_full_layout() {
-        let snap = divider_scene(None);
+        let snap = divider_scene(Freeze::Live);
         let idx = SceneIndex::build(&snap).unwrap();
         let solved = full_layout(&snap, &idx, &Overrides::new(), (800.0, 600.0)).unwrap();
         let g = ActiveGesture::begin(&snap, &idx, &solved, &Overrides::new(), 0, (304.0, 300.0)).unwrap();
@@ -256,7 +254,7 @@ mod tests {
 
     #[test]
     fn divider_gesture_moves_the_split() {
-        let snap = divider_scene(None);
+        let snap = divider_scene(Freeze::Live);
         let mut g = start(&snap, (800.0, 600.0), (304.0, 300.0));
 
         g.step((404.0, 300.0), 0.016, 0.016).unwrap(); // dx = +100
@@ -278,7 +276,7 @@ mod tests {
 
     #[test]
     fn cut_node_freezes_the_interior_but_the_box_still_flexes() {
-        let snap = divider_scene(Some(Cut::Node(5)));
+        let snap = divider_scene(Freeze::Interior);
         let mut g = start(&snap, (800.0, 600.0), (304.0, 300.0));
         assert_eq!(g.island.node_count(), 4); // row, left, divider, right (cards excluded)
         assert_eq!(g.island.rect(6), None);
@@ -300,7 +298,7 @@ mod tests {
             .node(NodeSpec::new(5, 2).shrink(0.0))
             .node(NodeSpec::new(6, 5).size(Len::px(120.0), Len::px(50.0)))
             .node(NodeSpec::new(7, 2).grow(1.0).basis(Len::px(0.0)))
-            .behavior(drag(Some(Cut::Node(5))));
+            .behavior(drag());
         let snap = s.finish().unwrap();
         let idx = SceneIndex::build(&snap).unwrap();
         let solved = full_layout(&snap, &idx, &Overrides::new(), (800.0, 600.0)).unwrap();
@@ -314,7 +312,7 @@ mod tests {
 
     #[test]
     fn cut_children_keeps_card_sizes_but_rewraps() {
-        let snap = cards_scene(Some(Cut::ChildrenOf(5)));
+        let snap = cards_scene();
         let idx = SceneIndex::build(&snap).unwrap();
         let solved = full_layout(&snap, &idx, &Overrides::new(), (1108.0, 600.0)).unwrap();
         let card = |id: u32| solved.rects[idx.index_of[&id]];
@@ -334,7 +332,7 @@ mod tests {
 
     #[test]
     fn cancel_restores_the_start_layout() {
-        let snap = divider_scene(None);
+        let snap = divider_scene(Freeze::Live);
         let mut g = start(&snap, (800.0, 600.0), (304.0, 300.0));
         g.step((404.0, 300.0), 0.016, 0.016).unwrap();
         close(g.island.rect(3).unwrap().w, 400.0);
@@ -346,7 +344,7 @@ mod tests {
 
     #[test]
     fn sticky_overrides_are_the_new_starting_point() {
-        let snap = divider_scene(None);
+        let snap = divider_scene(Freeze::Live);
         let idx = SceneIndex::build(&snap).unwrap();
         let solved = full_layout(&snap, &idx, &Overrides::new(), (800.0, 600.0)).unwrap();
         let mut base = Overrides::new();

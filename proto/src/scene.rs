@@ -39,6 +39,9 @@ pub const NODE_KIND_BOX: u8 = 0; // other kinds (text, input, surface) are reser
 pub const FLAG_HIT: u32 = 1; // node takes part in hit-testing
 pub const DIR_ROW: u8 = 0;
 pub const DIR_COLUMN: u8 = 1;
+pub const FREEZE_INTERIOR: u8 = 0; // default: the node's contents are frozen
+pub const FREEZE_SIZES: u8 = 1; // children are frozen boxes, their positions still reflow
+pub const FREEZE_LIVE: u8 = 2; // children relayout, each with its own mode
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -52,7 +55,8 @@ pub struct WireNode {
     pub align_items: u8, // 0 stretch, 1 start, 2 center, 3 end
     pub justify: u8,     // 0 start, 1 center, 2 end, 3 space-between
     pub visible: u8,
-    pub _pad: [u8; 2],
+    pub freeze: u8, // FREEZE_*; unknown values behave like FREEZE_INTERIOR
+    pub _pad: u8,
     pub width: Len,
     pub height: Len,
     pub min_width: Len,
@@ -76,7 +80,8 @@ impl WireNode {
             align_items: 0,
             justify: 0,
             visible: 1,
-            _pad: [0; 2],
+            freeze: FREEZE_INTERIOR,
+            _pad: 0,
             width: Len::AUTO,
             height: Len::AUTO,
             min_width: Len::AUTO,
@@ -91,8 +96,6 @@ impl WireNode {
     }
 }
 
-pub const CUT_NODE: u32 = 0;
-pub const CUT_CHILDREN_OF: u32 = 1;
 pub const END_KEEP: u8 = 0;
 pub const END_REVERT: u8 = 1;
 pub const END_RELAYOUT_AND_RELEASE: u8 = 2;
@@ -100,13 +103,6 @@ pub const KEY_NONE: u8 = 0;
 pub const KEY_ESCAPE: u8 = 1;
 pub const TRIGGER_DRAG: u8 = 0;
 pub const TRIGGER_CLICK: u8 = 1;
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-pub struct WireCut {
-    pub kind: u32, // CUT_*
-    pub node: NodeId,
-}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -119,8 +115,6 @@ pub struct WireBehavior {
     pub trigger_kind: u8, // TRIGGER_DRAG or TRIGGER_CLICK; keeps the wire layout unchanged
     pub slop_px: f32,
     pub scope_root: NodeId, // layout boundary; NO_NODE = not layout-driving (rejected for now)
-    pub n_cuts: u32,
-    pub cuts: [WireCut; MAX_CUTS],
     pub program: WireProgram,
 }
 impl WireBehavior {
@@ -408,10 +402,14 @@ fn build_scope(idx: &SceneIndex, snap: &SceneSnapshot, root: usize, cuts: &[Cut]
         nodes.push(i);
         frozen.push(is_frozen[i]);
         fixed_size.push(is_fixed[i]);
+        // A frozen interior still has a flexing box, so it can be written. Only boxes whose
+        // size is frozen (children of a `Sizes` node) are read-only.
+        if !is_fixed[i] {
+            writable.insert(snap.nodes()[i].id);
+        }
         if is_frozen[i] {
             continue;
         }
-        writable.insert(snap.nodes()[i].id);
         for &c in idx.children[i].iter().rev() {
             stack.push(c);
         }
@@ -420,16 +418,13 @@ fn build_scope(idx: &SceneIndex, snap: &SceneSnapshot, root: usize, cuts: &[Cut]
 }
 
 /// Build the island for `root` and `cuts`. If it exceeds the node cap, demote
-/// deterministically: cut all children of the root (frame-only resize).
-pub fn resolve_scope(
+/// deterministically: freeze all children of the root (frame-only resize).
+fn finish_scope(
     idx: &SceneIndex,
     snap: &SceneSnapshot,
     root_id: NodeId,
     cuts: &[Cut],
 ) -> Result<(Scope, Option<Demotion>), ScopeReject> {
-    if cuts.len() > MAX_CUTS {
-        return Err(ScopeReject::TooManyCuts);
-    }
     let root = *idx.index_of.get(&root_id).ok_or(ScopeReject::UnknownNode(root_id))?;
     let scope = build_scope(idx, snap, root, cuts)?;
     if scope.nodes.len() <= MAX_LEASE_NODES {
@@ -441,6 +436,36 @@ pub fn resolve_scope(
     } else {
         Err(ScopeReject::TooLarge(demoted.nodes.len()))
     }
+}
+
+/// Explicit cuts (the low-level form; the daemon derives them from node freeze modes).
+pub fn resolve_scope(
+    idx: &SceneIndex,
+    snap: &SceneSnapshot,
+    root_id: NodeId,
+    cuts: &[Cut],
+) -> Result<(Scope, Option<Demotion>), ScopeReject> {
+    if cuts.len() > MAX_CUTS {
+        return Err(ScopeReject::TooManyCuts);
+    }
+    finish_scope(idx, snap, root_id, cuts)
+}
+
+/// Turn per-node freeze modes into cuts. The root is always live, and so is every node
+/// on the path to a node the program writes (`forced`), unless it is a `Sizes` node.
+fn cuts_from_freeze(idx: &SceneIndex, snap: &SceneSnapshot, root: usize, forced: &[bool]) -> Vec<Cut> {
+    let nodes = snap.nodes();
+    let mut cuts = Vec::new();
+    let mut stack = vec![root];
+    while let Some(i) = stack.pop() {
+        let id = nodes[i].id;
+        match (nodes[i].freeze, i == root || forced[i]) {
+            (FREEZE_SIZES, _) => cuts.push(Cut::ChildrenOf(id)),
+            (FREEZE_LIVE, _) | (_, true) => stack.extend(idx.children[i].iter().rev().copied()),
+            _ => cuts.push(Cut::Node(id)),
+        }
+    }
+    cuts
 }
 
 // ---------------------------------------------------------------------------------------
@@ -469,18 +494,25 @@ pub fn resolve_behavior(b: &WireBehavior, snap: &SceneSnapshot, idx: &SceneIndex
     if b.scope_root == NO_NODE {
         return Err(BehaviorReject::NotLayoutDriving);
     }
-    let mut cuts = Vec::new();
-    for c in &b.cuts[..(b.n_cuts as usize).min(MAX_CUTS)] {
-        cuts.push(match c.kind {
-            CUT_NODE => Cut::Node(c.node),
-            CUT_CHILDREN_OF => Cut::ChildrenOf(c.node),
-            _ => return Err(BehaviorReject::Scope(ScopeReject::BadCutKind)),
-        });
+    let root = *idx
+        .index_of
+        .get(&b.scope_root)
+        .ok_or(BehaviorReject::Scope(ScopeReject::UnknownNode(b.scope_root)))?;
+    let mut forced = vec![false; idx.n];
+    for o in b.program.outputs() {
+        if let Some(&t) = idx.index_of.get(&o.target.node) {
+            let mut cur = idx.parent[t];
+            while let Some(p) = cur {
+                if forced[p] {
+                    break;
+                }
+                forced[p] = true;
+                cur = idx.parent[p];
+            }
+        }
     }
-    if b.n_cuts as usize > MAX_CUTS {
-        return Err(BehaviorReject::Scope(ScopeReject::TooManyCuts));
-    }
-    let (scope, demotion) = resolve_scope(idx, snap, b.scope_root, &cuts).map_err(BehaviorReject::Scope)?;
+    let cuts = cuts_from_freeze(idx, snap, root, &forced);
+    let (scope, demotion) = finish_scope(idx, snap, b.scope_root, &cuts).map_err(BehaviorReject::Scope)?;
     program::validate(&b.program, &|id| scope.contains_writable(id)).map_err(BehaviorReject::Program)?;
     Ok(ResolvedBehavior { scope, demotion })
 }
@@ -554,7 +586,7 @@ mod tests {
         // Cut::Node(right): right stays as a frozen leaf, its cards are excluded
         let (sc, _) = resolve_scope(&idx, &s, 2, &[Cut::Node(5)]).unwrap();
         assert_eq!(ids(&sc), vec![2, 3, 4, 5]);
-        assert!(!sc.contains_writable(5) && sc.contains_writable(3));
+        assert!(sc.contains_writable(5) && sc.contains_writable(3)); // box flexes, interior frozen
 
         // Cut::ChildrenOf(right): the cards are frozen leaves, right relayouts live
         let (sc, _) = resolve_scope(&idx, &s, 2, &[Cut::ChildrenOf(5)]).unwrap();
@@ -621,27 +653,43 @@ mod tests {
             Some(BehaviorReject::Program(Reject::OutsideScope(1)))
         );
 
-        // program writes a node that a cut froze
-        let mut frozen = WireBehavior::new(3, 4, width_program(5));
+        // program writes a child of a `Sizes` node (a frozen box)
+        let mut s2 = app_tree();
+        let five = idx.index_of[&5];
+        s2.nodes[five].freeze = FREEZE_SIZES;
+        let mut frozen = WireBehavior::new(3, 4, width_program(6));
         frozen.scope_root = 2;
-        frozen.n_cuts = 1;
-        frozen.cuts[0] = WireCut { kind: CUT_NODE, node: 5 };
         assert_eq!(
-            resolve_behavior(&frozen, &s, &idx).err(),
-            Some(BehaviorReject::Program(Reject::OutsideScope(5)))
+            resolve_behavior(&frozen, &s2, &idx).err(),
+            Some(BehaviorReject::Program(Reject::OutsideScope(6)))
         );
 
         let unknown = WireBehavior { scope_root: 2, ..WireBehavior::new(4, 99, width_program(3)) };
         assert_eq!(resolve_behavior(&unknown, &s, &idx).err(), Some(BehaviorReject::UnknownTrigger(99)));
+    }
 
-        let mut bad_cut = WireBehavior::new(5, 4, width_program(3));
-        bad_cut.scope_root = 2;
-        bad_cut.n_cuts = 1;
-        bad_cut.cuts[0].kind = 9;
-        assert_eq!(
-            resolve_behavior(&bad_cut, &s, &idx).err(),
-            Some(BehaviorReject::Scope(ScopeReject::BadCutKind))
-        );
+    #[test]
+    fn freeze_modes_shape_the_island() {
+        let mut s = app_tree();
+        let idx = SceneIndex::build(&s).unwrap();
+        let (root, five) = (idx.index_of[&2], idx.index_of[&5]);
+        let none = vec![false; idx.n];
+
+        // default: everything below the root is a frozen leaf
+        assert_eq!(cuts_from_freeze(&idx, &s, root, &none), vec![Cut::Node(3), Cut::Node(4), Cut::Node(5)]);
+
+        s.nodes[five].freeze = FREEZE_SIZES;
+        assert_eq!(cuts_from_freeze(&idx, &s, root, &none), vec![Cut::Node(3), Cut::Node(4), Cut::ChildrenOf(5)]);
+
+        s.nodes[five].freeze = FREEZE_LIVE;
+        let live = vec![Cut::Node(3), Cut::Node(4), Cut::Node(6), Cut::Node(7), Cut::Node(8)];
+        assert_eq!(cuts_from_freeze(&idx, &s, root, &none), live);
+
+        // a node on the path to a written node is live whatever its mode
+        s.nodes[five].freeze = FREEZE_INTERIOR;
+        let mut forced = none.clone();
+        forced[five] = true;
+        assert_eq!(cuts_from_freeze(&idx, &s, root, &forced), live);
     }
 
     #[test]
@@ -675,8 +723,8 @@ mod tests {
     fn wire_sizes_are_pinned() {
         // Two additional Len fields carry min/max width through the shared-memory snapshot.
         assert_eq!(std::mem::size_of::<WireNode>(), 104);
-        assert_eq!(std::mem::size_of::<WireBehavior>(), 1160);
-        assert_eq!(std::mem::size_of::<SceneSnapshot>(), 16 + 1024 * 104 + 8 * 1160);
+        assert_eq!(std::mem::size_of::<WireBehavior>(), 1028);
+        assert_eq!(std::mem::size_of::<SceneSnapshot>(), 16 + 1024 * 104 + 8 * 1028);
         assert_eq!(std::mem::size_of::<SceneSnapshot>() % 8, 0);
     }
 }

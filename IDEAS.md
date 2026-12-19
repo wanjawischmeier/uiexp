@@ -26,7 +26,8 @@ Advantages over a simple app that has a seperate background worker process:
   - do full relayout async
 - allow all constant time prop sets in sync behaviour
 
-
+todo: test text to make sure it works + graphics
+freeze mode override for behaviours
 
 
 6. Click semantics.
