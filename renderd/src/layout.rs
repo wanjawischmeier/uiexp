@@ -2,15 +2,30 @@
 //! the leased subtree copied into a private tree, frozen boxes as fixed-size leaves.
 //!
 //! Everything read from the snapshot is untrusted, so numbers are sanitized before they
-//! reach Taffy. Alignment fields (align_items, justify) are not mapped yet.
+//! reach Taffy.
 
 #![allow(dead_code)] // wired up in the next part
 
+use crate::text::{self, Avail, Shaped};
 use proto::program::{NodeId, Prop};
 use proto::scene::{Len, SceneIndex, SceneSnapshot, Scope, WireNode, DIR_COLUMN};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 use taffy::prelude::*;
 use taffy::tree::NodeId as TNode;
+
+/// Taffy context of a text leaf: its shaped run.
+type Tree = TaffyTree<Arc<Shaped>>;
+
+fn measure_cb(known: Size<Option<f32>>, avail: Size<AvailableSpace>, ctx: Option<&mut Arc<Shaped>>) -> Size<f32> {
+    let Some(sh) = ctx else { return Size::ZERO };
+    let a = match avail.width {
+        AvailableSpace::Definite(w) => Avail::Definite(w),
+        AvailableSpace::MinContent => Avail::MinContent,
+        AvailableSpace::MaxContent => Avail::MaxContent,
+    };
+    let (width, height) = text::measure(sh, known.width, known.height, a);
+    Size { width, height }
+}
 
 /// (node id, Prop as u8) -> value. Written by gestures, sticky until the app acknowledges.
 pub type Overrides = HashMap<(NodeId, u8), f32>;
@@ -28,6 +43,8 @@ pub struct LRect {
 #[derive(Clone, Debug, Default)]
 pub struct Solved {
     pub rects: Vec<LRect>,
+    /// The shaped runs this layout was measured with (parallel to nodes; None = not text).
+    pub texts: Vec<Option<Arc<Shaped>>>,
 }
 
 #[derive(Debug)]
@@ -107,6 +124,18 @@ fn base_style(nd: &WireNode, ov: &Overrides) -> Style {
         },
         ..Default::default()
     };
+    s.align_items = match nd.align_items {
+        1 => Some(AlignItems::Start),
+        2 => Some(AlignItems::Center),
+        3 => Some(AlignItems::End),
+        _ => None, // stretch
+    };
+    s.justify_content = match nd.justify {
+        1 => Some(JustifyContent::Center),
+        2 => Some(JustifyContent::End),
+        3 => Some(JustifyContent::SpaceBetween),
+        _ => None, // start
+    };
     if let Some(v) = ovr(ov, nd.id, Prop::Width) {
         s.size.width = Dimension::length(sane(v));
     }
@@ -134,7 +163,7 @@ fn base_style(nd: &WireNode, ov: &Overrides) -> Style {
     s
 }
 
-fn read_rect(tree: &TaffyTree<()>, n: TNode) -> Result<LRect, LayoutError> {
+fn read_rect(tree: &Tree, n: TNode) -> Result<LRect, LayoutError> {
     let l = tree.layout(n).map_err(te)?;
     Ok(LRect { x: l.location.x, y: l.location.y, w: l.size.width, h: l.size.height })
 }
@@ -154,9 +183,20 @@ pub fn full_layout(
     ov: &Overrides,
     root_size: (f32, f32),
 ) -> Result<Solved, LayoutError> {
+    full_layout_text(snap, idx, ov, root_size, &[])
+}
+
+/// Lay out the whole snapshot. `texts` is parallel to the nodes (shorter or empty = no text).
+pub fn full_layout_text(
+    snap: &SceneSnapshot,
+    idx: &SceneIndex,
+    ov: &Overrides,
+    root_size: (f32, f32),
+    texts: &[Option<Arc<Shaped>>],
+) -> Result<Solved, LayoutError> {
     let nodes = snap.nodes();
     let (rw, rh) = (sane(root_size.0), sane(root_size.1));
-    let mut tree: TaffyTree<()> = TaffyTree::new();
+    let mut tree: Tree = TaffyTree::new();
     tree.disable_rounding();
 
     let mut tn: Vec<Option<TNode>> = vec![None; idx.n];
@@ -171,14 +211,22 @@ pub fn full_layout(
                 style.size.height = Dimension::length(rh);
             }
         }
-        let kids: Vec<TNode> = idx.children[i].iter().map(|&c| tn[c].expect("children are built first")).collect();
-        tn[i] = Some(tree.new_with_children(style, &kids).map_err(te)?);
+        tn[i] = Some(match texts.get(i).and_then(|t| t.clone()) {
+            Some(sh) if idx.children[i].is_empty() => tree.new_leaf_with_context(style, sh).map_err(te)?,
+            _ => {
+                let kids: Vec<TNode> =
+                    idx.children[i].iter().map(|&c| tn[c].expect("children are built first")).collect();
+                tree.new_with_children(style, &kids).map_err(te)?
+            }
+        });
     }
 
     let root = tn[idx.root].expect("root built");
-    tree.compute_layout(root, definite(rw, rh)).map_err(te)?;
+    tree.compute_layout_with_measure(root, definite(rw, rh), |k, a, _, c, _| measure_cb(k, a, c))
+        .map_err(te)?;
 
-    let mut out = Solved { rects: vec![LRect::default(); idx.n] };
+    let mut out = Solved { rects: vec![LRect::default(); idx.n], texts: texts.to_vec() };
+    out.texts.resize(idx.n, None);
     for i in 0..idx.n {
         out.rects[i] = read_rect(&tree, tn[i].expect("all built"))?;
     }
@@ -234,7 +282,7 @@ fn island_style(
 }
 
 pub struct Island {
-    tree: TaffyTree<()>,
+    tree: Tree,
     tn: Vec<TNode>,       // parallel to the scope's nodes (index 0 = root)
     wire: Vec<WireNode>,  // copies of the island's nodes
     frozen: Vec<bool>,
@@ -269,27 +317,22 @@ impl Island {
             .map(|(k, &i)| if k == 0 { None } else { idx.parent[i].map(|p| nodes[p].direction == DIR_COLUMN) })
             .collect();
 
-        let mut tree: TaffyTree<()> = TaffyTree::new();
+        let mut tree: Tree = TaffyTree::new();
         tree.disable_rounding();
         let mut tn: Vec<Option<TNode>> = vec![None; n];
         for k in (0..n).rev() {
             let i = scope.nodes[k];
             let frozen = scope.frozen[k];
-            let style = island_style(
-                &nodes[i],
-                frozen,
-                scope.fixed_size[k],
-                k == 0,
-                solved.rects[i],
-                parent_col[k],
-                base,
-            );
+            let style = island_style(&nodes[i], frozen, scope.fixed_size[k], k == 0, solved.rects[i], parent_col[k], base);
             let kids: Vec<TNode> = if frozen {
                 Vec::new()
             } else {
                 idx.children[i].iter().map(|&c| tn[island_pos[c]].expect("children are built first")).collect()
             };
-            tn[k] = Some(tree.new_with_children(style, &kids).map_err(te)?);
+            tn[k] = Some(match solved.texts.get(i).and_then(|t| t.clone()) {
+                Some(sh) if kids.is_empty() => tree.new_leaf_with_context(style, sh).map_err(te)?,
+                _ => tree.new_with_children(style, &kids).map_err(te)?,
+            });
         }
 
         let mut island = Island {
@@ -348,7 +391,9 @@ impl Island {
         let id = self.wire[0].id;
         let w = sane(ovr(&self.overrides, id, Prop::Width).unwrap_or(root.w));
         let h = sane(ovr(&self.overrides, id, Prop::Height).unwrap_or(root.h));
-        self.tree.compute_layout(self.tn[0], definite(w, h)).map_err(te)?;
+        self.tree
+            .compute_layout_with_measure(self.tn[0], definite(w, h), |k, a, _, c, _| measure_cb(k, a, c))
+            .map_err(te)?;
         for k in 0..self.tn.len() {
             self.rects[k] = read_rect(&self.tree, self.tn[k])?;
         }

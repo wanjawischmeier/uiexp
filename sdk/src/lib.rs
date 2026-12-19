@@ -6,8 +6,9 @@
 
 use proto::program::{Instr, Op, Output, WireProgram, MAX_OPS, MAX_OUTPUTS, MAX_READS, MAX_STARTS};
 use proto::scene::{
-    resolve_behavior, BehaviorReject, SceneIndex, SceneSnapshot, SnapReject, WireBehavior, WireNode,
-    END_KEEP, END_RELAYOUT_AND_RELEASE, END_REVERT, KEY_ESCAPE, MAX_BEHAVIORS, MAX_NODES,
+    resolve_behavior, BehaviorReject, SceneIndex, SceneSnapshot, SnapReject, WireBehavior, WireNode, WireText,
+    END_KEEP, END_RELAYOUT_AND_RELEASE, END_REVERT, KEY_ESCAPE, MAX_BEHAVIORS, MAX_NODES, MAX_TEXTS,
+    NODE_KIND_TEXT, TEXT_ALIGN_MASK, TEXT_ALIGN_SHIFT, TEXT_WRAP,
 };
 use std::cell::RefCell;
 use std::ops::{Add, Div, Mul, Neg, Sub};
@@ -27,6 +28,15 @@ pub enum SdkError {
     TooManyBehaviors,
     Scene(SnapReject),
     Behavior(u32, BehaviorReject), // behavior id
+    TooManyTexts,
+    TextTooLong(NodeId), // more than MAX_TEXT_BYTES; never silently truncated
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum TextAlign {
+    Left = 0,
+    Center = 1,
+    Right = 2,
 }
 
 /// What to do with a node's contents when a full relayout of them does not fit the budget
@@ -372,11 +382,38 @@ pub enum Justify {
     SpaceBetween = 3,
 }
 
-pub struct NodeSpec(WireNode);
+pub struct NodeSpec(WireNode, Option<WireText>, bool /* text was too long */);
 
 impl NodeSpec {
     pub fn new(id: NodeId, parent: NodeId) -> NodeSpec {
-        NodeSpec(WireNode::new(id, parent))
+        NodeSpec(WireNode::new(id, parent), None, false)
+    }
+    /// A leaf text node. Sized by its content unless width/height are set. Wraps only
+    /// after `.wrap_text()`. `font_size` is the em size in logical px. `.color()` is the
+    /// node's background; use `.text_color()` for the glyphs.
+    pub fn text(id: NodeId, parent: NodeId, text: &str, font_size: f32) -> NodeSpec {
+        let mut n = WireNode::new(id, parent);
+        n.kind = NODE_KIND_TEXT;
+        let (t, cut) = WireText::new(id, text, font_size);
+        NodeSpec(n, Some(t), cut)
+    }
+    pub fn text_color(mut self, rgba: [f32; 4]) -> Self {
+        if let Some(t) = &mut self.1 {
+            t.color = rgba;
+        }
+        self
+    }
+    pub fn wrap_text(mut self) -> Self {
+        if let Some(t) = &mut self.1 {
+            t.flags |= TEXT_WRAP;
+        }
+        self
+    }
+    pub fn text_align(mut self, a: TextAlign) -> Self {
+        if let Some(t) = &mut self.1 {
+            t.flags = (t.flags & !TEXT_ALIGN_MASK) | ((a as u32) << TEXT_ALIGN_SHIFT);
+        }
+        self
     }
     pub fn width(mut self, w: Len) -> Self {
         self.0.width = w;
@@ -476,10 +513,22 @@ impl SceneBuilder {
         let n = self.snap.n_nodes as usize;
         if n >= MAX_NODES {
             self.err.get_or_insert(SdkError::TooManyNodes);
-        } else {
-            self.snap.nodes[n] = spec.0;
-            self.snap.n_nodes += 1;
+            return self;
         }
+        if let Some(t) = spec.1 {
+            let k = self.snap.n_texts as usize;
+            if k >= MAX_TEXTS {
+                self.err.get_or_insert(SdkError::TooManyTexts);
+                return self;
+            }
+            if spec.2 {
+                self.err.get_or_insert(SdkError::TextTooLong(spec.0.id));
+            }
+            self.snap.texts[k] = t;
+            self.snap.n_texts += 1;
+        }
+        self.snap.nodes[n] = spec.0;
+        self.snap.n_nodes += 1;
         self
     }
     pub fn behavior(&mut self, b: WireBehavior) -> &mut Self {

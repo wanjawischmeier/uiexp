@@ -14,6 +14,8 @@ pub const MAX_BEHAVIORS: usize = 8;
 pub const MAX_CUTS: usize = 16;
 pub const MAX_DEPTH: usize = 64;
 pub const MAX_LEASE_NODES: usize = 500; // rough guess
+pub const MAX_TEXTS: usize = 64;
+pub const MAX_TEXT_BYTES: usize = 120;
 
 // ---------------------------------------------------------------------------------------
 // Wire types
@@ -35,7 +37,9 @@ impl Len {
     }
 }
 
-pub const NODE_KIND_BOX: u8 = 0; // other kinds (text, input, surface) are reserved: rejected
+pub const NODE_KIND_BOX: u8 = 0;
+pub const NODE_KIND_TEXT: u8 = 1; // leaf; content lives in SceneSnapshot::texts (keyed by node id)
+// other kinds (input, surface) stay reserved: rejected
 pub const FLAG_HIT: u32 = 1; // node takes part in hit-testing
 pub const DIR_ROW: u8 = 0;
 pub const DIR_COLUMN: u8 = 1;
@@ -129,14 +133,52 @@ impl WireBehavior {
     }
 }
 
+pub const TEXT_WRAP: u32 = 1;
+pub const TEXT_ALIGN_SHIFT: u32 = 1;
+pub const TEXT_ALIGN_MASK: u32 = 3 << TEXT_ALIGN_SHIFT; // 0 left, 1 center, 2 right
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct WireText {
+    pub node: NodeId,
+    pub font_size: f32, // logical px (em size)
+    pub len: u32,       // bytes used in `bytes`
+    pub flags: u32,     // TEXT_WRAP | align
+    pub color: [f32; 4],
+    pub bytes: [u8; MAX_TEXT_BYTES],
+}
+impl WireText {
+    /// Returns the entry and whether `text` had to be cut to fit.
+    pub fn new(node: NodeId, text: &str, font_size: f32) -> (WireText, bool) {
+        let mut t: WireText = Zeroable::zeroed();
+        t.node = node;
+        t.font_size = font_size;
+        t.color = [1.0; 4];
+        let mut end = text.len().min(MAX_TEXT_BYTES);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        t.bytes[..end].copy_from_slice(&text.as_bytes()[..end]);
+        t.len = end as u32;
+        (t, end < text.len())
+    }
+    pub fn text(&self) -> &str {
+        let n = (self.len as usize).min(MAX_TEXT_BYTES);
+        std::str::from_utf8(&self.bytes[..n]).unwrap_or("")
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct SceneSnapshot {
     pub ack_seq: u64, // last BehaviorEnded seq the app has processed
     pub n_nodes: u32,
     pub n_behaviors: u32,
+    pub n_texts: u32,
+    pub _pad: u32,
     pub nodes: [WireNode; MAX_NODES],
     pub behaviors: [WireBehavior; MAX_BEHAVIORS],
+    pub texts: [WireText; MAX_TEXTS],
 }
 impl SceneSnapshot {
     pub fn boxed() -> Box<SceneSnapshot> {
@@ -147,6 +189,9 @@ impl SceneSnapshot {
     }
     pub fn behaviors(&self) -> &[WireBehavior] {
         &self.behaviors[..(self.n_behaviors as usize).min(MAX_BEHAVIORS)]
+    }
+    pub fn texts(&self) -> &[WireText] {
+        &self.texts[..(self.n_texts as usize).min(MAX_TEXTS)]
     }
 }
 
@@ -235,6 +280,13 @@ pub enum SnapReject {
     ReservedKind(NodeId),
     Disconnected, // cycle or unreachable node
     TooDeep,
+    TooManyTexts,
+    TextWithoutNode(NodeId),
+    TextOnBox(NodeId),
+    DuplicateText(NodeId),
+    MissingText(NodeId),
+    BadText(NodeId), // over-long or not UTF-8
+    TextHasChildren(NodeId),
 }
 
 pub struct SceneIndex {
@@ -246,12 +298,16 @@ pub struct SceneIndex {
     pub preorder: Vec<usize>,
     pub depth: Vec<u16>,
     pub subtree_size: Vec<u32>,
+    pub text_of: Vec<Option<usize>>, // node index -> index into snap.texts()
 }
 
 impl SceneIndex {
     pub fn build(snap: &SceneSnapshot) -> Result<SceneIndex, SnapReject> {
         if snap.n_nodes as usize > MAX_NODES {
             return Err(SnapReject::TooManyNodes);
+        }
+        if snap.n_texts as usize > MAX_TEXTS {
+            return Err(SnapReject::TooManyTexts);
         }
         let nodes = snap.nodes();
         let n = nodes.len();
@@ -264,7 +320,7 @@ impl SceneIndex {
             if nd.id == NO_NODE {
                 return Err(SnapReject::ReservedId);
             }
-            if nd.kind != NODE_KIND_BOX {
+            if nd.kind != NODE_KIND_BOX && nd.kind != NODE_KIND_TEXT {
                 return Err(SnapReject::ReservedKind(nd.id));
             }
             if index_of.insert(nd.id, i).is_some() {
@@ -289,6 +345,30 @@ impl SceneIndex {
         }
         let root = root.ok_or(SnapReject::NoRoot)?;
 
+        let mut text_of: Vec<Option<usize>> = vec![None; n];
+        for (ti, t) in snap.texts().iter().enumerate() {
+            let &i = index_of.get(&t.node).ok_or(SnapReject::TextWithoutNode(t.node))?;
+            if nodes[i].kind != NODE_KIND_TEXT {
+                return Err(SnapReject::TextOnBox(t.node));
+            }
+            if text_of[i].replace(ti).is_some() {
+                return Err(SnapReject::DuplicateText(t.node));
+            }
+            if t.len as usize > MAX_TEXT_BYTES || std::str::from_utf8(&t.bytes[..t.len as usize]).is_err() {
+                return Err(SnapReject::BadText(t.node));
+            }
+        }
+        for (i, nd) in nodes.iter().enumerate() {
+            if nd.kind == NODE_KIND_TEXT {
+                if text_of[i].is_none() {
+                    return Err(SnapReject::MissingText(nd.id));
+                }
+                if !children[i].is_empty() {
+                    return Err(SnapReject::TextHasChildren(nd.id));
+                }
+            }
+        }
+
         let mut preorder = Vec::with_capacity(n);
         let mut depth = vec![0u16; n];
         let mut stack = vec![root];
@@ -312,7 +392,7 @@ impl SceneIndex {
                 subtree_size[p] += subtree_size[i];
             }
         }
-        Ok(SceneIndex { n, root, index_of, parent, children, preorder, depth, subtree_size })
+        Ok(SceneIndex { n, root, index_of, parent, children, preorder, depth, subtree_size, text_of })
     }
 
     /// Is `node` inside the subtree of `ancestor` (or equal to it)?
@@ -762,7 +842,38 @@ mod tests {
         // Two additional Len fields carry min/max width through the shared-memory snapshot.
         assert_eq!(std::mem::size_of::<WireNode>(), 104);
         assert_eq!(std::mem::size_of::<WireBehavior>(), 1028);
-        assert_eq!(std::mem::size_of::<SceneSnapshot>(), 16 + 1024 * 104 + 8 * 1028);
+        assert_eq!(std::mem::size_of::<WireText>(), 152);
+        assert_eq!(
+            std::mem::size_of::<SceneSnapshot>(),
+            24 + 1024 * 104 + 8 * 1028 + MAX_TEXTS * 152
+        );
         assert_eq!(std::mem::size_of::<SceneSnapshot>() % 8, 0);
+    }
+
+    #[test]
+    fn text_nodes_are_validated() {
+        let with_text = |spec: &[(NodeId, NodeId)], text_node: NodeId| {
+            let mut s = snap_of(spec);
+            s.nodes[1].kind = NODE_KIND_TEXT;
+            s.texts[0] = WireText::new(text_node, "hi", 14.0).0;
+            s.n_texts = 1;
+            s
+        };
+        let two = [(1, NO_NODE), (2, 1)];
+
+        assert!(SceneIndex::build(&with_text(&two, 2)).is_ok());
+        assert_eq!(SceneIndex::build(&with_text(&two, 9)).err(), Some(SnapReject::TextWithoutNode(9)));
+        assert_eq!(SceneIndex::build(&with_text(&two, 1)).err(), Some(SnapReject::TextOnBox(1)));
+
+        let mut missing = snap_of(&two);
+        missing.nodes[1].kind = NODE_KIND_TEXT;
+        assert_eq!(SceneIndex::build(&missing).err(), Some(SnapReject::MissingText(2)));
+
+        let kids = [(1, NO_NODE), (2, 1), (3, 2)];
+        assert_eq!(SceneIndex::build(&with_text(&kids, 2)).err(), Some(SnapReject::TextHasChildren(2)));
+
+        let mut bad = with_text(&two, 2);
+        bad.texts[0].bytes[0] = 0xFF;
+        assert_eq!(SceneIndex::build(&bad).err(), Some(SnapReject::BadText(2)));
     }
 }

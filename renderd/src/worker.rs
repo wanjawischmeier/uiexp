@@ -1,7 +1,8 @@
 //! Latest-wins background layout. The render thread hands jobs over through a single-slot
 //! mailbox (no queue growth, never blocks) and receives complete `Displayed` bundles.
 
-use crate::layout::{abs_rect, full_layout, Overrides, Solved};
+use crate::layout::{abs_rect, full_layout_text, Overrides, Solved};
+use crate::text::{self, AtlasImage, GlyphInst, TextEngine};
 use log::debug;
 use proto::program::Prop;
 use proto::scene::{resolve_behavior, ResolvedBehavior, SceneIndex, SceneSnapshot};
@@ -23,6 +24,8 @@ pub struct Displayed {
     pub own_visible: Vec<bool>,      // node's own visibility, overrides applied
     pub hidden: Vec<bool>,           // effective: own or any ancestor invisible
     pub behaviors: Vec<Option<ResolvedBehavior>>, // parallel to snapshot.behaviors(); None = rejected
+    pub glyphs: Vec<GlyphInst>,  // glyph quads of the displayed layout
+    pub atlas: Arc<AtlasImage>,  // the atlas those quads' UVs refer to
 }
 
 struct Job {
@@ -43,10 +46,16 @@ pub struct LayoutWorker {
     spare: Option<Job>, // render-thread-owned buffers, reused for the next submit
 }
 
-fn build(job: Job) -> Result<Displayed, String> {
+fn build(job: Job, engine: &mut Option<TextEngine>) -> Result<Displayed, String> {
     let Job { version, snapshot, size, overrides } = job;
     let index = SceneIndex::build(&snapshot).map_err(|e| format!("invalid scene: {e:?}"))?;
-    let solved = full_layout(&snapshot, &index, &overrides, size).map_err(|e| format!("layout failed: {e:?}"))?;
+    let texts = match engine {
+        Some(e) => e.shape_scene(&snapshot, &index),
+        None => vec![None; index.n],
+    };
+    let atlas = engine.as_ref().map_or_else(|| Arc::new(AtlasImage::empty()), |e| e.atlas());
+    let solved =
+        full_layout_text(&snapshot, &index, &overrides, size, &texts).map_err(|e| format!("layout failed: {e:?}"))?;
 
     let nodes = snapshot.nodes();
     let own_visible: Vec<bool> = nodes
@@ -69,6 +78,9 @@ fn build(job: Job) -> Result<Displayed, String> {
         rects.push(Rect { x: r.x, y: r.y, w: r.w, h: r.h, color });
     }
 
+    let mut glyphs = Vec::new();
+    text::emit_glyphs(&solved.texts, &hidden, &rects, &mut glyphs);
+
     let behaviors = snapshot
         .behaviors()
         .iter()
@@ -86,7 +98,19 @@ fn build(job: Job) -> Result<Displayed, String> {
         })
         .collect();
 
-    Ok(Displayed { version, snapshot, overrides, index, solved, rects, own_visible, hidden, behaviors })
+    Ok(Displayed {
+        version,
+        snapshot,
+        overrides,
+        index,
+        solved,
+        rects,
+        own_visible,
+        hidden,
+        behaviors,
+        glyphs,
+        atlas,
+    })
 }
 
 impl LayoutWorker {
@@ -98,6 +122,7 @@ impl LayoutWorker {
             .name("layout-worker".into())
             .spawn(move || {
                 let delay = std::env::var("RENDERD_LAYOUT_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                let mut engine = TextEngine::load();
                 loop {
                     let job = {
                         let mut slot = mb.slot.lock().unwrap();
@@ -111,7 +136,7 @@ impl LayoutWorker {
                     if delay != 0 {
                         thread::sleep(Duration::from_millis(delay));
                     }
-                    if done.send(build(job)).is_err() {
+                    if done.send(build(job, &mut engine)).is_err() {
                         break;
                     }
                 }

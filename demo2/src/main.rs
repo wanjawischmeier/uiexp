@@ -8,7 +8,7 @@
 
 use log::{debug, info, warn};
 use proto::{Hello, Shm};
-use sdk::{on_click, on_drag, Freeze, Len, NodeSpec, Prop, SceneBuilder, NO_NODE};
+use sdk::{on_click, on_drag, AlignItems, Freeze, Justify, Len, NodeSpec, Prop, SceneBuilder, NO_NODE};
 use std::{
     io::{self, ErrorKind, Read},
     os::unix::net::UnixStream,
@@ -74,20 +74,34 @@ fn build_scene(tick: u64, ack: u64, sidebar_width: f32, slider_width: f32, menu_
     let panel_h = if menu_open { 112.0 } else { 0.0 };
     let button_a = if selected == 100 { [0.35, 0.58, 0.9, 1.0] } else { [0.25, 0.28, 0.38, 1.0] };
     let button_b = if selected == 101 { [0.35, 0.75, 0.48, 1.0] } else { [0.25, 0.28, 0.38, 1.0] };
+    let label = [0.92, 0.94, 1.0, 1.0];
     let mut scene = SceneBuilder::new();
     scene.ack(ack)
         .node(NodeSpec::new(1, NO_NODE).size(Len::px(800.0), Len::px(600.0)).column().color([0.08, 0.09, 0.13, 1.0]))
-        .node(NodeSpec::new(2, 1).height(Len::px(42.0)).shrink(0.0).color([0.18, 0.2, 0.29, 1.0]))
+        .node(NodeSpec::new(2, 1).height(Len::px(42.0)).shrink(0.0).padding(8.0).gap(16.0).align_items(AlignItems::Center).color([0.18, 0.2, 0.29, 1.0]))
+        .node(NodeSpec::text(30, 2, "renderd text demo", 18.0).text_color(label))
+        .node(NodeSpec::text(37, 2, &format!("tick {tick}"), 14.0).text_color([0.6, 0.7, 0.9, 1.0]))
         .node(NodeSpec::new(3, 1).grow(1.0).basis(Len::px(0.0)).row())
         .node(NodeSpec::new(4, 3).width(Len::px(sidebar_width)).min_width(Len::px(130.0)).max_width(Len::px(360.0)).shrink(0.0).column().color([0.13, 0.15, 0.22, 1.0]))
         .node(NodeSpec::new(5, 3).width(Len::px(8.0)).shrink(0.0).hit().color([0.85, 0.68, 0.25, 1.0]))
         .node(NodeSpec::new(6, 3).grow(1.0).basis(Len::px(0.0)).column().padding(12.0).gap(8.0).color([0.1, 0.12, 0.17, 1.0]))
-        .node(NodeSpec::new(7, 4).height(Len::px(48.0)).shrink(0.0).hit().color(button_a))
-        .node(NodeSpec::new(8, 4).height(Len::px(48.0)).shrink(0.0).hit().color(button_b))
-        .node(NodeSpec::new(9, 6).height(Len::px(42.0)).shrink(0.0).hit().color([0.3, 0.25, 0.4, 1.0]))
+        .node(NodeSpec::new(7, 4).height(Len::px(48.0)).shrink(0.0).hit().padding(12.0).align_items(AlignItems::Center).color(button_a))
+        .node(NodeSpec::text(31, 7, "Button A", 15.0).text_color(label))
+        .node(NodeSpec::new(8, 4).height(Len::px(48.0)).shrink(0.0).hit().padding(12.0).align_items(AlignItems::Center).color(button_b))
+        .node(NodeSpec::text(32, 8, "Button B", 15.0).text_color(label))
+        .node(NodeSpec::new(9, 6).height(Len::px(42.0)).shrink(0.0).hit().padding(8.0).align_items(AlignItems::Center).justify(Justify::Center).color([0.3, 0.25, 0.4, 1.0]))
+        .node(NodeSpec::text(33, 9, "Menu", 15.0).text_color(label))
         .node(NodeSpec::new(10, 6).height(Len::px(panel_h)).shrink(0.0).column().visible(menu_open).color([0.22, 0.2, 0.31, 1.0]))
-        .node(NodeSpec::new(11, 10).height(Len::px(52.0)).shrink(0.0).hit().color([0.45, 0.32, 0.55, 1.0]))
-        .node(NodeSpec::new(12, 10).height(Len::px(52.0)).shrink(0.0).hit().color([0.35, 0.28, 0.46, 1.0]))
+        .node(NodeSpec::new(11, 10).height(Len::px(52.0)).shrink(0.0).hit().padding(12.0).align_items(AlignItems::Center).color([0.45, 0.32, 0.55, 1.0]))
+        .node(NodeSpec::text(34, 11, "Option A", 15.0).text_color(label))
+        .node(NodeSpec::new(12, 10).height(Len::px(52.0)).shrink(0.0).hit().padding(12.0).align_items(AlignItems::Center).color([0.35, 0.28, 0.46, 1.0]))
+        .node(NodeSpec::text(35, 12, "Option B", 15.0).text_color(label))
+        .node(
+            NodeSpec::text(36, 6, "Shaped on the worker, wrapped in the layout pass. Drag the divider and this paragraph re-wraps live.", 14.0)
+                .text_color([0.75, 0.8, 0.9, 1.0])
+                .wrap_text()
+                .shrink(0.0),
+        )
         .node(NodeSpec::new(13, 6).grow(1.0).basis(Len::px(0.0)).row().wrap().gap(8.0).freeze(Freeze::Sizes).color([0.13, 0.16, 0.2, 1.0]))
         .node(NodeSpec::new(14, 13).size(Len::px(160.0), Len::px(90.0)).color([0.35, 0.2, 0.22, 1.0]))
         .node(NodeSpec::new(15, 13).size(Len::px(160.0), Len::px(90.0)).color([0.2, 0.32, 0.35, 1.0]))

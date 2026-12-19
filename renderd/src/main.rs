@@ -4,11 +4,13 @@ mod ipc;
 mod rt;
 mod gesture;
 mod layout;
+mod text;
 mod worker;
 
 use gfx::Gfx;
 use gesture::ActiveGesture;
 use layout::{Overrides, Solved};
+use text::GlyphInst;
 use worker::Displayed;
 use ipc::IpcEvent;
 use log::{debug, error, info, warn};
@@ -83,6 +85,7 @@ struct Tail {
     own_visible: Vec<bool>,
     hidden: Vec<bool>,
     rects: Vec<Rect>, // the draw list currently on screen
+    glyphs: Vec<GlyphInst>,
     release_version: u64,
     deadline: Instant,
 }
@@ -94,18 +97,40 @@ struct View<'a> {
     own_visible: &'a [bool],
     hidden: &'a [bool],
     rects: &'a [Rect],
+    glyphs: &'a [GlyphInst],
 }
 
 fn view<'a>(d: &'a Option<Displayed>, t: &'a Option<Tail>) -> Option<View<'a>> {
     let d = d.as_ref()?;
     Some(match t {
-        Some(t) => View { d, solved: &t.solved, own_visible: &t.own_visible, hidden: &t.hidden, rects: &t.rects },
-        None => View { d, solved: &d.solved, own_visible: &d.own_visible, hidden: &d.hidden, rects: &d.rects },
+        Some(t) => View {
+            d,
+            solved: &t.solved,
+            own_visible: &t.own_visible,
+            hidden: &t.hidden,
+            rects: &t.rects,
+            glyphs: &t.glyphs,
+        },
+        None => View {
+            d,
+            solved: &d.solved,
+            own_visible: &d.own_visible,
+            hidden: &d.hidden,
+            rects: &d.rects,
+            glyphs: &d.glyphs,
+        },
     })
 }
 
 /// One frame of a running behavior on top of the view it started from. O(nodes).
-fn compose(v: &View, g: &ActiveGesture, own: &mut Vec<bool>, hidden: &mut Vec<bool>, draw: &mut Vec<Rect>) {
+fn compose(
+    v: &View,
+    g: &ActiveGesture,
+    own: &mut Vec<bool>,
+    hidden: &mut Vec<bool>,
+    draw: &mut Vec<Rect>,
+    glyphs: &mut Vec<GlyphInst>,
+) {
     let nodes = v.d.snapshot.nodes();
     let idx = &v.d.index;
     own.clear();
@@ -125,9 +150,18 @@ fn compose(v: &View, g: &ActiveGesture, own: &mut Vec<bool>, hidden: &mut Vec<bo
         }
         draw[i] = Rect { x: px + local.x, y: py + local.y, w: local.w, h: local.h, color };
     }
+    text::emit_glyphs(&v.solved.texts, hidden, draw, glyphs);
 }
 
-fn make_tail(v: &View, g: &ActiveGesture, own: &[bool], hidden: &[bool], draw: &[Rect], release_version: u64) -> Tail {
+fn make_tail(
+    v: &View,
+    g: &ActiveGesture,
+    own: &[bool],
+    hidden: &[bool],
+    draw: &[Rect],
+    glyphs: &[GlyphInst],
+    release_version: u64,
+) -> Tail {
     let mut solved = v.solved.clone();
     for (i, n) in v.d.snapshot.nodes().iter().enumerate() {
         if let Some(r) = g.island.rect(n.id) {
@@ -139,6 +173,7 @@ fn make_tail(v: &View, g: &ActiveGesture, own: &[bool], hidden: &[bool], draw: &
         own_visible: own.to_vec(),
         hidden: hidden.to_vec(),
         rects: draw.to_vec(),
+        glyphs: glyphs.to_vec(),
         release_version,
         deadline: Instant::now() + HOLD_MAX,
     }
@@ -163,6 +198,8 @@ struct App {
     press_origin: Option<(f32, f32)>,
     press_node: Option<u32>, // node under the pointer at press (resolved against what was visible)
     own_buf: Vec<bool>,
+    glyph_buf: Vec<GlyphInst>,
+    atlas_gen: u64,
     end_seq: u64,
     pending_events: VecDeque<(u64, Vec<(u32, u8, f32)>)>,
     client_rects: u32,
@@ -198,6 +235,8 @@ impl App {
             press_origin: None,
             press_node: None,
             own_buf: Vec::with_capacity(proto::scene::MAX_NODES),
+            glyph_buf: Vec::with_capacity(text::MAX_GLYPHS),
+            atlas_gen: 0,
             end_seq: 0,
             pending_events: VecDeque::new(),
             client_rects: 0,
@@ -212,6 +251,13 @@ impl App {
         }
     }
 
+    fn clear_client(&mut self) {
+        self.client_rects = 0;
+        if let Some(g) = self.gfx.as_mut() {
+            g.upload_client(&[], &[]);
+        }
+    }
+
     fn poll_ipc(&mut self) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
@@ -221,7 +267,7 @@ impl App {
                     }
                     info!("client attached: session {session}, pid {pid}");
                     self.session = Some(Session { id: session, pid, shm, last_gen: 0, last_update: None });
-                    self.client_rects = 0;
+                    self.clear_client();
                     self.end_seq = 0;
                     self.pending_events.clear();
                     self.overrides.clear();
@@ -237,7 +283,7 @@ impl App {
                     if self.session.as_ref().map(|s| s.id) == Some(session) {
                         info!("client detached: session {session}; clearing its scene");
                         self.session = None;
-                        self.client_rects = 0;
+                        self.clear_client();
                         self.displayed = None;
                         self.active_gesture = None;
                         self.tail = None;
@@ -348,7 +394,12 @@ impl App {
                         && d.version >= hold
                         && self.displayed.as_ref().map_or(true, |cur| d.version > cur.version);
                     if newer && self.active_gesture.is_none() {
-                        gfx.upload_client(&d.rects);
+                        gfx.upload_client(&d.rects, &d.glyphs);
+                        // the atlas is uploaded exactly when the layout that refers to it goes on screen
+                        if d.atlas.gen != self.atlas_gen && !d.atlas.pixels.is_empty() {
+                            gfx.upload_atlas(&d.atlas.pixels);
+                            self.atlas_gen = d.atlas.gen;
+                        }
                         self.client_rects = d.rects.len() as u32;
                         self.tail = None; // the real layout replaces the provisional one
                         if let Some(old) = self.displayed.replace(d) {
@@ -366,7 +417,7 @@ impl App {
             warn!("hold expired before a layout result arrived; showing the last real layout");
             self.tail = None;
             if let Some(d) = self.displayed.as_ref() {
-                gfx.upload_client(&d.rects);
+                gfx.upload_client(&d.rects, &d.glyphs);
                 self.client_rects = d.rects.len() as u32;
             }
         }
@@ -379,8 +430,8 @@ impl App {
                 warn!("gesture layout failed: {e:?}");
                 gesture_failed = true;
             } else if let Some(v) = view(&self.displayed, &self.tail) {
-                compose(&v, g, &mut self.own_buf, &mut self.hidden_buf, &mut self.draw_buf);
-                gfx.upload_client(&self.draw_buf);
+                compose(&v, g, &mut self.own_buf, &mut self.hidden_buf, &mut self.draw_buf, &mut self.glyph_buf);
+                gfx.upload_client(&self.draw_buf, &self.glyph_buf);
                 self.client_rects = self.draw_buf.len() as u32;
             }
         }
@@ -389,7 +440,7 @@ impl App {
             self.press_origin = None;
             self.press_node = None;
             if let Some(v) = view(&self.displayed, &self.tail) {
-                gfx.upload_client(v.rects);
+                gfx.upload_client(v.rects, v.glyphs);
                 self.client_rects = v.rects.len() as u32;
             }
         }
@@ -565,10 +616,10 @@ impl App {
         let release_version = self.layout_version;
         let Some(gfx) = self.gfx.as_mut() else { return };
         let Some(v) = view(&self.displayed, &self.tail) else { return };
-        compose(&v, g, &mut self.own_buf, &mut self.hidden_buf, &mut self.draw_buf);
-        gfx.upload_client(&self.draw_buf);
+        compose(&v, g, &mut self.own_buf, &mut self.hidden_buf, &mut self.draw_buf, &mut self.glyph_buf);
+        gfx.upload_client(&self.draw_buf, &self.glyph_buf);
         self.client_rects = self.draw_buf.len() as u32;
-        let tail = make_tail(&v, g, &self.own_buf, &self.hidden_buf, &self.draw_buf, release_version);
+        let tail = make_tail(&v, g, &self.own_buf, &self.hidden_buf, &self.draw_buf, &self.glyph_buf, release_version);
         self.tail = Some(tail);
     }
 
@@ -578,7 +629,7 @@ impl App {
         self.press_origin = None;
         self.press_node = None;
         if let (Some(gfx), Some(v)) = (self.gfx.as_mut(), view(&self.displayed, &self.tail)) {
-            gfx.upload_client(v.rects);
+            gfx.upload_client(v.rects, v.glyphs);
             self.client_rects = v.rects.len() as u32;
         }
         if self.session.is_some() {

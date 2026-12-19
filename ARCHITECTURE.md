@@ -83,7 +83,7 @@ The goal is a **CPU-cost guarantee for frame-bound work**, while still allowing 
 - **Transactions:** `Prepare` then `Present`. The old view stays until the new one is ready. The daemon provides no loading UI. Async resources need declared sizes. `pending` is a bindable daemon-owned variable.
 - **Ambient effects:** built-in shader effects only, free of CPU cost.
 - **Window model:** renderd draws its own windows inside one fullscreen Wayland surface. A window's size is a node property. Resizing is an ordinary pointer gesture on the frame node, and no resize behavior means no handles. The window manager (focus, routing, decorations, damage) is deferred.
-- **Text:** shaping and rasterization on the worker. Line breaking on the render thread through Taffy's measure callback, for **small runs only** (capped). Text input is a reserved node kind.
+- **Text:** `NODE_KIND_TEXT` leaf nodes; content in `SceneSnapshot::texts` (≤64 runs × 120 bytes, keyed by node id, validated on arrival). Shaping (rustybuzz) and rasterization (ab_glyph, one CPU atlas) run on the layout worker, which ships `Arc<Shaped>` runs and the atlas in `Displayed`. The render thread only does greedy line breaking over cached advances (Taffy measure callback, gesture islands, glyph placement), bounded by the text caps. The atlas is uploaded when the `Displayed` that references it goes on screen. Limits: LTR only, one font, text drawn above all boxes, logical-size rasterization.
 
 ## 6. Reactions and targeting (decided, not yet implemented)
 
