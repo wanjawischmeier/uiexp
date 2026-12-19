@@ -73,7 +73,12 @@ fn build(job: Job) -> Result<Displayed, String> {
         .behaviors()
         .iter()
         .map(|b| match resolve_behavior(b, &snapshot, &index) {
-            Ok(r) => Some(r),
+            Ok(r) => {
+                if r.fallback_nodes > 0 {
+                    debug!("behavior {}: {} node(s) took their freeze fallback", b.id, r.fallback_nodes);
+                }
+                Some(r)
+            }
             Err(e) => {
                 debug!("behavior {} rejected: {e:?}", b.id);
                 None

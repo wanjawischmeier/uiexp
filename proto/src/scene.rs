@@ -5,7 +5,7 @@
 use crate::program::{self, NodeId, Reject, WireProgram, NO_NODE};
 use crate::{now_ns, ReadOutcome, Shm, SNAP_OFFSET};
 use bytemuck::{Pod, Zeroable};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ptr;
 use std::sync::atomic::{fence, Ordering};
 
@@ -39,9 +39,10 @@ pub const NODE_KIND_BOX: u8 = 0; // other kinds (text, input, surface) are reser
 pub const FLAG_HIT: u32 = 1; // node takes part in hit-testing
 pub const DIR_ROW: u8 = 0;
 pub const DIR_COLUMN: u8 = 1;
-pub const FREEZE_INTERIOR: u8 = 0; // default: the node's contents are frozen
-pub const FREEZE_SIZES: u8 = 1; // children are frozen boxes, their positions still reflow
-pub const FREEZE_LIVE: u8 = 2; // children relayout, each with its own mode
+// Fallback when a full relayout of a node's contents does not fit the island budget.
+// The daemon makes nodes live as far as the caps allow; unknown values act as INTERIOR.
+pub const FREEZE_INTERIOR: u8 = 0; // default: contents frozen, the box still flexes
+pub const FREEZE_SIZES: u8 = 1; // children become fixed boxes, their positions still reflow
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -451,21 +452,58 @@ pub fn resolve_scope(
     finish_scope(idx, snap, root_id, cuts)
 }
 
-/// Turn per-node freeze modes into cuts. The root is always live, and so is every node
-/// on the path to a node the program writes (`forced`), unless it is a `Sizes` node.
-fn cuts_from_freeze(idx: &SceneIndex, snap: &SceneSnapshot, root: usize, forced: &[bool]) -> Vec<Cut> {
+/// Island size if `i` stays a leaf: itself, plus its children as fixed boxes when its
+/// fallback is `Sizes`.
+fn fallback_cost(idx: &SceneIndex, sizes: &[bool], i: usize) -> usize {
+    1 + if sizes[i] { idx.children[i].len() } else { 0 }
+}
+
+/// Make nodes live breadth-first for as long as the island stays within `cap`. The root and
+/// every node in `forced` (the path to a written node) are always live. A node that cannot
+/// go live takes its fallback: `Sizes` (children fixed) if that fits, else `Interior`.
+/// Returns the cuts and the number of nodes that fell back.
+fn expand_scope(idx: &SceneIndex, snap: &SceneSnapshot, root: usize, forced: &[bool], cap: usize) -> (Vec<Cut>, usize) {
     let nodes = snap.nodes();
-    let mut cuts = Vec::new();
-    let mut stack = vec![root];
-    while let Some(i) = stack.pop() {
-        let id = nodes[i].id;
-        match (nodes[i].freeze, i == root || forced[i]) {
-            (FREEZE_SIZES, _) => cuts.push(Cut::ChildrenOf(id)),
-            (FREEZE_LIVE, _) | (_, true) => stack.extend(idx.children[i].iter().rev().copied()),
-            _ => cuts.push(Cut::Node(id)),
+    let mut sizes: Vec<bool> = nodes.iter().map(|n| n.freeze == FREEZE_SIZES).collect();
+    let mut live = vec![false; idx.n];
+    let mut total = fallback_cost(idx, &sizes, root);
+    let mut queue = VecDeque::from([root]);
+
+    while let Some(i) = queue.pop_front() {
+        let must = i == root || forced[i];
+        // Cost if `i` goes live: itself plus each child at its fallback cost.
+        let mut t = total - fallback_cost(idx, &sizes, i) + 1;
+        let mut degraded = Vec::new();
+        for &c in &idx.children[i] {
+            if sizes[c] && !forced[c] && t + fallback_cost(idx, &sizes, c) > cap {
+                sizes[c] = false; // Sizes does not fit: fall one step further to Interior
+                degraded.push(c);
+            }
+            t += fallback_cost(idx, &sizes, c);
+        }
+        if t <= cap || must {
+            live[i] = true;
+            total = t;
+            queue.extend(idx.children[i].iter().copied());
+        } else {
+            for c in degraded {
+                sizes[c] = true;
+            }
         }
     }
-    cuts
+
+    let mut cuts = Vec::new();
+    let mut fell_back = 0;
+    let mut stack = vec![root];
+    while let Some(i) = stack.pop() {
+        if live[i] {
+            stack.extend(idx.children[i].iter().rev().copied());
+        } else if !idx.children[i].is_empty() {
+            fell_back += 1;
+            cuts.push(if sizes[i] { Cut::ChildrenOf(nodes[i].id) } else { Cut::Node(nodes[i].id) });
+        }
+    }
+    (cuts, fell_back)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -483,6 +521,7 @@ pub enum BehaviorReject {
 pub struct ResolvedBehavior {
     pub scope: Scope,
     pub demotion: Option<Demotion>,
+    pub fallback_nodes: usize, // nodes that took their freeze fallback because of the budget
 }
 
 /// Validate one behavior against the current tree. The program is checked against the
@@ -511,10 +550,10 @@ pub fn resolve_behavior(b: &WireBehavior, snap: &SceneSnapshot, idx: &SceneIndex
             }
         }
     }
-    let cuts = cuts_from_freeze(idx, snap, root, &forced);
+    let (cuts, fallback_nodes) = expand_scope(idx, snap, root, &forced, MAX_LEASE_NODES);
     let (scope, demotion) = finish_scope(idx, snap, b.scope_root, &cuts).map_err(BehaviorReject::Scope)?;
     program::validate(&b.program, &|id| scope.contains_writable(id)).map_err(BehaviorReject::Program)?;
-    Ok(ResolvedBehavior { scope, demotion })
+    Ok(ResolvedBehavior { scope, demotion, fallback_nodes })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -669,27 +708,26 @@ mod tests {
     }
 
     #[test]
-    fn freeze_modes_shape_the_island() {
-        let mut s = app_tree();
+    fn island_expands_within_the_budget() {
+        let mut s = app_tree(); // 2 -> [3, 4, 5], 5 -> [6, 7, 8]
         let idx = SceneIndex::build(&s).unwrap();
         let (root, five) = (idx.index_of[&2], idx.index_of[&5]);
         let none = vec![false; idx.n];
 
-        // default: everything below the root is a frozen leaf
-        assert_eq!(cuts_from_freeze(&idx, &s, root, &none), vec![Cut::Node(3), Cut::Node(4), Cut::Node(5)]);
+        // plenty of budget: everything is live, nothing is cut
+        assert_eq!(expand_scope(&idx, &s, root, &none, 100), (vec![], 0));
 
+        // 7 nodes would be needed; with 5, node 5 falls back to Interior (the default)
+        assert_eq!(expand_scope(&idx, &s, root, &none, 5), (vec![Cut::Node(5)], 1));
+
+        // a Sizes fallback that does not fit degrades to Interior too
         s.nodes[five].freeze = FREEZE_SIZES;
-        assert_eq!(cuts_from_freeze(&idx, &s, root, &none), vec![Cut::Node(3), Cut::Node(4), Cut::ChildrenOf(5)]);
+        assert_eq!(expand_scope(&idx, &s, root, &none, 5), (vec![Cut::Node(5)], 1));
 
-        s.nodes[five].freeze = FREEZE_LIVE;
-        let live = vec![Cut::Node(3), Cut::Node(4), Cut::Node(6), Cut::Node(7), Cut::Node(8)];
-        assert_eq!(cuts_from_freeze(&idx, &s, root, &none), live);
-
-        // a node on the path to a written node is live whatever its mode
-        s.nodes[five].freeze = FREEZE_INTERIOR;
+        // a node on the path to a written node is always live, even over budget
         let mut forced = none.clone();
         forced[five] = true;
-        assert_eq!(cuts_from_freeze(&idx, &s, root, &forced), live);
+        assert_eq!(expand_scope(&idx, &s, root, &forced, 5), (vec![], 0));
     }
 
     #[test]

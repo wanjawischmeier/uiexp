@@ -81,7 +81,7 @@ fn build_scene(tick: u64, ack: u64, sidebar_width: f32, slider_width: f32, menu_
         .node(NodeSpec::new(3, 1).grow(1.0).basis(Len::px(0.0)).row())
         .node(NodeSpec::new(4, 3).width(Len::px(sidebar_width)).min_width(Len::px(130.0)).max_width(Len::px(360.0)).shrink(0.0).column().color([0.13, 0.15, 0.22, 1.0]))
         .node(NodeSpec::new(5, 3).width(Len::px(8.0)).shrink(0.0).hit().color([0.85, 0.68, 0.25, 1.0]))
-        .node(NodeSpec::new(6, 3).grow(1.0).basis(Len::px(0.0)).column().padding(12.0).gap(8.0).freeze(Freeze::Live).color([0.1, 0.12, 0.17, 1.0]))
+        .node(NodeSpec::new(6, 3).grow(1.0).basis(Len::px(0.0)).column().padding(12.0).gap(8.0).color([0.1, 0.12, 0.17, 1.0]))
         .node(NodeSpec::new(7, 4).height(Len::px(48.0)).shrink(0.0).hit().color(button_a))
         .node(NodeSpec::new(8, 4).height(Len::px(48.0)).shrink(0.0).hit().color(button_b))
         .node(NodeSpec::new(9, 6).height(Len::px(42.0)).shrink(0.0).hit().color([0.3, 0.25, 0.4, 1.0]))
