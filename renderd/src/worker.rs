@@ -1,65 +1,156 @@
-//! Latest-wins background full-scene layout and draw-list construction.
+//! Latest-wins background layout. The render thread hands jobs over through a single-slot
+//! mailbox (no queue growth, never blocks) and receives complete `Displayed` bundles.
 
 use crate::layout::{abs_rect, full_layout, Overrides, Solved};
-use proto::{scene::{SceneIndex, SceneSnapshot}, Rect};
-use std::{sync::mpsc::{self, Receiver, Sender}, thread, time::Duration};
+use log::debug;
+use proto::program::Prop;
+use proto::scene::{resolve_behavior, ResolvedBehavior, SceneIndex, SceneSnapshot};
+use proto::Rect;
+use std::{
+    sync::{mpsc::{self, Receiver}, Arc, Condvar, Mutex},
+    thread,
+    time::Duration,
+};
 
 /// Everything the render thread may look at, produced together from one snapshot.
-/// Hit-testing, gesture start and gesture drawing use only this, never the newest commit.
 pub struct Displayed {
     pub version: u64,
     pub snapshot: Box<SceneSnapshot>,
+    pub overrides: Overrides, // the overrides this layout was computed with
     pub index: SceneIndex,
     pub solved: Solved,
-    pub rects: Vec<Rect>, // draw list for this snapshot
+    pub rects: Vec<Rect>,            // draw list (hidden nodes have alpha 0)
+    pub own_visible: Vec<bool>,      // node's own visibility, overrides applied
+    pub hidden: Vec<bool>,           // effective: own or any ancestor invisible
+    pub behaviors: Vec<Option<ResolvedBehavior>>, // parallel to snapshot.behaviors(); None = rejected
+}
+
+struct Job {
+    version: u64,
+    snapshot: Box<SceneSnapshot>,
+    size: (f32, f32),
+    overrides: Overrides,
+}
+
+struct Mailbox {
+    slot: Mutex<Option<Job>>,
+    wake: Condvar,
 }
 
 pub struct LayoutWorker {
-    tx: Sender<(u64, Box<SceneSnapshot>, (f32, f32), Overrides)>,
+    mailbox: Arc<Mailbox>,
     rx: Receiver<Result<Displayed, String>>,
+    spare: Option<Job>, // render-thread-owned buffers, reused for the next submit
+}
+
+fn build(job: Job) -> Result<Displayed, String> {
+    let Job { version, snapshot, size, overrides } = job;
+    let index = SceneIndex::build(&snapshot).map_err(|e| format!("invalid scene: {e:?}"))?;
+    let solved = full_layout(&snapshot, &index, &overrides, size).map_err(|e| format!("layout failed: {e:?}"))?;
+
+    let nodes = snapshot.nodes();
+    let own_visible: Vec<bool> = nodes
+        .iter()
+        .map(|n| overrides.get(&(n.id, Prop::Visibility as u8)).copied().unwrap_or(n.visible as f32) > 0.0)
+        .collect();
+    let mut hidden = vec![false; index.n];
+    for &i in &index.preorder {
+        // parents precede children in preorder
+        hidden[i] = !own_visible[i] || index.parent[i].is_some_and(|p| hidden[p]);
+    }
+
+    let mut rects = Vec::with_capacity(index.n);
+    for (i, node) in nodes.iter().enumerate() {
+        let r = abs_rect(&index, &solved, i);
+        let mut color = node.color;
+        if hidden[i] {
+            color[3] = 0.0;
+        }
+        rects.push(Rect { x: r.x, y: r.y, w: r.w, h: r.h, color });
+    }
+
+    let behaviors = snapshot
+        .behaviors()
+        .iter()
+        .map(|b| match resolve_behavior(b, &snapshot, &index) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                debug!("behavior {} rejected: {e:?}", b.id);
+                None
+            }
+        })
+        .collect();
+
+    Ok(Displayed { version, snapshot, overrides, index, solved, rects, own_visible, hidden, behaviors })
 }
 
 impl LayoutWorker {
     pub fn new() -> Self {
-        let (tx, jobs) = mpsc::channel::<(u64, Box<SceneSnapshot>, (f32, f32), Overrides)>();
+        let mailbox = Arc::new(Mailbox { slot: Mutex::new(None), wake: Condvar::new() });
         let (done, rx) = mpsc::channel();
-        thread::Builder::new().name("layout-worker".into()).spawn(move || {
-            let delay = std::env::var("RENDERD_LAYOUT_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-            while let Ok((mut version, mut snap, mut size, mut overrides)) = jobs.recv() {
-                // Drain queued work before starting: only the newest scene is useful.
-                while let Ok(job) = jobs.try_recv() { (version, snap, size, overrides) = job; }
-                if delay != 0 { thread::sleep(Duration::from_millis(delay)); }
-                let result = (|| {
-                    let idx = SceneIndex::build(&snap).map_err(|e| format!("invalid scene: {e:?}"))?;
-                    let solved = full_layout(&snap, &idx, &overrides, size).map_err(|e| format!("layout failed: {e:?}"))?;
-                    let mut rects = Vec::with_capacity(idx.n);
-                    for (i, node) in snap.nodes().iter().enumerate() {
-                        let r = abs_rect(&idx, &solved, i);
-                        let hidden = idx.in_subtree(idx.root, i) && {
-                            let mut cur = Some(i);
-                            let mut hidden = false;
-                            while let Some(j) = cur {
-                                let visible = overrides.get(&(snap.nodes()[j].id, proto::program::Prop::Visibility as u8)).copied().unwrap_or(snap.nodes()[j].visible as f32);
-                                if visible <= 0.0 { hidden = true; break; }
-                                cur = idx.parent[j];
+        let mb = mailbox.clone();
+        thread::Builder::new()
+            .name("layout-worker".into())
+            .spawn(move || {
+                let delay = std::env::var("RENDERD_LAYOUT_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                loop {
+                    let job = {
+                        let mut slot = mb.slot.lock().unwrap();
+                        loop {
+                            if let Some(j) = slot.take() {
+                                break j;
                             }
-                            hidden
-                        };
-                        let mut color = node.color;
-                        if hidden { color[3] = 0.0; }
-                        rects.push(Rect { x: r.x, y: r.y, w: r.w, h: r.h, color });
+                            slot = mb.wake.wait(slot).unwrap();
+                        }
+                    };
+                    if delay != 0 {
+                        thread::sleep(Duration::from_millis(delay));
                     }
-                    Ok(Displayed { version, snapshot: snap, index: idx, solved, rects })
-                })();
-                if done.send(result).is_err() { break; }
+                    if done.send(build(job)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn layout worker");
+        Self { mailbox, rx, spare: None }
+    }
+
+    /// Never blocks. Returns false if the mailbox was busy (the worker is swapping the slot
+    /// right now); the caller retries next frame.
+    pub fn submit(&mut self, version: u64, snap: &SceneSnapshot, size: (f32, f32), ov: &Overrides) -> bool {
+        let mut job = self.spare.take().unwrap_or_else(|| Job {
+            version: 0,
+            snapshot: SceneSnapshot::boxed(),
+            size,
+            overrides: Overrides::new(),
+        });
+        *job.snapshot = *snap; // memcpy into an existing box
+        job.version = version;
+        job.size = size;
+        job.overrides.clone_from(ov);
+        match self.mailbox.slot.try_lock() {
+            Ok(mut slot) => {
+                // an older job the worker never started comes back and becomes the spare
+                self.spare = slot.replace(job);
+                drop(slot);
+                self.mailbox.wake.notify_one();
+                true
             }
-        }).expect("spawn layout worker");
-        Self { tx, rx }
+            Err(_) => {
+                self.spare = Some(job);
+                false
+            }
+        }
     }
 
-    pub fn submit(&self, version: u64, snap: Box<SceneSnapshot>, size: (f32, f32), overrides: Overrides) {
-        let _ = self.tx.send((version, snap, size, overrides));
+    pub fn try_result(&self) -> Option<Result<Displayed, String>> {
+        self.rx.try_recv().ok()
     }
 
-        pub fn try_result(&self) -> Option<Result<Displayed, String>> { self.rx.try_recv().ok() }
+    /// Give a finished bundle back so its big buffers are reused instead of freed.
+    pub fn retire(&mut self, old: Displayed) {
+        if self.spare.is_none() {
+            self.spare = Some(Job { version: 0, snapshot: old.snapshot, size: (0.0, 0.0), overrides: old.overrides });
+        }
+    }
 }

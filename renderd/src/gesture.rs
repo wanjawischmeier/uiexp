@@ -5,7 +5,7 @@
 
 use crate::layout::{Island, LRect, LayoutError, Overrides, Solved};
 use proto::program::{eval, EvalInputs, Prop, PropRef, RectField, WireProgram, MAX_OPS};
-use proto::scene::{resolve_behavior, BehaviorReject, Demotion, SceneIndex, SceneSnapshot};
+use proto::scene::{resolve_behavior, BehaviorReject, Demotion, ResolvedBehavior, SceneIndex, SceneSnapshot};
 
 #[derive(Debug)]
 pub enum BeginError {
@@ -67,8 +67,8 @@ fn field(r: LRect, f: u8) -> f32 {
 }
 
 impl ActiveGesture {
-    /// Resolve and validate the behavior against the current tree, build its island and
-    /// capture start values. `pointer` is the absolute pointer position at press time.
+    /// Resolve the behavior now, then start it. Used by tests; the daemon uses
+    /// `begin_resolved` with the worker's result.
     pub fn begin(
         snap: &SceneSnapshot,
         idx: &SceneIndex,
@@ -79,6 +79,20 @@ impl ActiveGesture {
     ) -> Result<ActiveGesture, BeginError> {
         let b = snap.behaviors().get(behavior_index).ok_or(BeginError::NoSuchBehavior)?;
         let resolved = resolve_behavior(b, snap, idx).map_err(BeginError::Reject)?;
+        Self::begin_resolved(snap, idx, solved, base, behavior_index, &resolved, pointer)
+    }
+
+    /// Start a behavior that was already validated against this snapshot.
+    pub fn begin_resolved(
+        snap: &SceneSnapshot,
+        idx: &SceneIndex,
+        solved: &Solved,
+        base: &Overrides,
+        behavior_index: usize,
+        resolved: &ResolvedBehavior,
+        pointer: (f32, f32),
+    ) -> Result<ActiveGesture, BeginError> {
+        let b = snap.behaviors().get(behavior_index).ok_or(BeginError::NoSuchBehavior)?;
         let island = Island::new(snap, idx, &resolved.scope, solved, base).map_err(BeginError::Layout)?;
         let starts = b.program.starts().iter().map(|s| start_value(snap, idx, solved, base, s)).collect();
         Ok(ActiveGesture {

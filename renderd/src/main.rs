@@ -83,6 +83,8 @@ struct App {
     layout_worker: worker::LayoutWorker,
     layout_version: u64,
     accept_from: u64, // results older than this belong to a previous session
+    layout_retry: bool,
+    hidden_buf: Vec<bool>,
     displayed: Option<Displayed>,
     draw_buf: Vec<Rect>,
     overrides: Overrides,
@@ -114,6 +116,8 @@ impl App {
             layout_worker: worker::LayoutWorker::new(),
             layout_version: 0,
             accept_from: 0,
+            layout_retry: false,
+            hidden_buf: Vec::with_capacity(proto::scene::MAX_NODES),
             displayed: None,
             draw_buf: Vec::with_capacity(proto::scene::MAX_NODES),
             overrides: Overrides::new(),
@@ -152,6 +156,7 @@ impl App {
                     self.active_gesture = None;
                     self.active_click = false;
                     self.accept_from = self.layout_version.wrapping_add(1);
+                    self.layout_retry = false;
                 }
                 IpcEvent::Detached { session } => {
                     if self.session.as_ref().map(|s| s.id) == Some(session) {
@@ -253,8 +258,10 @@ impl App {
                     }
                 }
             }
+        }
+        if (updated || self.layout_retry) && self.session.is_some() {
             self.layout_version = self.layout_version.wrapping_add(1);
-            self.layout_worker.submit(self.layout_version, Box::new(*self.snapshot), gfx.logical_size(), self.overrides.clone());
+            self.layout_retry = !self.layout_worker.submit(self.layout_version, &self.snapshot, gfx.logical_size(), &self.overrides);
         }
         
         while let Some(result) = self.layout_worker.try_result() {
@@ -265,9 +272,12 @@ impl App {
                     if newer && self.active_gesture.is_none() {
                         gfx.upload_client(&d.rects);
                         self.client_rects = d.rects.len() as u32;
-                        self.displayed = Some(d);
+                        if let Some(old) = self.displayed.replace(d) {
+                            self.layout_worker.retire(old);
+                        }
                     } else {
                         debug!("discarding stale or leased layout result (version {})", d.version);
+                        self.layout_worker.retire(d);
                     }
                 }
                 Err(e) => warn!("layout worker: {e}"),
@@ -283,6 +293,12 @@ impl App {
                 gesture_failed = true;
             } else if let Some(d) = self.displayed.as_ref() {
                 let nodes = d.snapshot.nodes();
+                self.hidden_buf.clear();
+                self.hidden_buf.resize(nodes.len(), false);
+                for &i in &d.index.preorder {
+                    let own = g.island.visibility(nodes[i].id).map_or(d.own_visible[i], |v| v > 0.0);
+                    self.hidden_buf[i] = !own || d.index.parent[i].is_some_and(|p| self.hidden_buf[p]);
+                }
                 self.draw_buf.clear();
                 for (i, nd) in nodes.iter().enumerate() {
                     let mut r = LRect::default();
@@ -294,7 +310,9 @@ impl App {
                         if j == i { r.w = local.w; r.h = local.h; }
                         cur = d.index.parent[j];
                     }
-                    self.draw_buf.push(Rect { x: r.x, y: r.y, w: r.w, h: r.h, color: nd.color });
+                    let mut color = nd.color;
+                    if self.hidden_buf[i] { color[3] = 0.0; }
+                    self.draw_buf.push(Rect { x: r.x, y: r.y, w: r.w, h: r.h, color });
                 }
                 gfx.upload_client(&self.draw_buf);
                 self.client_rects = self.draw_buf.len() as u32;
@@ -391,7 +409,7 @@ impl App {
     fn hit_test(&self, p: (f32, f32)) -> Option<u32> {
         let d = self.displayed.as_ref()?;
         d.snapshot.nodes().iter().enumerate().rev().find(|(i, nd)| {
-            nd.flags & proto::scene::FLAG_HIT != 0 && {
+            nd.flags & proto::scene::FLAG_HIT != 0 && !d.hidden[*i] && {
                 let r = layout::abs_rect(&d.index, &d.solved, *i);
                 p.0 >= r.x && p.0 <= r.x + r.w && p.1 >= r.y && p.1 <= r.y + r.h
             }
@@ -408,11 +426,17 @@ impl App {
             self.client_rects = d.rects.len() as u32;
         }
         if self.session.is_some() {
-            if let Some(gfx) = &self.gfx {
-                self.layout_version = self.layout_version.wrapping_add(1);
-                self.layout_worker.submit(self.layout_version, Box::new(*self.snapshot), gfx.logical_size(), self.overrides.clone());
-            }
+            self.submit_layout();
         }
+    }
+
+    /// Queue a layout job from the newest committed snapshot. If the mailbox is busy,
+    /// `redraw` retries next frame.
+    fn submit_layout(&mut self) {
+        let Some(gfx) = self.gfx.as_ref() else { return };
+        self.layout_version = self.layout_version.wrapping_add(1);
+        let ok = self.layout_worker.submit(self.layout_version, &self.snapshot, gfx.logical_size(), &self.overrides);
+        self.layout_retry = !ok;
     }
 }
 
@@ -475,16 +499,19 @@ impl ApplicationHandler for App {
                     if let Some(press) = self.press_origin {
                         if let Some(hit) = self.hit_test(press) {
                             if let Some(d) = self.displayed.as_ref() {
-                                let found = d.snapshot.behaviors().iter().position(|b| {
+                                let found = d.snapshot.behaviors().iter().enumerate().position(|(bi, b)| {
                                     b.trigger_node == hit && b.button == 0 && b.trigger_kind == TRIGGER_DRAG
+                                        && d.behaviors.get(bi).is_some_and(|r| r.is_some())
                                 });
                                 if let Some(bi) = found {
                                     let b = &d.snapshot.behaviors()[bi];
                                     let (dx, dy) = (self.mouse.0 - press.0, self.mouse.1 - press.1);
                                     if dx * dx + dy * dy >= b.slop_px.max(0.0).powi(2) {
-                                        match ActiveGesture::begin(&d.snapshot, &d.index, &d.solved, &self.overrides, bi, press) {
-                                            Ok(g) => self.active_gesture = Some(g),
-                                            Err(e) => warn!("gesture rejected: {e:?}"),
+                                        if let Some(resolved) = d.behaviors[bi].as_ref() {
+                                            match ActiveGesture::begin_resolved(&d.snapshot, &d.index, &d.solved, &self.overrides, bi, resolved, press) {
+                                                Ok(g) => self.active_gesture = Some(g),
+                                                Err(e) => warn!("gesture rejected: {e:?}"),
+                                            }
                                         }
                                     }
                                 }
@@ -506,13 +533,16 @@ impl ApplicationHandler for App {
                         self.press_origin = Some(self.mouse);
                         if let Some(hit) = self.hit_test(self.mouse) {
                             if let Some(d) = self.displayed.as_ref() {
-                                let found = d.snapshot.behaviors().iter().position(|b| {
+                                let found = d.snapshot.behaviors().iter().enumerate().position(|(bi, b)| {
                                     b.trigger_node == hit && b.button == 0 && b.trigger_kind == TRIGGER_CLICK
+                                        && d.behaviors.get(bi).is_some_and(|r| r.is_some())
                                 });
                                 if let Some(bi) = found {
-                                    match ActiveGesture::begin(&d.snapshot, &d.index, &d.solved, &self.overrides, bi, self.mouse) {
-                                        Ok(g) => { self.active_gesture = Some(g); self.active_click = true; }
-                                        Err(e) => warn!("click rejected: {e:?}"),
+                                    if let Some(resolved) = d.behaviors[bi].as_ref() {
+                                        match ActiveGesture::begin_resolved(&d.snapshot, &d.index, &d.solved, &self.overrides, bi, resolved, self.mouse) {
+                                            Ok(g) => { self.active_gesture = Some(g); self.active_click = true; }
+                                            Err(e) => warn!("click rejected: {e:?}"),
+                                        }
                                     }
                                 }
                             }
@@ -538,10 +568,7 @@ impl ApplicationHandler for App {
                                 for (target, value) in g.finals() {
                                     self.overrides.insert((target.node, target.prop), *value);
                                 }
-                                self.layout_version = self.layout_version.wrapping_add(1);
-                                if let Some(gfx) = &self.gfx {
-                                    self.layout_worker.submit(self.layout_version, Box::new(*self.snapshot), gfx.logical_size(), self.overrides.clone());
-                                }
+                                self.submit_layout();
                             }
                             if let Some(session) = &self.session {
                                 session.shm.publish_behavior_ended(self.end_seq, behavior_id, &ended_values);

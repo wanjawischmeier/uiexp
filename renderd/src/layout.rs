@@ -365,4 +365,9 @@ impl Island {
     pub fn node_count(&self) -> usize {
         self.tn.len()
     }
+
+    /// Visibility written by the running program or left by an earlier gesture, if any.
+    pub fn visibility(&self, id: NodeId) -> Option<f32> {
+        self.overrides.get(&(id, Prop::Visibility as u8)).copied()
+    }
 }
