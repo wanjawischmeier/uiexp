@@ -327,6 +327,9 @@ impl App {
         }
 
         self.maybe_report();
+        // Keep polling the non-blocking layout worker and present its result as soon as it
+        // finishes; client commits are not the render clock.
+        if let Some(gfx) = &self.gfx { gfx.window.request_redraw(); }
     }
 
     fn maybe_report(&mut self) {

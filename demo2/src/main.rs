@@ -60,10 +60,17 @@ fn build_scene(tick: u64, ack: u64, sidebar_width: f32, slider_width: f32, menu_
         g.set(node, Prop::Height, g.start(node, Prop::Height));
     }).unwrap();
     let menu_click = on_click(102, 9).lease(3).record(|g| {
-        g.set(10, Prop::Visibility, 1.0 - g.start(10, Prop::Visibility));
+        g.set(10, Prop::Height, 112.0);
+        g.set(10, Prop::Visibility, 1.0);
     }).unwrap();
-    let option_a = on_click(103, 11).lease(3).record(|g| { g.set(10, Prop::Visibility, 0.0); }).unwrap();
-    let option_b = on_click(104, 12).lease(3).record(|g| { g.set(10, Prop::Visibility, 0.0); }).unwrap();
+    let option_a = on_click(103, 11).lease(3).record(|g| {
+        g.set(10, Prop::Visibility, 0.0);
+        g.set(10, Prop::Height, 0.0);
+    }).unwrap();
+    let option_b = on_click(104, 12).lease(3).record(|g| {
+        g.set(10, Prop::Visibility, 0.0);
+        g.set(10, Prop::Height, 0.0);
+    }).unwrap();
     let panel_h = if menu_open { 112.0 } else { 0.0 };
     let button_a = if selected == 100 { [0.35, 0.58, 0.9, 1.0] } else { [0.25, 0.28, 0.38, 1.0] };
     let button_b = if selected == 101 { [0.35, 0.75, 0.48, 1.0] } else { [0.25, 0.28, 0.38, 1.0] };
