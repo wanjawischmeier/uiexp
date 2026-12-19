@@ -1,0 +1,266 @@
+## Where we stand
+
+**Built so far (prototype):**
+- **Workspace:** `proto`, `renderd` and `app` crates.
+- **IPC:** a memfd with a seqlock scene commit, plus a UNIX socket handshake.
+- **Rendering:** winit and wgpu on Vulkan with Fifo vsync, drawing instanced rects, with per-second stats logging.
+- **Privileges:** renderd runs unprivileged. A pkexec/sudo helper raises the rlimits, then renderd sets `SCHED_FIFO` and `mlockall` on itself.
+- **Missing:** the scene is still a flat rect list, with no node tree, no diffs and no layout.
+
+**Decisions:**
+- **Layout:**
+  - Taffy, flexbox only, behind a trait. Cassowary is dropped.
+  - Layout runs in the daemon. Custom layout logic, like dashboard compaction, stays in the app.
+  - Gesture relayout uses a *layout island*: at gesture start the leased subtree (minus its cuts) is copied into a small private high-level `TaffyTree` whose root is the boundary node. Moving to Taffy's low-level traits on our own arena is a later optimization.
+- **Threads:** a render thread that does only frame-bound work, and a layout worker. Worker jobs are latest-wins, cancellable, and their results are versioned.
+- **Guarantee:** based on counts (ops, nodes, layers) and not wall time, with hardcoded rough caps that will be tuned by experiment. CPU only for now.
+- **Vocabulary:** gesture, reaction, motion, ambient effect, layout job, lease, hold.
+- **Ownership:** a lease owns specific node properties, and worker results never overwrite a leased property.
+- **Gestures:**
+  - They are recorded op programs: a single forward pass, validated on arrival, with no loops or jumps. Programs only produce numbers.
+  - They use pointer capture and a layout scope: a boundary node with a definite size.
+  - Nodes are made live breadth-first within `MAX_LEASE_NODES`, document order as the tie-break. A node that doesn't fit takes its fallback, `Interior` (default: contents frozen, the box still flexes and is writable) or `Sizes` (children become fixed read-only boxes, positions still reflow). A `Sizes` fallback that doesn't fit degrades to `Interior`. The lease root and the path to every written node are always live.
+  - `Cut` is internal, the form the fallbacks resolve to; apps no longer declare cuts. An over-cap scope still demotes deterministically to frame-only (everything below the root frozen), and a demotion or fallback is logged.
+  - Presets cover the common cases.
+- **Holds:** a hold pins nodes' rects so worker results don't apply until a result of at least version V arrives (or a deadline passes). It costs nothing per frame and doesn't count against the one-layout-lease rule. On gesture end, the daemon enqueues a final worker job and the holds stay until its result lands, which is then applied through the per-node `LayoutApplied` hooks (snap by default).
+- **Motions:**
+  - A motion is the same program, driven by time.
+  - Layout-driving motions take a lease, one at a time. Input-driven ones preempt, and app-driven ones queue with a held start pose.
+  - Retargeting is a lease takeover with value and velocity handoff.
+  - There is no built-in FLIP. A per-node layout-apply hook snaps by default, and the developer can opt in to an ease, a spring, or a custom track.
+  - Smooth transitions of card positions and sizes need visual motions, which are deferred, so layout results snap for now.
+- **Ambient effects:** built-in shader effects only, and free.
+- **Text:**
+  - Shaping and rasterization run on the worker.
+  - Line breaking runs on the render thread, through Taffy's measure callback, for small runs.
+  - Text input is a daemon-owned primitive.
+- **Loading:**
+  - Transactions use prepare and present, and the old view stays visible until the new one is ready.
+  - Daemon-owned state variables, including `pending`, are bindable to visibility.
+  - Async resources need declared sizes.
+  - The daemon provides no loading UI of its own.
+- **Window model:**
+  - renderd draws its own windows inside one fullscreen Wayland surface. A window's size is a property of a node in the daemon's scene.
+  - Resizing is an ordinary pointer gesture on the window's frame node. A window node with no resize behavior gets no resize handles.
+  - The window manager itself (focus, input routing, decorations, damage) is deferred.
+  - A resize behavior keeps expensive subtrees frozen via per-node freeze fallbacks during the drag, then triggers a full async relayout on release.
+- **Conventions for the divider slice:**
+  - Node ids are assigned by the app and are stable across commits.
+  - The scene is a full tree snapshot through the existing seqlock, and behaviors travel in the same snapshot so they always match the node ids.
+  - Events back to the app are sent from the daemon's IPC thread over the socket, so the render thread never blocks.
+  - Hit-testing is a linear scan over rects.
+  - After a gesture ends, the daemon keeps the final values as overrides until a commit that acknowledges the end event arrives, so a commit crossing in flight can't snap the divider back.
+  - The op subset for the slice is const, input, start, read, add, sub, clamp and snap. Everything else is rejected.
+  - The slice includes a minimal layout worker (latest-wins, versioned) with an env var for artificial delay.
+
+**Deferred, each with a seam:**
+- **Visual properties and GPU group transforms:** the validator rejects visual props for now. Draw-list construction is a single `flatten(scene)` function, which is where visual transforms plug in.
+- **Text input, virtualization, surfaces for embeds:** reserved node kinds that validation rejects.
+- **Clipping:** frozen cards that overflow a shrinking container need per-container clipping, which is not needed for the divider slice.
+- **Window manager:** see above.
+- **Taffy low-level traits on our own arena:** replaces the island copy if profiling says it matters.
+
+## Data types
+
+This is a sketch and has not been compiled. These are the logical types. On the wire, each `Vec` becomes an offset and length into a shared-memory array.
+
+```rust
+// ---- ids and properties ------------------------------------------------
+pub struct NodeId(pub u32);
+pub struct BehaviorId(pub u32);
+pub struct LeaseId(pub u32);
+pub struct TxnId(pub u64);
+pub struct FlagId(pub u32);
+
+#[repr(u8)]
+pub enum Prop {
+    // layout-affecting: writing these requires a layout lease
+    Width, Height, FlexBasis, FlexGrow, Gap, Padding,
+    // visual-only: deferred, rejected by the validator for now
+    TranslateX, TranslateY, Scale, Rotation, Opacity,
+    // scrolling and stacking
+    ScrollX, ScrollY, ZOrder,
+}
+impl Prop {
+    pub fn affects_layout(self) -> bool {
+        matches!(self, Prop::Width | Prop::Height | Prop::FlexBasis
+                     | Prop::FlexGrow | Prop::Gap | Prop::Padding)
+    }
+}
+pub struct PropRef { pub node: NodeId, pub prop: Prop }
+pub enum RectField { X, Y, W, H }
+pub struct RectRef { pub node: NodeId, pub field: RectField }
+```
+
+```rust
+// ---- the recorded program ----------------------------------------------
+pub type Reg = u16;
+
+#[repr(u8)]
+pub enum Op {
+    Const,       // imm
+    Input,       // a = InputKind (PointerX/Y/Dx/Dy/Vx/Vy, Time, Dt)
+    Start,       // a = index into starts: value at activation
+    Target,      // a = index into starts: value the new layout assigns (LayoutApplied only)
+    Read,        // a = index into reads: last frame's solved layout
+    Add, Sub, Mul, Div, Min, Max, Abs, Neg,
+    Clamp,       // regs[a].clamp(regs[b], regs[c])
+    Lt,          // 1.0 if regs[a] < regs[b] else 0.0
+    Select,      // regs[a] != 0 ? regs[b] : regs[c]   (both branches already computed)
+    Snap,        // round regs[a] to a multiple of regs[b]
+    Lerp,        // regs[a] + (regs[b] - regs[a]) * regs[c]
+    Smoothstep,
+    Spring,      // stateful, O(1): a = target reg, b = index into springs
+    Track,       // a = index into tracks, b = time reg
+    SlotAt,      // a = index into lists (prefix sums), b = coordinate reg; O(log n)
+}
+
+#[repr(C)]
+pub struct Instr { pub op: u8, pub _pad: u8, pub a: Reg, pub b: Reg, pub c: Reg, pub imm: f32 } // 12 bytes
+
+pub struct SpringParams { pub stiffness: f32, pub damping: f32, pub rest_eps: f32 }
+pub struct Key { pub t: f32, pub v: f32 }
+pub struct Track { pub keys: Vec<Key> }            // sorted by t, <= caps::MAX_TRACK_KEYS
+pub struct Output { pub target: PropRef, pub src: Reg }
+
+pub struct Program {
+    pub instrs: Vec<Instr>,        // <= caps::MAX_OPS
+    pub starts: Vec<PropRef>,
+    pub reads: Vec<RectRef>,
+    pub tracks: Vec<Track>,
+    pub springs: Vec<SpringParams>,
+    pub lists: Vec<Vec<f32>>,
+    pub outputs: Vec<Output>,
+}
+
+// Runs once on arrival; the daemon treats the program as untrusted data.
+// Checks: length caps, every operand index < the instruction's own index,
+// table indices in range, every node touched is inside the lease scope,
+// layout-affecting outputs only when the behavior has a scope.
+pub fn validate(p: &Program, scope: Option<&LayoutScope>, scene: &SceneIndex) -> Result<(), Reject>;
+```
+
+```rust
+// ---- behaviors (gestures, motions, transition hooks), scopes, leases, holds ----
+pub enum Trigger {
+    PointerDown { node: NodeId, button: Button, slop_px: f32 }, // gesture
+    Event { node: NodeId, event: NodeEvent },                   // click, hover, focus...
+    Immediate,                                                  // app-started motion
+    LayoutApplied { node: NodeId },                             // per-node transition hook
+}
+pub enum Source { Input, App }                  // Input preempts, App queues
+
+pub enum Cut {
+    Node(NodeId),        // interior only frozen; the box still flexes in its parent
+    ChildrenOf(NodeId),  // each child is a fixed box; the parent still relayouts
+}
+pub struct LayoutScope {
+    pub root: NodeId,    // layout boundary: definite size on both axes
+    pub cuts: Vec<Cut>,  // <= caps::MAX_CUTS
+}
+
+pub enum EndAction {
+    Keep, Revert,
+    Settle { target: Reg, spring: u16 },
+    RelayoutAndRelease,  // enqueue a final worker job; holds persist until its result lands
+}
+pub enum Report { EndOnly, Throttled { hz: u16 } }
+
+pub struct Behavior {
+    pub id: BehaviorId,
+    pub trigger: Trigger,
+    pub program: Program,
+    pub scope: Option<LayoutScope>,    // Some => layout-driving
+    pub source: Source,
+    pub duration_ms: Option<u32>,      // None = until springs settle
+    pub max_wait_ms: Option<u32>,      // App source: snap to the end state after this wait
+    pub on_end: EndAction,
+    pub cancel_key: Option<Key>,
+    pub report: Report,
+}
+
+pub enum LeaseState { Queued, Active, Tail, Ended }
+pub enum Demotion {
+    SubtreeTooLarge,     // demoted: everything below the root is cut
+    ProgramRejected(Reject),
+    Preempted,
+    OverVisualCap,
+}
+
+pub struct Hold {
+    pub cuts: Vec<Cut>,
+    pub until_version: u64,            // worker result version that releases the hold
+    pub deadline_ms: Option<u32>,
+}
+
+pub struct Lease {
+    pub id: LeaseId,
+    pub behavior: BehaviorId,
+    pub owned: Vec<PropRef>,           // worker results for these are ignored
+    pub scope: Option<LayoutScope>,    // after any demotion
+    pub state: LeaseState,
+    pub start_values: Vec<f32>,        // for Start and Revert
+    pub spring_state: Vec<(f32, f32)>, // (value, velocity) per Spring op
+    pub started_frame: u64,
+}
+// takeover(old, new): for every PropRef owned by both, copy the old value and
+// velocity into the new lease's state, so retargeting is smooth.
+```
+
+```rust
+// ---- state variables, transactions, messages ---------------------------
+pub enum StateVar {
+    Hover(NodeId), Pressed(NodeId), Focused(NodeId),
+    Flag(FlagId),                                  // daemon-owned, set by reactions
+    Pending { txn: TxnId, longer_than_ms: u32 },   // transaction outstanding too long
+    AwaitingApp { longer_than_ms: u32 },           // an event was sent and nothing came back
+}
+pub struct Cond { pub var: StateVar, pub equals: bool }
+
+pub enum ToDaemon {
+    SceneCommit,                                   // existing seqlock path; carries behaviors and the ack of the last end event
+    AddBehavior(Behavior), RemoveBehavior(BehaviorId),
+    StartBehavior(BehaviorId),                     // for Trigger::Immediate
+    SetVisibleWhen { node: NodeId, cond: Option<Cond> },
+    Prepare { txn: TxnId, root: NodeId, max_wait_ms: Option<u32> },
+    Present { txn: TxnId, transition: Option<BehaviorId> }, // flips when ready
+    CancelTxn(TxnId),
+}
+pub enum ToApp {
+    BehaviorStarted { id: BehaviorId },
+    Progress { id: BehaviorId, values: Vec<(PropRef, f32)> },   // throttled
+    BehaviorEnded { id: BehaviorId, seq: u64, finals: Vec<(PropRef, f32)> },
+    LeaseDemoted { id: LeaseId, reason: Demotion },             // visible in dev builds
+    TxnReady(TxnId), TxnPresented(TxnId), TxnTimedOut(TxnId),
+}
+
+pub mod caps {  // rough guesses, to be tuned by experiment
+    pub const MAX_OPS: usize = 64;
+    pub const MAX_TRACK_KEYS: usize = 256;
+    pub const MAX_LEASE_NODES: usize = 500;
+    pub const MAX_CUTS: usize = 16;
+    pub const MAX_LAYOUT_LEASES: usize = 1;   // plus tails
+    pub const MAX_TAILS: usize = 2;
+    pub const MAX_VISUAL_LAYERS: usize = 4096;
+}
+```
+
+## Frame order
+
+1. Ingest app commits, up to a per-frame cap.
+2. Apply finished layout results. Drop stale ones, skip leased properties and held nodes, and run any `LayoutApplied` behavior, snapping by default. Release holds whose version has arrived.
+3. Process pointer events. Hit-test, start or cancel behaviors, create or take over leases, create holds for cut nodes.
+4. Evaluate every active program and write its outputs.
+5. Relayout the leased island with Taffy.
+6. Update state variables and visibility conditions.
+7. Flatten the scene to a draw list, then upload and draw.
+8. On lease end: send the end event to the app, enqueue the final worker job, keep the holds.
+
+## Open
+
+- Whether the island copy cost matters (benchmark), and when to move to Taffy's low-level traits.
+- Per-container clipping for frozen boxes.
+- Visual motions and the transition hook that depends on them.
+- Text input primitive, virtualization primitives, surfaces for embeds.
+- The window manager.
+- All cap values (rough guesses for now).
