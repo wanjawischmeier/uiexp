@@ -10,7 +10,7 @@ mod worker;
 use gfx::Gfx;
 use gesture::ActiveGesture;
 use layout::{Overrides, Solved};
-use text::GlyphInst;
+use text::GlyphList;
 use worker::Displayed;
 use ipc::IpcEvent;
 use log::{debug, error, info, warn};
@@ -85,7 +85,7 @@ struct Tail {
     own_visible: Vec<bool>,
     hidden: Vec<bool>,
     rects: Vec<Rect>, // the draw list currently on screen
-    glyphs: Vec<GlyphInst>,
+    glyphs: GlyphList,
     release_version: u64,
     deadline: Instant,
 }
@@ -97,7 +97,7 @@ struct View<'a> {
     own_visible: &'a [bool],
     hidden: &'a [bool],
     rects: &'a [Rect],
-    glyphs: &'a [GlyphInst],
+    glyphs: &'a GlyphList,
 }
 
 fn view<'a>(d: &'a Option<Displayed>, t: &'a Option<Tail>) -> Option<View<'a>> {
@@ -129,7 +129,7 @@ fn compose(
     own: &mut Vec<bool>,
     hidden: &mut Vec<bool>,
     draw: &mut Vec<Rect>,
-    glyphs: &mut Vec<GlyphInst>,
+    glyphs: &mut GlyphList,
 ) {
     let nodes = v.d.snapshot.nodes();
     let idx = &v.d.index;
@@ -159,7 +159,7 @@ fn make_tail(
     own: &[bool],
     hidden: &[bool],
     draw: &[Rect],
-    glyphs: &[GlyphInst],
+    glyphs: &GlyphList,
     release_version: u64,
 ) -> Tail {
     let mut solved = v.solved.clone();
@@ -173,7 +173,7 @@ fn make_tail(
         own_visible: own.to_vec(),
         hidden: hidden.to_vec(),
         rects: draw.to_vec(),
-        glyphs: glyphs.to_vec(),
+        glyphs: glyphs.clone(),
         release_version,
         deadline: Instant::now() + HOLD_MAX,
     }
@@ -198,7 +198,7 @@ struct App {
     press_origin: Option<(f32, f32)>,
     press_node: Option<u32>, // node under the pointer at press (resolved against what was visible)
     own_buf: Vec<bool>,
-    glyph_buf: Vec<GlyphInst>,
+    glyph_buf: GlyphList,
     atlas_gen: u64,
     end_seq: u64,
     pending_events: VecDeque<(u64, Vec<(u32, u8, f32)>)>,
@@ -235,7 +235,7 @@ impl App {
             press_origin: None,
             press_node: None,
             own_buf: Vec::with_capacity(proto::scene::MAX_NODES),
-            glyph_buf: Vec::with_capacity(text::MAX_GLYPHS),
+            glyph_buf: GlyphList::default(),
             atlas_gen: 0,
             end_seq: 0,
             pending_events: VecDeque::new(),
@@ -254,7 +254,7 @@ impl App {
     fn clear_client(&mut self) {
         self.client_rects = 0;
         if let Some(g) = self.gfx.as_mut() {
-            g.upload_client(&[], &[]);
+            g.upload_client(&[], &GlyphList::default());
         }
     }
 
@@ -383,7 +383,7 @@ impl App {
         }
         if (updated || self.layout_retry) && self.session.is_some() {
             self.layout_version = self.layout_version.wrapping_add(1);
-            self.layout_retry = !self.layout_worker.submit(self.layout_version, &self.snapshot, gfx.logical_size(), &self.overrides);
+            self.layout_retry = !self.layout_worker.submit(self.layout_version, &self.snapshot, gfx.logical_size(), gfx.scale(), &self.overrides);
         }
         
         while let Some(result) = self.layout_worker.try_result() {
@@ -642,7 +642,7 @@ impl App {
     fn submit_layout(&mut self) {
         let Some(gfx) = self.gfx.as_ref() else { return };
         self.layout_version = self.layout_version.wrapping_add(1);
-        let ok = self.layout_worker.submit(self.layout_version, &self.snapshot, gfx.logical_size(), &self.overrides);
+        let ok = self.layout_worker.submit(self.layout_version, &self.snapshot, gfx.logical_size(), gfx.scale(), &self.overrides);
         self.layout_retry = !ok;
     }
 }
@@ -693,7 +693,10 @@ impl ApplicationHandler for App {
                     g.resize(s.width, s.height);
                 }
             }
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => info!("scale factor changed to {scale_factor}"),
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                info!("scale factor changed to {scale_factor}");
+                self.layout_retry = self.session.is_some(); // reshape at the new physical size
+            }
             WindowEvent::Occluded(o) => info!("occluded: {o}"),
             WindowEvent::Focused(f) => debug!("focused: {f}"),
             WindowEvent::CursorMoved { position, .. } => {

@@ -49,7 +49,7 @@ fn fs(v: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-use crate::text::{GlyphInst, ATLAS_SIZE, MAX_GLYPHS};
+use crate::text::{Batch, GlyphInst, GlyphList, ATLAS_SIZE, MAX_GLYPHS};
 
 const GLYPH_BYTES: u64 = std::mem::size_of::<GlyphInst>() as u64;
 
@@ -114,6 +114,7 @@ pub struct Gfx {
     glyph_bind_group: wgpu::BindGroup,
     glyph_instances: wgpu::Buffer,
     glyph_count: u32,
+    batches: Vec<Batch>,
 }
 
 impl Gfx {
@@ -368,6 +369,7 @@ impl Gfx {
             glyph_bind_group,
             glyph_instances,
             glyph_count: 0,
+            batches: Vec::new(),
         }
     }
 
@@ -384,16 +386,21 @@ impl Gfx {
         (s.width as f32 / f, s.height as f32 / f)
     }
 
+    pub fn scale(&self) -> f32 {
+        self.window.scale_factor() as f32
+    }
+
     /// Upload the client's rects and glyph quads (only called when what is on screen changed).
-    pub fn upload_client(&mut self, rects: &[Rect], glyphs: &[GlyphInst]) {
+    pub fn upload_client(&mut self, rects: &[Rect], glyphs: &GlyphList) {
         if !rects.is_empty() {
             self.queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(rects));
         }
-        let n = glyphs.len().min(MAX_GLYPHS);
+        let n = glyphs.quads.len().min(MAX_GLYPHS);
         if n > 0 {
-            self.queue.write_buffer(&self.glyph_instances, 0, bytemuck::cast_slice(&glyphs[..n]));
+            self.queue.write_buffer(&self.glyph_instances, 0, bytemuck::cast_slice(&glyphs.quads[..n]));
         }
         self.glyph_count = n as u32;
+        self.batches.clone_from(&glyphs.batches); // reuses capacity, at most MAX_TEXTS entries
     }
 
     /// Replace the whole glyph atlas (R8, ATLAS_SIZE^2). One bounded copy, only on a new atlas generation.
@@ -465,18 +472,26 @@ impl Gfx {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_vertex_buffer(0, self.instances.slice(..));
-            if client_count > 0 {
-                pass.draw(0..6, 0..client_count);
+            let mut r = 0u32;
+            for b in &self.batches {
+                let end = b.rects_end.min(client_count);
+                if end > r {
+                    pass.draw(0..6, r..end);
+                    r = end;
+                }
+                let (gs, ge) = (b.glyph_start, b.glyph_end.min(self.glyph_count));
+                if ge > gs {
+                    pass.set_pipeline(&self.glyph_pipeline);
+                    pass.set_bind_group(0, &self.glyph_bind_group, &[]);
+                    pass.set_vertex_buffer(0, self.glyph_instances.slice(..));
+                    pass.draw(0..6, gs..ge);
+                    pass.set_pipeline(&self.pipeline);
+                    pass.set_bind_group(0, &self.bind_group, &[]);
+                    pass.set_vertex_buffer(0, self.instances.slice(..));
+                }
             }
-            if self.glyph_count > 0 {
-                pass.set_pipeline(&self.glyph_pipeline);
-                pass.set_bind_group(0, &self.glyph_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.glyph_instances.slice(..));
-                pass.draw(0..6, 0..self.glyph_count);
-                // back to the rect pipeline for the overlay
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &self.bind_group, &[]);
-                pass.set_vertex_buffer(0, self.instances.slice(..));
+            if client_count > r {
+                pass.draw(0..6, r..client_count);
             }
             if !overlay.is_empty() {
                 let base = MAX_RECTS as u32;

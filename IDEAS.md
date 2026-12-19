@@ -46,3 +46,9 @@ Doc drift: events go through an shm ring, not the IPC thread, and the doc's Prop
 Island::new still allocates at press (a Taffy tree and a few Vecs), bounded by MAX_LEASE_NODES. That is the "island copy" item already on your open list, so I left it for the benchmark.
 Freeing the old bundle's index, rects and vectors still happens on the render thread, also bounded by the node cap. Only the two big buffers are recycled.
 A behavior that fails validation is now only visible as a debug log from the worker, because the press path no longer sees the error. If you want it more visible, the worker is the place for a warn!, rate-limited per behavior id.
+
+
+
+
+- drag and drop elements and then snap to list?
+- interactively order list via drag and drop?

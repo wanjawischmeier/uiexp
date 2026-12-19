@@ -2,7 +2,7 @@
 //! mailbox (no queue growth, never blocks) and receives complete `Displayed` bundles.
 
 use crate::layout::{abs_rect, full_layout_text, Overrides, Solved};
-use crate::text::{self, AtlasImage, GlyphInst, TextEngine};
+use crate::text::{self, AtlasImage, GlyphList, TextEngine};
 use log::debug;
 use proto::program::Prop;
 use proto::scene::{resolve_behavior, ResolvedBehavior, SceneIndex, SceneSnapshot};
@@ -24,7 +24,7 @@ pub struct Displayed {
     pub own_visible: Vec<bool>,      // node's own visibility, overrides applied
     pub hidden: Vec<bool>,           // effective: own or any ancestor invisible
     pub behaviors: Vec<Option<ResolvedBehavior>>, // parallel to snapshot.behaviors(); None = rejected
-    pub glyphs: Vec<GlyphInst>,  // glyph quads of the displayed layout
+    pub glyphs: GlyphList,       // glyph quads + paint-order batches of the displayed layout
     pub atlas: Arc<AtlasImage>,  // the atlas those quads' UVs refer to
 }
 
@@ -32,6 +32,7 @@ struct Job {
     version: u64,
     snapshot: Box<SceneSnapshot>,
     size: (f32, f32),
+    scale: f32,
     overrides: Overrides,
 }
 
@@ -47,10 +48,10 @@ pub struct LayoutWorker {
 }
 
 fn build(job: Job, engine: &mut Option<TextEngine>) -> Result<Displayed, String> {
-    let Job { version, snapshot, size, overrides } = job;
+    let Job { version, snapshot, size, scale, overrides } = job;
     let index = SceneIndex::build(&snapshot).map_err(|e| format!("invalid scene: {e:?}"))?;
     let texts = match engine {
-        Some(e) => e.shape_scene(&snapshot, &index),
+        Some(e) => e.shape_scene(&snapshot, &index, scale),
         None => vec![None; index.n],
     };
     let atlas = engine.as_ref().map_or_else(|| Arc::new(AtlasImage::empty()), |e| e.atlas());
@@ -78,7 +79,7 @@ fn build(job: Job, engine: &mut Option<TextEngine>) -> Result<Displayed, String>
         rects.push(Rect { x: r.x, y: r.y, w: r.w, h: r.h, color });
     }
 
-    let mut glyphs = Vec::new();
+    let mut glyphs = GlyphList::default();
     text::emit_glyphs(&solved.texts, &hidden, &rects, &mut glyphs);
 
     let behaviors = snapshot
@@ -147,16 +148,18 @@ impl LayoutWorker {
 
     /// Never blocks. Returns false if the mailbox was busy (the worker is swapping the slot
     /// right now); the caller retries next frame.
-    pub fn submit(&mut self, version: u64, snap: &SceneSnapshot, size: (f32, f32), ov: &Overrides) -> bool {
+    pub fn submit(&mut self, version: u64, snap: &SceneSnapshot, size: (f32, f32), scale: f32, ov: &Overrides) -> bool {
         let mut job = self.spare.take().unwrap_or_else(|| Job {
             version: 0,
             snapshot: SceneSnapshot::boxed(),
             size,
+            scale,
             overrides: Overrides::new(),
         });
         *job.snapshot = *snap; // memcpy into an existing box
         job.version = version;
         job.size = size;
+        job.scale = scale;
         job.overrides.clone_from(ov);
         match self.mailbox.slot.try_lock() {
             Ok(mut slot) => {
@@ -180,7 +183,7 @@ impl LayoutWorker {
     /// Give a finished bundle back so its big buffers are reused instead of freed.
     pub fn retire(&mut self, old: Displayed) {
         if self.spare.is_none() {
-            self.spare = Some(Job { version: 0, snapshot: old.snapshot, size: (0.0, 0.0), overrides: old.overrides });
+            self.spare = Some(Job { version: 0, snapshot: old.snapshot, size: (0.0, 0.0), scale: 1.0, overrides: old.overrides });
         }
     }
 }

@@ -102,6 +102,11 @@ fn build_scene(tick: u64, ack: u64, sidebar_width: f32, slider_width: f32, menu_
                 .wrap_text()
                 .shrink(0.0),
         )
+        .node(
+            NodeSpec::text(38, 6, "Hello שלום עולם مرحبا 你好", 15.0)
+                .text_color([0.95, 0.85, 0.6, 1.0])
+                .shrink(0.0),
+        )
         .node(NodeSpec::new(13, 6).grow(1.0).basis(Len::px(0.0)).row().wrap().gap(8.0).freeze(Freeze::Sizes).color([0.13, 0.16, 0.2, 1.0]))
         .node(NodeSpec::new(14, 13).size(Len::px(160.0), Len::px(90.0)).color([0.35, 0.2, 0.22, 1.0]))
         .node(NodeSpec::new(15, 13).size(Len::px(160.0), Len::px(90.0)).color([0.2, 0.32, 0.35, 1.0]))
