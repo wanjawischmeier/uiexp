@@ -82,6 +82,7 @@ struct App {
     snap_meta: SnapMeta,
     layout_worker: worker::LayoutWorker,
     layout_version: u64,
+    accept_from: u64, // results older than this belong to a previous session
     displayed: Option<Displayed>,
     draw_buf: Vec<Rect>,
     overrides: Overrides,
@@ -112,6 +113,7 @@ impl App {
             snap_meta: SnapMeta::default(),
             layout_worker: worker::LayoutWorker::new(),
             layout_version: 0,
+            accept_from: 0,
             displayed: None,
             draw_buf: Vec::with_capacity(proto::scene::MAX_NODES),
             overrides: Overrides::new(),
@@ -149,6 +151,7 @@ impl App {
                     self.displayed = None;
                     self.active_gesture = None;
                     self.active_click = false;
+                    self.accept_from = self.layout_version.wrapping_add(1);
                 }
                 IpcEvent::Detached { session } => {
                     if self.session.as_ref().map(|s| s.id) == Some(session) {
@@ -256,12 +259,17 @@ impl App {
         
         while let Some(result) = self.layout_worker.try_result() {
             match result {
-                Ok(d) if d.version == self.layout_version && self.active_gesture.is_none() => {
-                    gfx.upload_client(&d.rects);
-                    self.client_rects = d.rects.len() as u32;
-                    self.displayed = Some(d); // snapshot, index, solved and draw list swap together
+                Ok(d) => {
+                    let newer = d.version >= self.accept_from
+                        && self.displayed.as_ref().map_or(true, |cur| d.version > cur.version);
+                    if newer && self.active_gesture.is_none() {
+                        gfx.upload_client(&d.rects);
+                        self.client_rects = d.rects.len() as u32;
+                        self.displayed = Some(d);
+                    } else {
+                        debug!("discarding stale or leased layout result (version {})", d.version);
+                    }
                 }
-                Ok(_) => debug!("discarding stale or leased layout result"),
                 Err(e) => warn!("layout worker: {e}"),
             }
         }
@@ -292,7 +300,15 @@ impl App {
                 self.client_rects = self.draw_buf.len() as u32;
             }
         }
-        if gesture_failed { self.active_gesture = None; }
+        if gesture_failed {
+            self.active_gesture = None;
+            self.active_click = false;
+            self.press_origin = None;
+            if let Some(d) = self.displayed.as_ref() {
+                gfx.upload_client(&d.rects);
+                self.client_rects = d.rects.len() as u32;
+            }
+        }
         if let Some(s) = &self.session {
             s.shm.set_window(lw as u32, lh as u32);
             s.shm.set_mouse(self.mouse.0, self.mouse.1, self.buttons);
@@ -380,6 +396,23 @@ impl App {
                 p.0 >= r.x && p.0 <= r.x + r.w && p.1 >= r.y && p.1 <= r.y + r.h
             }
         }).map(|(_, nd)| nd.id)
+    }
+
+    /// After a gesture is abandoned: show the displayed scene again, and resubmit the newest
+    /// commit in case results were discarded while the gesture ran.
+    fn abort_gesture_view(&mut self) {
+        self.active_click = false;
+        self.press_origin = None; // otherwise the next CursorMoved restarts the drag
+        if let (Some(gfx), Some(d)) = (self.gfx.as_mut(), self.displayed.as_ref()) {
+            gfx.upload_client(&d.rects);
+            self.client_rects = d.rects.len() as u32;
+        }
+        if self.session.is_some() {
+            if let Some(gfx) = &self.gfx {
+                self.layout_version = self.layout_version.wrapping_add(1);
+                self.layout_worker.submit(self.layout_version, Box::new(*self.snapshot), gfx.logical_size(), self.overrides.clone());
+            }
+        }
     }
 }
 
@@ -500,6 +533,7 @@ impl ApplicationHandler for App {
                             if g.on_end == END_REVERT {
                                 let mut g = g;
                                 let _ = g.cancel();
+                                self.abort_gesture_view();
                             } else {
                                 for (target, value) in g.finals() {
                                     self.overrides.insert((target.node, target.prop), *value);
@@ -520,8 +554,12 @@ impl ApplicationHandler for App {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed && matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
-                    if let Some(mut g) = self.active_gesture.take() { let _ = g.cancel(); }
-                    else { info!("escape pressed, exiting"); el.exit(); }
+                    if let Some(mut g) = self.active_gesture.take() {
+                        let _ = g.cancel();
+                        self.abort_gesture_view();
+                    } else {
+                        info!("escape pressed, exiting"); el.exit();
+                    }
                 }
             }
             WindowEvent::RedrawRequested => self.redraw(el),
