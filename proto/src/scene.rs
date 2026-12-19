@@ -72,6 +72,9 @@ pub struct WireNode {
     pub gap: f32,
     pub padding: [f32; 4], // l, t, r, b
     pub color: [f32; 4],   // fill; alpha 0 = nothing drawn
+    pub radius: f32,
+    pub border_width: f32,
+    pub border_color: [f32; 4],
 }
 impl WireNode {
     pub fn new(id: NodeId, parent: NodeId) -> WireNode {
@@ -97,6 +100,9 @@ impl WireNode {
             gap: 0.0,
             padding: [0.0; 4],
             color: [0.0; 4],
+            radius: 0.0,
+            border_width: 0.0,
+            border_color: [0.0; 4],
         }
     }
 }

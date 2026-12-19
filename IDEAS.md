@@ -52,3 +52,4 @@ A behavior that fails validation is now only visible as a debug log from the wor
 
 - drag and drop elements and then snap to list?
 - interactively order list via drag and drop?
+- what happens when I click on smth that takes a round trip and then start a drag? is there some way for the app to ensure the change applies? should propably take another round trip as soon as the drag stops

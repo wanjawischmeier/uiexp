@@ -478,6 +478,17 @@ impl NodeSpec {
         self.0.color = rgba;
         self
     }
+    /// Round the rectangle's corners by this many logical pixels.
+    pub fn radius(mut self, radius: f32) -> Self {
+        self.0.radius = radius.max(0.0);
+        self
+    }
+    /// Draw a solid border inside the rectangle.
+    pub fn border(mut self, width: f32, rgba: [f32; 4]) -> Self {
+        self.0.border_width = width.max(0.0);
+        self.0.border_color = rgba;
+        self
+    }
     pub fn visible(mut self, visible: bool) -> Self {
         self.0.visible = u8::from(visible);
         self

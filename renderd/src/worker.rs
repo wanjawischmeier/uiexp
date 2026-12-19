@@ -76,7 +76,9 @@ fn build(job: Job, engine: &mut Option<TextEngine>) -> Result<Displayed, String>
         if hidden[i] {
             color[3] = 0.0;
         }
-        rects.push(Rect { x: r.x, y: r.y, w: r.w, h: r.h, color });
+        let mut border_color = node.border_color;
+        if hidden[i] { border_color[3] = 0.0; }
+        rects.push(Rect { x: r.x, y: r.y, w: r.w, h: r.h, color, radius: node.radius, border_width: node.border_width, border_color });
     }
 
     let mut glyphs = GlyphList::default();

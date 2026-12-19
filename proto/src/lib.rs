@@ -32,7 +32,7 @@ pub mod program;
 pub mod scene;
 
 pub const MAGIC: u32 = 0x5244_3031; // "RD01"
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 pub const MAX_RECTS: usize = 4096;
 pub const HEADER_SIZE: usize = size_of::<Header>();
 pub const SNAP_OFFSET: usize = HEADER_SIZE + MAX_RECTS * size_of::<Rect>();
@@ -54,6 +54,9 @@ pub struct Rect {
     pub w: f32,
     pub h: f32,
     pub color: [f32; 4],
+    pub radius: f32,
+    pub border_width: f32,
+    pub border_color: [f32; 4],
 }
 
 #[repr(C)]
@@ -86,7 +89,7 @@ pub struct Header {
 }
 
 const _: () = assert!(size_of::<Header>() == 128);
-const _: () = assert!(size_of::<Rect>() == 32);
+const _: () = assert!(size_of::<Rect>() == 56);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]

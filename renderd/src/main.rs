@@ -148,7 +148,9 @@ fn compose(
         if hidden[i] {
             color[3] = 0.0;
         }
-        draw[i] = Rect { x: px + local.x, y: py + local.y, w: local.w, h: local.h, color };
+        let mut border_color = nodes[i].border_color;
+        if hidden[i] { border_color[3] = 0.0; }
+        draw[i] = Rect { x: px + local.x, y: py + local.y, w: local.w, h: local.h, color, radius: nodes[i].radius, border_width: nodes[i].border_width, border_color };
     }
     text::emit_glyphs(&v.solved.texts, hidden, draw, glyphs);
 }
@@ -464,9 +466,9 @@ impl App {
         let phase = (t * 240.0) % (2.0 * travel);
         let bx = if phase < travel { phase } else { 2.0 * travel - phase };
         let overlay = [
-            Rect { x: 0.0, y: lh - 10.0, w: lw, h: 10.0, color: [0.0, 0.0, 0.0, 0.6] },
-            Rect { x: bx, y: lh - 10.0, w: bar_w, h: 10.0, color: [1.0, 1.0, 1.0, 0.9] },
-            Rect { x: lw - 24.0, y: 8.0, w: 16.0, h: 16.0, color: link_color },
+            Rect { x: 0.0, y: lh - 10.0, w: lw, h: 10.0, color: [0.0, 0.0, 0.0, 0.6], ..Rect::default() },
+            Rect { x: bx, y: lh - 10.0, w: bar_w, h: 10.0, color: [1.0, 1.0, 1.0, 0.9], ..Rect::default() },
+            Rect { x: lw - 24.0, y: 8.0, w: 16.0, h: 16.0, color: link_color, ..Rect::default() },
         ];
 
         // 5. draw
