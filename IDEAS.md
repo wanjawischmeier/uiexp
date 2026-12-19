@@ -12,4 +12,36 @@ Cassowary:
 
 Advantages over a simple app that has a seperate background worker process:
 - There's no app ui process that might be put to sleep and has to wake back up
-- 
+
+
+
+# Questions
+- What do we do with behaviour relayouts, like drags etc?
+    - time bound, degradation ladder (could look weird when it jumps between lod's mid drag)
+    - or node count bound, like a fixed "you always only get to relayout n levels deep" and the dev can specify how the freeze looks (modes like freeze complete, only freeze size and still move position in parent flex - nice for grids maybe)
+- what about multiple simultanious behaviours? is that needed?
+- How do we build clicks that require relayouts?
+  - handle clicks and drags the same
+  - allow single pass bottom up relayout immediately (freeze?)
+  - do full relayout async
+- allow all constant time prop sets in sync behaviour
+
+
+
+
+6. Click semantics.
+A click fires on release even if the pointer was dragged off the node.
+Each press builds an island for a no-op program.
+Clicks skip the event_queue_full guard, so pending_events is unbounded.
+The dropdown button always writes "open", while the app toggles on the event. Clicking it while open leaves the daemon and app disagreeing until the ack.
+7. Smaller items.
+Event-ring slots can be read torn if the app lags by 32 or more events.
+start_value returns a constant 1.0 for Visibility.
+The FlexBasis fallback uses width even in a column.
+Detach doesn't clear the gesture or solved.
+Doc drift: events go through an shm ring, not the IPC thread, and the doc's Prop list and MAX_BEHAVIORS differ from the code.
+
+
+Island::new still allocates at press (a Taffy tree and a few Vecs), bounded by MAX_LEASE_NODES. That is the "island copy" item already on your open list, so I left it for the benchmark.
+Freeing the old bundle's index, rects and vectors still happens on the render thread, also bounded by the node cap. Only the two big buffers are recycled.
+A behavior that fails validation is now only visible as a debug log from the worker, because the press path no longer sees the error. If you want it more visible, the worker is the place for a warn!, rate-limited per behavior id.
