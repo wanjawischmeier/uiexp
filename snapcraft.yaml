@@ -9,20 +9,38 @@ grade: devel
 
 apps:
   renderd:
+    daemon: simple
     extensions: [gpu]
     command-chain: [bin/wayland-launch]
     command: bin/renderd
+    environment:
+      XKB_CONFIG_ROOT: $SNAP/usr/share/X11/xkb
     plugs:
-      - wayland
       - opengl
+      - wayland
+      - gpu-2404
+      - network-bind
 
   demo2:
+    command: bin/demo2
     daemon: simple
     restart-condition: always
-    command: bin/demo2
 
 parts:
+  setup:
+    plugin: dump
+    source: wayland-launch
+    override-build: |
+      PLUGS="opengl wayland gpu-2404"
+      sed --in-place "s/%PLUGS%/$PLUGS/g" "$CRAFT_PART_BUILD/bin/wayland-launch"
+      sed --in-place "s/%PLUGS%/$PLUGS/g" "$CRAFT_PART_BUILD/bin/setup.sh"
+      craftctl default
+    stage-packages:
+      - inotify-tools
+      - xkb-data
+
   app:
+    after: [setup]
     plugin: rust
     source: .
     rust-path:
