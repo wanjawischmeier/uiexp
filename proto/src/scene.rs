@@ -125,6 +125,7 @@ pub const KEY_NONE: u8 = 0;
 pub const KEY_ESCAPE: u8 = 1;
 pub const TRIGGER_DRAG: u8 = 0;
 pub const TRIGGER_CLICK: u8 = 1;
+pub const TRIGGER_PRESS: u8 = 2; // runs once on pointer-down, like a click with no wait for release
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]

@@ -30,6 +30,7 @@ pub struct ActiveGesture {
     /// Sticky overrides at start plus everything the program has written so far. This is
     /// what the draw list reads for visual props, visibility and variables.
     live: Overrides,
+    hit_key: f32,
 }
 
 /// A property's value when the gesture starts: a sticky override if there is one, else the
@@ -85,6 +86,19 @@ fn field(r: LRect, f: u8) -> f32 {
     }
 }
 
+/// Base overrides for starting a behavior: the pending sticky overrides, plus the newest
+/// committed value of every variable that has none. Sticky overrides win while an end event
+/// is unacked. After the ack they are dropped, but the displayed snapshot may still be older
+/// than the acking commit until the worker catches up, so variables must start from the
+/// newest commit, not the displayed one. Bounded by MAX_VARS.
+pub fn with_snapshot_vars(base: &Overrides, newest: &SceneSnapshot) -> Overrides {
+    let mut out = base.clone();
+    for v in newest.vars() {
+        out.entry((v.id, Prop::Var as u8)).or_insert(if v.value.is_finite() { v.value } else { 0.0 });
+    }
+    out
+}
+
 impl ActiveGesture {
     /// Resolve the behavior now, then start it. Used by tests; the daemon uses
     /// `begin_resolved` with the worker's result.
@@ -126,6 +140,7 @@ impl ActiveGesture {
             regs: [0.0; MAX_OPS],
             outputs: Vec::new(),
             live: base.clone(),
+            hit_key: 0.0,
         })
     }
 
@@ -145,6 +160,7 @@ impl ActiveGesture {
             pointer_dy: pointer.1 - self.start_pointer.1,
             time,
             dt,
+            hit_key: self.hit_key,
         };
         eval(&self.program, &inp, &self.starts, &reads, &mut self.regs);
 
@@ -187,6 +203,10 @@ impl ActiveGesture {
     /// Sticky overrides at start plus everything written so far (includes variables).
     pub fn overrides(&self) -> &Overrides {
         &self.live
+    }
+
+    pub fn set_hit_key(&mut self, key: f32) {
+        self.hit_key = if key.is_finite() { key } else { 0.0 };
     }
 }
 
@@ -418,6 +438,18 @@ mod tests {
         let mut g = ActiveGesture::begin(&snap, &idx, &solved, &base, 0, (1.0, 1.0)).unwrap();
         g.step((1.0, 1.0), 0.0, 0.0).unwrap();
         assert_eq!(g.finals()[0].1, 0.0);
+    }
+
+    #[test]
+    fn snapshot_vars_fill_in_but_never_beat_pending_overrides() {
+        let mut s = SceneBuilder::new();
+        s.node(NodeSpec::new(1, NO_NODE)).var(1, 5.0).var(2, 7.0);
+        let snap = s.finish().unwrap();
+        let mut base = Overrides::new();
+        base.insert((1, P::Var as u8), 9.0); // pending, unacked
+        let out = with_snapshot_vars(&base, &snap);
+        assert_eq!(out[&(1, P::Var as u8)], 9.0);
+        assert_eq!(out[&(2, P::Var as u8)], 7.0);
     }
 
     #[test]

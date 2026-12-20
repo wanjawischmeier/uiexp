@@ -259,6 +259,12 @@ impl Gesture {
         self.input(proto::program::InputKind::Dt)
     }
 
+    /// Id of the node that was hit when the behavior started. Lets one behavior on a
+    /// container serve every hit-testable descendant (delegation).
+    pub fn hit_key(&self) -> Sym {
+        self.input(proto::program::InputKind::HitKey)
+    }
+
     /// A property's value at the moment the gesture started.
     pub fn start(&self, node: NodeId, prop: Prop) -> Sym {
         with_tape(|t| {
@@ -358,6 +364,13 @@ pub fn on_drag(id: u32, node: NodeId) -> DragBuilder {
 pub fn on_click(id: u32, node: NodeId) -> DragBuilder {
     let mut b = WireBehavior::new(id, node, WireProgram::from_parts(&[], &[], &[], &[]).unwrap());
     b.trigger_kind = proto::scene::TRIGGER_CLICK;
+    DragBuilder { b }
+}
+
+/// A behavior that runs its recorded program once on pointer-down.
+pub fn on_press(id: u32, node: NodeId) -> DragBuilder {
+    let mut b = WireBehavior::new(id, node, WireProgram::from_parts(&[], &[], &[], &[]).unwrap());
+    b.trigger_kind = proto::scene::TRIGGER_PRESS;
     DragBuilder { b }
 }
 

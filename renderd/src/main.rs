@@ -15,7 +15,7 @@ use worker::Displayed;
 use ipc::IpcEvent;
 use log::{debug, error, info, warn};
 use proto::{ReadOutcome, Rect, Shm};
-use proto::scene::{SceneSnapshot, SnapMeta, END_REVERT, TRIGGER_CLICK, TRIGGER_DRAG};
+use proto::scene::{SceneSnapshot, SnapMeta, END_REVERT, TRIGGER_CLICK, TRIGGER_DRAG, TRIGGER_PRESS};
 use std::{
     collections::VecDeque,
     sync::{
@@ -551,20 +551,33 @@ impl App {
         self.snapshot.ack_seq.saturating_add(proto::EVENT_CAPACITY as u64) <= self.end_seq
     }
 
-    /// Index of a resolved behavior of `kind` triggered by `node`.
+    /// Index of a resolved behavior of `kind` triggered by `node` or, failing that, by its
+    /// nearest ancestor (delegation). The walk is bounded by MAX_DEPTH.
     fn find_behavior(&self, node: u32, kind: u8) -> Option<usize> {
         let d = self.displayed.as_ref()?;
-        d.snapshot.behaviors().iter().enumerate().position(|(bi, b)| {
-            b.trigger_node == node && b.button == 0 && b.trigger_kind == kind
-                && d.behaviors.get(bi).is_some_and(|r| r.is_some())
-        })
+        let mut cur = d.index.index_of.get(&node).copied();
+        for _ in 0..=proto::scene::MAX_DEPTH {
+            let i = cur?;
+            let id = d.snapshot.nodes()[i].id;
+            let found = d.snapshot.behaviors().iter().enumerate().position(|(bi, b)| {
+                b.trigger_node == id && b.button == 0 && b.trigger_kind == kind
+                    && d.behaviors.get(bi).is_some_and(|r| r.is_some())
+            });
+            if found.is_some() {
+                return found;
+            }
+            cur = d.index.parent[i];
+        }
+        None
     }
 
-    fn begin_behavior(&self, bi: usize, pointer: (f32, f32)) -> Option<ActiveGesture> {
+    fn begin_behavior(&self, bi: usize, pointer: (f32, f32), hit: u32) -> Option<ActiveGesture> {
         let v = view(&self.displayed, &self.tail)?;
         let resolved = v.d.behaviors.get(bi)?.as_ref()?;
-        match ActiveGesture::begin_resolved(&v.d.snapshot, &v.d.index, v.solved, &self.overrides, bi, resolved, pointer) {
-            Ok(g) => {
+        let base = gesture::with_snapshot_vars(&self.overrides, &self.snapshot);
+        match ActiveGesture::begin_resolved(&v.d.snapshot, &v.d.index, v.solved, &base, bi, resolved, pointer) {
+            Ok(mut g) => {
+                g.set_hit_key(hit as f32);
                 if let Some(dm) = g.demotion {
                     warn!("behavior {} demoted: {dm:?}", g.behavior_id);
                 }
@@ -587,13 +600,21 @@ impl App {
             return;
         }
         let Some(node) = pressed else { return };
-        if self.events_backlogged() || self.hit_test(self.mouse) != Some(node) {
+        if self.hit_test(self.mouse) != Some(node) {
             return;
         }
-        let Some(bi) = self.find_behavior(node, TRIGGER_CLICK) else { return };
-        let Some(mut g) = self.begin_behavior(bi, self.mouse) else { return };
+        self.fire_oneshot(node, TRIGGER_CLICK);
+    }
+
+    /// A behavior with one active frame (click or press): begin, step once, end.
+    fn fire_oneshot(&mut self, node: u32, kind: u8) {
+        if self.events_backlogged() {
+            return;
+        }
+        let Some(bi) = self.find_behavior(node, kind) else { return };
+        let Some(mut g) = self.begin_behavior(bi, self.mouse, node) else { return };
         if let Err(e) = g.step(self.mouse, self.start.elapsed().as_secs_f32(), 0.0) {
-            warn!("click layout failed: {e:?}");
+            warn!("one-shot behavior layout failed: {e:?}");
             return;
         }
         self.end_behavior(g);
@@ -725,7 +746,7 @@ impl ApplicationHandler for App {
                             let slop = self.displayed.as_ref().map_or(0.0, |d| d.snapshot.behaviors()[bi].slop_px.max(0.0));
                             let (dx, dy) = (self.mouse.0 - press.0, self.mouse.1 - press.1);
                             if dx * dx + dy * dy >= slop * slop {
-                                self.active_gesture = self.begin_behavior(bi, press);
+                                self.active_gesture = self.begin_behavior(bi, press, node);
                             }
                         }
                     }
@@ -743,6 +764,9 @@ impl ApplicationHandler for App {
                     if button == MouseButton::Left && self.active_gesture.is_none() {
                         self.press_origin = Some(self.mouse);
                         self.press_node = self.hit_test(self.mouse);
+                        if let Some(node) = self.press_node {
+                            self.fire_oneshot(node, TRIGGER_PRESS);
+                        }
                     }
                 } else {
                     self.buttons &= !bit;

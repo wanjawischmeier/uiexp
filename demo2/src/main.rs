@@ -8,7 +8,7 @@
 
 use log::{debug, info, warn};
 use proto::{Hello, Shm};
-use sdk::{on_click, on_drag, AlignItems, Bind, Cmp, Freeze, Justify, Len, NodeSpec, Prop, SceneBuilder, NO_NODE};
+use sdk::{on_click, on_drag, on_press, AlignItems, Bind, Cmp, Freeze, Justify, Len, NodeSpec, Prop, SceneBuilder, NO_NODE};
 use std::{
     io::{self, ErrorKind, Read},
     os::unix::net::UnixStream,
@@ -55,10 +55,6 @@ fn build_scene(tick: u64, ack: u64, sidebar_width: f32, slider_width: f32, menu_
     let slider = on_drag(2, 20).lease(18).record(|g| {
         g.set(20, Prop::Width, (g.start(20, Prop::Width) + g.pointer_dx()).clamp(24.0, 220.0));
     }).unwrap();
-    // Clicks need a valid program/output; writing the node's captured height back is a no-op.
-    let click = |id, node| on_click(id, node).lease(node).record(|g| {
-        g.set(node, Prop::Height, g.start(node, Prop::Height));
-    }).unwrap();
     let menu_click = on_click(102, 9).lease(10).record(|g| {
         g.set(10, Prop::Height, 112.0);
         g.set(10, Prop::Visibility, 1.0);
@@ -72,8 +68,7 @@ fn build_scene(tick: u64, ack: u64, sidebar_width: f32, slider_width: f32, menu_
         g.set(10, Prop::Height, 0.0);
     }).unwrap();
     let panel_h = if menu_open { 112.0 } else { 0.0 };
-    let select_a = on_click(100, 7).record(|g| g.set_var(1, 100.0)).unwrap();
-    let select_b = on_click(101, 8).record(|g| g.set_var(1, 101.0)).unwrap();
+    let select = on_press(100, 4).record(|g| g.set_var(1, g.hit_key())).unwrap();
     let (idle, on_a, on_b) = ([0.25, 0.28, 0.38, 1.0], [0.35, 0.58, 0.9, 1.0], [0.35, 0.75, 0.48, 1.0]);
     let label = [0.92, 0.94, 1.0, 1.0];
     let mut scene = SceneBuilder::new();
@@ -132,9 +127,9 @@ fn build_scene(tick: u64, ack: u64, sidebar_width: f32, slider_width: f32, menu_
         .node(NodeSpec::new(19, 18).grow(1.0).basis(Len::px(0.0)).color([0.24, 0.26, 0.32, 1.0]))
         .behavior(split).behavior(slider)
         .var(1, selected as f32)
-        .bind(7, Bind::Fill, 1, Cmp::Eq, 100.0, on_a, idle)
-        .bind(8, Bind::Fill, 1, Cmp::Eq, 101.0, on_b, idle)
-        .behavior(select_a).behavior(select_b).behavior(menu_click)
+        .bind(7, Bind::Fill, 1, Cmp::Eq, 7.0, on_a, idle)
+        .bind(8, Bind::Fill, 1, Cmp::Eq, 8.0, on_b, idle)
+        .behavior(select).behavior(menu_click)
         .behavior(option_a).behavior(option_b);
     scene.finish().expect("valid divider scene")
 }
@@ -202,12 +197,15 @@ fn run_session(mut stream: UnixStream, shm: Shm, hello: Hello, args: &Args) {
                     if value.node == 20 && value.prop == Prop::Width as u8 && value.value.is_finite() {
                         slider_width = value.value.clamp(24.0, 220.0);
                     }
+                    if value.node == 1 && value.prop == Prop::Var as u8 && value.value.is_finite() {
+                        selected = value.value as u32;
+                    }
                 }
                 match event.id {
-                    100 | 101 => selected = event.id,
+                    100 => {}
                     102 => menu_open = !menu_open,
-                    103 => { selected = 100; menu_open = false; }
-                    104 => { selected = 101; menu_open = false; }
+                    103 => { selected = 7; menu_open = false; }
+                    104 => { selected = 8; menu_open = false; }
                     _ => {}
                 }
             }

@@ -212,9 +212,10 @@ pub enum InputKind {
     PointerDy = 3,
     Time = 4, // seconds since activation
     Dt = 5,   // seconds since previous frame
+    HitKey = 6, // id of the node hit at press (as f32), for delegated behaviors
 }
 
-pub const INPUT_KINDS: u16 = 6;
+pub const INPUT_KINDS: u16 = 7;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -302,6 +303,7 @@ pub struct EvalInputs {
     pub pointer_dy: f32,
     pub time: f32,
     pub dt: f32,
+    pub hit_key: f32,
 }
 
 /// Run the program once. `starts` holds the values captured at activation (one per
@@ -322,6 +324,7 @@ pub fn eval(p: &WireProgram, inp: &EvalInputs, starts: &[f32], reads: &[f32], re
                 3 => inp.pointer_dy,
                 4 => inp.time,
                 5 => inp.dt,
+                6 => inp.hit_key,
                 _ => 0.0,
             },
             Some(Op::Start) => starts.get(ins.a as usize).copied().unwrap_or(0.0),
@@ -601,6 +604,20 @@ mod tests {
         let mut regs = [0.0f32; MAX_OPS];
         eval(&p, &EvalInputs::default(), &[], &[], &mut regs);
         assert_eq!(regs[2], 13.7);
+    }
+
+    #[test]
+    fn hit_key_input_is_readable() {
+        let p = WireProgram::from_parts(
+            &[Instr::new(Op::Input, InputKind::HitKey as u16, 0, 0, 0.0)],
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        let mut regs = [0.0f32; MAX_OPS];
+        eval(&p, &EvalInputs { hit_key: 42.0, ..Default::default() }, &[], &[], &mut regs);
+        assert_eq!(regs[0], 42.0);
     }
 
     #[test]
