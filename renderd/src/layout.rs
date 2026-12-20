@@ -104,6 +104,105 @@ fn ovr(ov: &Overrides, id: NodeId, p: Prop) -> Option<f32> {
     ov.get(&(id, p as u8)).copied()
 }
 
+/// What the shader needs to draw a node's box, with visual overrides applied. Constant
+/// time per node; sanitized because overrides come from untrusted programs.
+#[derive(Clone, Copy, Debug)]
+pub struct Look {
+    pub color: [f32; 4],
+    pub border_color: [f32; 4],
+    pub border_width: f32,
+    pub radius: f32,
+}
+
+pub fn look(nd: &WireNode, ov: &Overrides) -> Look {
+    let get = |p: Prop, d: f32, lo: f32, hi: f32| -> f32 {
+        match ov.get(&(nd.id, p as u8)) {
+            Some(v) if v.is_finite() => v.clamp(lo, hi),
+            _ => d,
+        }
+    };
+    let c = nd.color;
+    let b = nd.border_color;
+    Look {
+        color: [
+            get(Prop::ColorR, c[0], 0.0, 1.0),
+            get(Prop::ColorG, c[1], 0.0, 1.0),
+            get(Prop::ColorB, c[2], 0.0, 1.0),
+            get(Prop::ColorA, c[3], 0.0, 1.0),
+        ],
+        border_color: [
+            get(Prop::BorderR, b[0], 0.0, 1.0),
+            get(Prop::BorderG, b[1], 0.0, 1.0),
+            get(Prop::BorderB, b[2], 0.0, 1.0),
+            get(Prop::BorderA, b[3], 0.0, 1.0),
+        ],
+        border_width: get(Prop::BorderWidth, nd.border_width, 0.0, 1.0e4),
+        radius: get(Prop::Radius, nd.radius, 0.0, 1.0e4),
+    }
+}
+
+fn s01(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// Apply the snapshot's bindings on top of an already-built draw list (parallel to the nodes).
+/// Cost: one compare per binding plus a linear scan of at most MAX_VARS variables.
+/// A channel that has an explicit override (a behavior wrote it) is left alone.
+/// `ov` also supplies the sticky variable values, which win over the snapshot's.
+pub fn apply_bindings(
+    snap: &SceneSnapshot,
+    idx: &SceneIndex,
+    ov: &Overrides,
+    hidden: &[bool],
+    draw: &mut [proto::Rect],
+) {
+    use proto::scene::{BIND_BORDER, BIND_BORDER_WIDTH, BIND_FILL, BIND_RADIUS, CMP_EQ, CMP_GT, CMP_LT, CMP_NE};
+    let vars = snap.vars();
+    let var = |id: u32| -> f32 {
+        ov.get(&(id, Prop::Var as u8))
+            .copied()
+            .or_else(|| vars.iter().find(|v| v.id == id).map(|v| v.value))
+            .unwrap_or(0.0)
+    };
+    for b in snap.bindings() {
+        let Some(&i) = idx.index_of.get(&b.node) else { continue };
+        let Some(r) = draw.get_mut(i) else { continue };
+        let x = var(b.var);
+        let on = match b.cmp {
+            CMP_EQ => x == b.rhs,
+            CMP_NE => x != b.rhs,
+            CMP_LT => x < b.rhs,
+            CMP_GT => x > b.rhs,
+            _ => continue,
+        };
+        let v = if on { b.then_v } else { b.else_v };
+        let free = |code: u8| !ov.contains_key(&(b.node, code));
+        match b.target {
+            BIND_FILL => {
+                for c in 0..4 {
+                    if free(Prop::ColorR as u8 + c as u8) {
+                        r.color[c] = s01(v[c]);
+                    }
+                }
+            }
+            BIND_BORDER => {
+                for c in 0..4 {
+                    if free(Prop::BorderR as u8 + c as u8) {
+                        r.border_color[c] = s01(v[c]);
+                    }
+                }
+            }
+            BIND_BORDER_WIDTH if free(Prop::BorderWidth as u8) => r.border_width = sane(v[0]).min(1.0e4),
+            BIND_RADIUS if free(Prop::Radius as u8) => r.radius = sane(v[0]).min(1.0e4),
+            _ => {}
+        }
+        if hidden.get(i).copied().unwrap_or(false) {
+            r.color[3] = 0.0;
+            r.border_color[3] = 0.0;
+        }
+    }
+}
+
 fn base_style(nd: &WireNode, ov: &Overrides) -> Style {
     let mut s = Style {
         display: Display::Flex,
@@ -262,6 +361,13 @@ fn island_style(
         s.flex_basis = Dimension::auto();
         s.flex_grow = 0.0;
         s.flex_shrink = 0.0;
+    } else if is_root {
+        if ovr(ov, nd.id, Prop::Width).is_none() {
+            s.size.width = Dimension::length(sane(solved.w));
+        }
+        if ovr(ov, nd.id, Prop::Height).is_none() {
+            s.size.height = Dimension::length(sane(solved.h));
+        }
     } else if frozen {
         if let Some(col) = parent_column {
             let content_sized = nd.flex_basis.kind == 0 && sane(nd.flex_grow) == 0.0;
@@ -271,13 +377,6 @@ fn island_style(
             if col && nd.height.kind == 0 && content_sized && ovr(ov, nd.id, Prop::Height).is_none() {
                 s.size.height = Dimension::length(sane(solved.h));
             }
-        }
-    } else if is_root {
-        if ovr(ov, nd.id, Prop::Width).is_none() {
-            s.size.width = Dimension::length(sane(solved.w));
-        }
-        if ovr(ov, nd.id, Prop::Height).is_none() {
-            s.size.height = Dimension::length(sane(solved.h));
         }
     }
     s
@@ -294,6 +393,8 @@ pub struct Island {
     pos_of: HashMap<NodeId, usize>,
     base: Overrides,      // sticky overrides from earlier gestures
     overrides: Overrides, // base + what the running program wrote
+    /// A layout-affecting property was written since the last `layout()`.
+    dirty: bool,
     /// Current rects, relative to the parent, parallel to the scope's nodes.
     pub rects: Vec<LRect>,
 }
@@ -348,6 +449,7 @@ impl Island {
             pos_of: scope.nodes.iter().enumerate().map(|(k, &i)| (nodes[i].id, k)).collect(),
             base: base.clone(),
             overrides: base.clone(),
+            dirty: false,
             rects: vec![LRect::default(); n],
         };
         island.layout()?;
@@ -369,14 +471,28 @@ impl Island {
     }
 
     /// Write a property. Unknown or frozen nodes are ignored (the validator already keeps
-    /// programs away from them).
+    /// programs away from them). Only layout properties restyle the Taffy node.
+    pub fn needs_layout(&self) -> bool {
+        self.dirty
+    }
+
     pub fn set(&mut self, id: NodeId, prop: Prop, value: f32) -> Result<(), LayoutError> {
         let Some(&k) = self.pos_of.get(&id) else { return Ok(()) };
         if self.fixed[k] {
             return Ok(());
         }
         self.overrides.insert((id, prop as u8), if value.is_finite() { value } else { 0.0 });
-        self.restyle(k)
+        if prop.affects_layout() {
+            self.dirty = true;
+            self.restyle(k)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Visual state of an island node (base overrides plus what the program wrote).
+    pub fn look(&self, id: NodeId) -> Option<Look> {
+        self.pos_of.get(&id).map(|&k| look(&self.wire[k], &self.overrides))
     }
 
     /// Drop everything the program wrote, back to the sticky base overrides.
@@ -404,6 +520,7 @@ impl Island {
         // the root stays where it was inside its parent
         self.rects[0].x = root.x;
         self.rects[0].y = root.y;
+        self.dirty = false;
         Ok(())
     }
 

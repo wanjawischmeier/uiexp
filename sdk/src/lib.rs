@@ -6,9 +6,10 @@
 
 use proto::program::{Instr, Op, Output, WireProgram, MAX_OPS, MAX_OUTPUTS, MAX_READS, MAX_STARTS};
 use proto::scene::{
-    resolve_behavior, BehaviorReject, SceneIndex, SceneSnapshot, SnapReject, WireBehavior, WireNode, WireText,
-    END_KEEP, END_RELAYOUT_AND_RELEASE, END_REVERT, KEY_ESCAPE, MAX_BEHAVIORS, MAX_NODES, MAX_TEXTS,
-    NODE_KIND_TEXT, TEXT_ALIGN_MASK, TEXT_ALIGN_SHIFT, TEXT_WRAP,
+    resolve_behavior, BehaviorReject, SceneIndex, SceneSnapshot, SnapReject, WireBehavior, WireBinding, WireNode,
+    WireText, WireVar, BIND_BORDER, BIND_BORDER_WIDTH, BIND_FILL, BIND_RADIUS, END_KEEP, END_RELAYOUT_AND_RELEASE,
+    END_REVERT, KEY_ESCAPE, MAX_BEHAVIORS, MAX_BINDINGS, MAX_NODES, MAX_TEXTS, MAX_VARS, NODE_KIND_TEXT,
+    TEXT_ALIGN_MASK, TEXT_ALIGN_SHIFT, TEXT_WRAP,
 };
 use std::cell::RefCell;
 use std::ops::{Add, Div, Mul, Neg, Sub};
@@ -30,6 +31,8 @@ pub enum SdkError {
     Behavior(u32, BehaviorReject), // behavior id
     TooManyTexts,
     TextTooLong(NodeId), // more than MAX_TEXT_BYTES; never silently truncated
+    TooManyVars,
+    TooManyBindings,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -48,6 +51,25 @@ pub enum Freeze {
     Interior = 0,
     /// Children keep their size and interior, but their positions reflow (grids, card lists).
     Sizes = 1,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Bind {
+    /// rgba fill
+    Fill = BIND_FILL as isize,
+    /// rgba border color
+    Border = BIND_BORDER as isize,
+    /// `then`/`otherwise` use element 0
+    BorderWidth = BIND_BORDER_WIDTH as isize,
+    Radius = BIND_RADIUS as isize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Cmp {
+    Eq = 0,
+    Ne = 1,
+    Lt = 2,
+    Gt = 3,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -290,6 +312,16 @@ impl Gesture {
             }
         });
     }
+
+    /// A state variable's value at the moment the gesture started (sticky overrides included).
+    pub fn start_var(&self, var: u32) -> Sym {
+        self.start(var, Prop::Var)
+    }
+
+    /// Write a state variable. Constant time, needs no lease (omit `.lease()` on the behavior).
+    pub fn set_var(&self, var: u32, value: impl Into<Sym>) {
+        self.set(var, Prop::Var, value)
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -389,7 +421,7 @@ impl NodeSpec {
         NodeSpec(WireNode::new(id, parent), None, false)
     }
     /// A leaf text node. Sized by its content unless width/height are set. Wraps only
-    /// after `.wrap_text()`. `font_size` is the em size in logical px. `.color()` is the
+    /// after `.wrap_text()`. `font_size` is t  he em size in logical px. `.color()` is the
     /// node's background; use `.text_color()` for the glyphs.
     pub fn text(id: NodeId, parent: NodeId, text: &str, font_size: f32) -> NodeSpec {
         let mut n = WireNode::new(id, parent);
@@ -540,6 +572,38 @@ impl SceneBuilder {
         }
         self.snap.nodes[n] = spec.0;
         self.snap.n_nodes += 1;
+        self
+    }
+    /// Declare a state variable with the app's authoritative value.
+    pub fn var(&mut self, id: u32, value: f32) -> &mut Self {
+        let n = self.snap.n_vars as usize;
+        if n >= MAX_VARS {
+            self.err.get_or_insert(SdkError::TooManyVars);
+        } else {
+            self.snap.vars[n] = WireVar { id, value };
+            self.snap.n_vars += 1;
+        }
+        self
+    }
+    /// `node.target = if var <cmp> rhs { then } else { otherwise }`, resolved on the daemon,
+    /// so a state change needs no round trip and no loop. Scalars use element 0.
+    pub fn bind(&mut self, node: NodeId, target: Bind, var: u32, cmp: Cmp, rhs: f32, then: [f32; 4], otherwise: [f32; 4]) -> &mut Self {
+        let n = self.snap.n_bindings as usize;
+        if n >= MAX_BINDINGS {
+            self.err.get_or_insert(SdkError::TooManyBindings);
+        } else {
+            self.snap.bindings[n] = WireBinding {
+                node,
+                var,
+                rhs,
+                target: target as u8,
+                cmp: cmp as u8,
+                _pad: [0; 2],
+                then_v: then,
+                else_v: otherwise,
+            };
+            self.snap.n_bindings += 1;
+        }
         self
     }
     pub fn behavior(&mut self, b: WireBehavior) -> &mut Self {

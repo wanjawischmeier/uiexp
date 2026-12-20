@@ -32,7 +32,7 @@ pub mod program;
 pub mod scene;
 
 pub const MAGIC: u32 = 0x5244_3031; // "RD01"
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 6;
 pub const MAX_RECTS: usize = 4096;
 pub const HEADER_SIZE: usize = size_of::<Header>();
 pub const SNAP_OFFSET: usize = HEADER_SIZE + MAX_RECTS * size_of::<Rect>();

@@ -3,9 +3,11 @@
 
 #![allow(dead_code)] // wired up in the next part
 
-use crate::layout::{Island, LRect, LayoutError, Overrides, Solved};
+use crate::layout::{Island, LRect, LayoutError, Look, Overrides, Solved};
 use proto::program::{eval, EvalInputs, Prop, PropRef, RectField, WireProgram, MAX_OPS};
-use proto::scene::{resolve_behavior, BehaviorReject, Demotion, ResolvedBehavior, SceneIndex, SceneSnapshot};
+use proto::scene::{
+    resolve_behavior, BehaviorReject, Demotion, ResolvedBehavior, SceneIndex, SceneSnapshot, WireNode,
+};
 
 #[derive(Debug)]
 pub enum BeginError {
@@ -25,6 +27,9 @@ pub struct ActiveGesture {
     starts: Vec<f32>,
     regs: [f32; MAX_OPS],
     outputs: Vec<(PropRef, f32)>,
+    /// Sticky overrides at start plus everything the program has written so far. This is
+    /// what the draw list reads for visual props, visibility and variables.
+    live: Overrides,
 }
 
 /// A property's value when the gesture starts: a sticky override if there is one, else the
@@ -32,6 +37,9 @@ pub struct ActiveGesture {
 fn start_value(snap: &SceneSnapshot, idx: &SceneIndex, solved: &Solved, base: &Overrides, p: &PropRef) -> f32 {
     if let Some(v) = base.get(&(p.node, p.prop)) {
         return *v;
+    }
+    if p.prop == Prop::Var as u8 {
+        return snap.vars().iter().find(|v| v.id == p.node).map_or(0.0, |v| v.value);
     }
     let Some(&i) = idx.index_of.get(&p.node) else { return 0.0 };
     let nd = &snap.nodes()[i];
@@ -52,6 +60,17 @@ fn start_value(snap: &SceneSnapshot, idx: &SceneIndex, solved: &Solved, base: &O
         Some(Prop::FlexGrow) => nd.flex_grow,
         Some(Prop::Gap) => nd.gap,
         Some(Prop::Padding) => nd.padding[0],
+        Some(Prop::ColorR) => nd.color[0],
+        Some(Prop::ColorG) => nd.color[1],
+        Some(Prop::ColorB) => nd.color[2],
+        Some(Prop::ColorA) => nd.color[3],
+        Some(Prop::BorderR) => nd.border_color[0],
+        Some(Prop::BorderG) => nd.border_color[1],
+        Some(Prop::BorderB) => nd.border_color[2],
+        Some(Prop::BorderA) => nd.border_color[3],
+        Some(Prop::BorderWidth) => nd.border_width,
+        Some(Prop::Radius) => nd.radius,
+        Some(Prop::Var) => 0.0,
         None => 0.0,
     }
 }
@@ -106,10 +125,12 @@ impl ActiveGesture {
             starts,
             regs: [0.0; MAX_OPS],
             outputs: Vec::new(),
+            live: base.clone(),
         })
     }
 
-    /// One frame: evaluate, write outputs into the island, relayout the island.
+    /// One frame: evaluate, write outputs, and relayout the island only if a
+    /// layout-affecting property was written.
     pub fn step(&mut self, pointer: (f32, f32), time: f32, dt: f32) -> Result<(), LayoutError> {
         let reads: Vec<f32> = self
             .program
@@ -131,11 +152,17 @@ impl ActiveGesture {
         for o in self.program.outputs() {
             let v = self.regs[o.src as usize % MAX_OPS];
             if let Some(prop) = Prop::from_u8(o.target.prop) {
-                self.island.set(o.target.node, prop, v)?;
+                self.live.insert((o.target.node, o.target.prop), v);
+                if prop != Prop::Var {
+                    self.island.set(o.target.node, prop, v)?;
+                }
                 self.outputs.push((o.target, v));
             }
         }
-        self.island.layout()
+        if self.island.needs_layout() {
+            self.island.layout()?;
+        }
+        Ok(())
     }
 
     /// The values the program wrote in the latest step (what the app gets on release).
@@ -147,6 +174,19 @@ impl ActiveGesture {
     pub fn cancel(&mut self) -> Result<(), LayoutError> {
         self.outputs.clear();
         self.island.reset()
+    }
+
+    pub fn look(&self, nd: &WireNode) -> Look {
+        crate::layout::look(nd, &self.live)
+    }
+
+    pub fn visibility(&self, id: u32) -> Option<f32> {
+        self.live.get(&(id, Prop::Visibility as u8)).copied()
+    }
+
+    /// Sticky overrides at start plus everything written so far (includes variables).
+    pub fn overrides(&self) -> &Overrides {
+        &self.live
     }
 }
 
@@ -353,5 +393,57 @@ mod tests {
         close(g.island.rect(3).unwrap().w, 400.0); // island starts from the sticky value
         g.step((444.0, 300.0), 0.016, 0.016).unwrap(); // dx = +40 on top of 400
         close(g.island.rect(3).unwrap().w, 440.0);
+    }
+
+    #[test]
+    fn variable_toggle_click_needs_no_lease() {
+        use sdk::on_click;
+        let mut s = SceneBuilder::new();
+        s.node(NodeSpec::new(1, NO_NODE).size(Len::px(100.0), Len::px(100.0)))
+            .node(NodeSpec::new(2, 1).size(Len::px(50.0), Len::px(50.0)).hit())
+            .var(9, 0.0)
+            .behavior(on_click(1, 2).record(|g| g.set_var(9, 1.0 - g.start_var(9))).unwrap());
+        let snap = s.finish().unwrap();
+        let idx = SceneIndex::build(&snap).unwrap();
+        let solved = full_layout(&snap, &idx, &Overrides::new(), (100.0, 100.0)).unwrap();
+
+        let mut g = ActiveGesture::begin(&snap, &idx, &solved, &Overrides::new(), 0, (1.0, 1.0)).unwrap();
+        g.step((1.0, 1.0), 0.0, 0.0).unwrap();
+        assert_eq!(g.finals()[0].1, 1.0);
+        close(g.island.rect(2).unwrap().w, 50.0); // the anchor island keeps its size
+
+        // a sticky override from the previous click is the new starting value
+        let mut base = Overrides::new();
+        base.insert((9, P::Var as u8), 1.0);
+        let mut g = ActiveGesture::begin(&snap, &idx, &solved, &base, 0, (1.0, 1.0)).unwrap();
+        g.step((1.0, 1.0), 0.0, 0.0).unwrap();
+        assert_eq!(g.finals()[0].1, 0.0);
+    }
+
+    #[test]
+    fn bound_fill_follows_the_variable() {
+        use crate::layout::apply_bindings;
+        use sdk::{on_click, Bind, Cmp};
+        let (red, blue) = ([1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]);
+        let mut s = SceneBuilder::new();
+        s.node(NodeSpec::new(1, NO_NODE).size(Len::px(100.0), Len::px(100.0)))
+            .node(NodeSpec::new(2, 1).size(Len::px(50.0), Len::px(50.0)).hit().color([0.0; 4]))
+            .var(9, 0.0)
+            .bind(2, Bind::Fill, 9, Cmp::Eq, 1.0, red, blue)
+            .behavior(on_click(1, 2).record(|g| g.set_var(9, 1.0)).unwrap());
+        let snap = s.finish().unwrap();
+        let idx = SceneIndex::build(&snap).unwrap();
+        let solved = full_layout(&snap, &idx, &Overrides::new(), (100.0, 100.0)).unwrap();
+        let hidden = [false; 2];
+        let i = idx.index_of[&2];
+
+        let mut draw = vec![proto::Rect::default(); idx.n];
+        apply_bindings(&snap, &idx, &Overrides::new(), &hidden, &mut draw);
+        assert_eq!(draw[i].color, blue);
+
+        let mut g = ActiveGesture::begin(&snap, &idx, &solved, &Overrides::new(), 0, (1.0, 1.0)).unwrap();
+        g.step((1.0, 1.0), 0.0, 0.0).unwrap();
+        apply_bindings(&snap, &idx, g.overrides(), &hidden, &mut draw);
+        assert_eq!(draw[i].color, red);
     }
 }

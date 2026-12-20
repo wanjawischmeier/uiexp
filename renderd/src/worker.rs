@@ -1,7 +1,7 @@
 //! Latest-wins background layout. The render thread hands jobs over through a single-slot
 //! mailbox (no queue growth, never blocks) and receives complete `Displayed` bundles.
 
-use crate::layout::{abs_rect, full_layout_text, Overrides, Solved};
+use crate::layout::{abs_rect, full_layout_text, look, Overrides, Solved};
 use crate::text::{self, AtlasImage, GlyphList, TextEngine};
 use log::debug;
 use proto::program::Prop;
@@ -72,14 +72,22 @@ fn build(job: Job, engine: &mut Option<TextEngine>) -> Result<Displayed, String>
     let mut rects = Vec::with_capacity(index.n);
     for (i, node) in nodes.iter().enumerate() {
         let r = abs_rect(&index, &solved, i);
-        let mut color = node.color;
+        let lk = look(node, &overrides);
+        let (mut color, mut border_color) = (lk.color, lk.border_color);
         if hidden[i] {
             color[3] = 0.0;
+            border_color[3] = 0.0;
         }
-        let mut border_color = node.border_color;
-        if hidden[i] { border_color[3] = 0.0; }
-        rects.push(Rect { x: r.x, y: r.y, w: r.w, h: r.h, color, radius: node.radius, border_width: node.border_width, border_color });
+        rects.push(Rect {
+            x: r.x, y: r.y, w: r.w, h: r.h,
+            color,
+            radius: lk.radius,
+            border_width: lk.border_width,
+            border_color,
+        });
     }
+
+    crate::layout::apply_bindings(&snapshot, &index, &overrides, &hidden, &mut rects);
 
     let mut glyphs = GlyphList::default();
     text::emit_glyphs(&solved.texts, &hidden, &rects, &mut glyphs);

@@ -8,7 +8,7 @@
 
 use log::{debug, info, warn};
 use proto::{Hello, Shm};
-use sdk::{on_click, on_drag, AlignItems, Freeze, Justify, Len, NodeSpec, Prop, SceneBuilder, NO_NODE};
+use sdk::{on_click, on_drag, AlignItems, Bind, Cmp, Freeze, Justify, Len, NodeSpec, Prop, SceneBuilder, NO_NODE};
 use std::{
     io::{self, ErrorKind, Read},
     os::unix::net::UnixStream,
@@ -72,8 +72,9 @@ fn build_scene(tick: u64, ack: u64, sidebar_width: f32, slider_width: f32, menu_
         g.set(10, Prop::Height, 0.0);
     }).unwrap();
     let panel_h = if menu_open { 112.0 } else { 0.0 };
-    let button_a = if selected == 100 { [0.35, 0.58, 0.9, 1.0] } else { [0.25, 0.28, 0.38, 1.0] };
-    let button_b = if selected == 101 { [0.35, 0.75, 0.48, 1.0] } else { [0.25, 0.28, 0.38, 1.0] };
+    let select_a = on_click(100, 7).record(|g| g.set_var(1, 100.0)).unwrap();
+    let select_b = on_click(101, 8).record(|g| g.set_var(1, 101.0)).unwrap();
+    let (idle, on_a, on_b) = ([0.25, 0.28, 0.38, 1.0], [0.35, 0.58, 0.9, 1.0], [0.35, 0.75, 0.48, 1.0]);
     let label = [0.92, 0.94, 1.0, 1.0];
     let mut scene = SceneBuilder::new();
     scene.ack(ack)
@@ -87,9 +88,9 @@ fn build_scene(tick: u64, ack: u64, sidebar_width: f32, slider_width: f32, menu_
         .node(NodeSpec::new(4, 3).width(Len::px(sidebar_width)).min_width(Len::px(130.0)).max_width(Len::px(360.0)).shrink(0.0).column().color([0.13, 0.15, 0.22, 1.0]).radius(14.0).border(1.0, [0.32, 0.36, 0.5, 1.0]))
         .node(NodeSpec::new(5, 3).width(Len::px(8.0)).shrink(0.0).hit().color([0.85, 0.68, 0.25, 1.0]))
         .node(NodeSpec::new(6, 3).grow(1.0).basis(Len::px(0.0)).column().padding(12.0).gap(8.0).color([0.1, 0.12, 0.17, 1.0]))
-        .node(NodeSpec::new(7, 4).height(Len::px(48.0)).shrink(0.0).hit().padding(12.0).align_items(AlignItems::Center).color(button_a).radius(9.0).border(1.0, [0.52, 0.64, 0.88, 1.0]))
+        .node(NodeSpec::new(7, 4).height(Len::px(48.0)).shrink(0.0).hit().padding(12.0).align_items(AlignItems::Center).color(idle).radius(9.0).border(1.0, [0.52, 0.64, 0.88, 1.0]))
         .node(NodeSpec::text(31, 7, "Button A", 15.0).text_color(label))
-        .node(NodeSpec::new(8, 4).height(Len::px(48.0)).shrink(0.0).hit().padding(12.0).align_items(AlignItems::Center).color(button_b).radius(9.0).border(1.0, [0.45, 0.72, 0.58, 1.0]))
+        .node(NodeSpec::new(8, 4).height(Len::px(48.0)).shrink(0.0).hit().padding(12.0).align_items(AlignItems::Center).color(idle).radius(9.0).border(1.0, [0.45, 0.72, 0.58, 1.0]))
         .node(NodeSpec::text(32, 8, "Button B", 15.0).text_color(label))
         .node(NodeSpec::new(9, 6).height(Len::px(42.0)).shrink(0.0).hit().padding(8.0).align_items(AlignItems::Center).justify(Justify::Center).color([0.3, 0.25, 0.4, 1.0]).radius(8.0).border(1.0, [0.58, 0.48, 0.72, 1.0]))
         .node(NodeSpec::text(33, 9, "Menu", 15.0).text_color(label))
@@ -130,7 +131,10 @@ fn build_scene(tick: u64, ack: u64, sidebar_width: f32, slider_width: f32, menu_
         .node(NodeSpec::new(20, 18).width(Len::px(slider_width)).shrink(0.0).hit().color([0.3, 0.62, 0.8 + (tick % 2) as f32 * 0.05, 1.0]))
         .node(NodeSpec::new(19, 18).grow(1.0).basis(Len::px(0.0)).color([0.24, 0.26, 0.32, 1.0]))
         .behavior(split).behavior(slider)
-        .behavior(click(100, 7)).behavior(click(101, 8)).behavior(menu_click)
+        .var(1, selected as f32)
+        .bind(7, Bind::Fill, 1, Cmp::Eq, 100.0, on_a, idle)
+        .bind(8, Bind::Fill, 1, Cmp::Eq, 101.0, on_b, idle)
+        .behavior(select_a).behavior(select_b).behavior(menu_click)
         .behavior(option_a).behavior(option_b);
     scene.finish().expect("valid divider scene")
 }
@@ -200,7 +204,7 @@ fn run_session(mut stream: UnixStream, shm: Shm, hello: Hello, args: &Args) {
                     }
                 }
                 match event.id {
-                    100 | 101 => selected = if selected == event.id { 0 } else { event.id },
+                    100 | 101 => selected = event.id,
                     102 => menu_open = !menu_open,
                     103 => { selected = 100; menu_open = false; }
                     104 => { selected = 101; menu_open = false; }

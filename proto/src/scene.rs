@@ -2,7 +2,7 @@
 //! Everything is fixed-size `Pod`, so it lives directly in shared memory. The daemon treats
 //! it as untrusted: `SceneIndex::build` validates the tree, `resolve_behavior` the programs.
 
-use crate::program::{self, NodeId, Reject, WireProgram, NO_NODE};
+use crate::program::{self, NodeId, Prop, Reject, WireProgram, NO_NODE};
 use crate::{now_ns, ReadOutcome, Shm, SNAP_OFFSET};
 use bytemuck::{Pod, Zeroable};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -16,6 +16,17 @@ pub const MAX_DEPTH: usize = 64;
 pub const MAX_LEASE_NODES: usize = 18; // rough guess
 pub const MAX_TEXTS: usize = 64;
 pub const MAX_TEXT_BYTES: usize = 120;
+pub const MAX_VARS: usize = 64;
+pub const MAX_BINDINGS: usize = 128;
+
+pub const BIND_FILL: u8 = 0; // rgba from then_v / else_v
+pub const BIND_BORDER: u8 = 1; // rgba
+pub const BIND_BORDER_WIDTH: u8 = 2; // [0]
+pub const BIND_RADIUS: u8 = 3; // [0]
+pub const CMP_EQ: u8 = 0;
+pub const CMP_NE: u8 = 1;
+pub const CMP_LT: u8 = 2;
+pub const CMP_GT: u8 = 3;
 
 // ---------------------------------------------------------------------------------------
 // Wire types
@@ -174,6 +185,30 @@ impl WireText {
     }
 }
 
+/// A daemon-visible state variable. The app's value is authoritative once it acknowledges
+/// the last end event that wrote the variable (same sticky rules as property overrides).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct WireVar {
+    pub id: u32,
+    pub value: f32,
+}
+
+/// `node.target = if var <cmp> rhs { then_v } else { else_v }`, evaluated on the daemon
+/// whenever the draw list is built. No expressions, no loops: one compare per binding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct WireBinding {
+    pub node: NodeId,
+    pub var: u32,
+    pub rhs: f32,
+    pub target: u8,
+    pub cmp: u8,
+    pub _pad: [u8; 2],
+    pub then_v: [f32; 4],
+    pub else_v: [f32; 4],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct SceneSnapshot {
@@ -181,10 +216,14 @@ pub struct SceneSnapshot {
     pub n_nodes: u32,
     pub n_behaviors: u32,
     pub n_texts: u32,
+    pub n_vars: u32,
+    pub n_bindings: u32,
     pub _pad: u32,
     pub nodes: [WireNode; MAX_NODES],
     pub behaviors: [WireBehavior; MAX_BEHAVIORS],
     pub texts: [WireText; MAX_TEXTS],
+    pub vars: [WireVar; MAX_VARS],
+    pub bindings: [WireBinding; MAX_BINDINGS],
 }
 impl SceneSnapshot {
     pub fn boxed() -> Box<SceneSnapshot> {
@@ -198,6 +237,12 @@ impl SceneSnapshot {
     }
     pub fn texts(&self) -> &[WireText] {
         &self.texts[..(self.n_texts as usize).min(MAX_TEXTS)]
+    }
+    pub fn vars(&self) -> &[WireVar] {
+        &self.vars[..(self.n_vars as usize).min(MAX_VARS)]
+    }
+    pub fn bindings(&self) -> &[WireBinding] {
+        &self.bindings[..(self.n_bindings as usize).min(MAX_BINDINGS)]
     }
 }
 
@@ -293,6 +338,10 @@ pub enum SnapReject {
     MissingText(NodeId),
     BadText(NodeId), // over-long or not UTF-8
     TextHasChildren(NodeId),
+    TooManyVars,
+    DuplicateVar(u32),
+    TooManyBindings,
+    BadBinding(NodeId),
 }
 
 pub struct SceneIndex {
@@ -314,6 +363,15 @@ impl SceneIndex {
         }
         if snap.n_texts as usize > MAX_TEXTS {
             return Err(SnapReject::TooManyTexts);
+        }
+        if snap.n_vars as usize > MAX_VARS {
+            return Err(SnapReject::TooManyVars);
+        }
+        let mut seen_vars = HashSet::new();
+        for v in snap.vars() {
+            if !seen_vars.insert(v.id) {
+                return Err(SnapReject::DuplicateVar(v.id));
+            }
         }
         let nodes = snap.nodes();
         let n = nodes.len();
@@ -350,6 +408,19 @@ impl SceneIndex {
             }
         }
         let root = root.ok_or(SnapReject::NoRoot)?;
+
+        if snap.n_bindings as usize > MAX_BINDINGS {
+            return Err(SnapReject::TooManyBindings);
+        }
+        for b in snap.bindings() {
+            if !index_of.contains_key(&b.node)
+                || !seen_vars.contains(&b.var)
+                || b.target > BIND_RADIUS
+                || b.cmp > CMP_GT
+            {
+                return Err(SnapReject::BadBinding(b.node));
+            }
+        }
 
         let mut text_of: Vec<Option<usize>> = vec![None; n];
         for (ti, t) in snap.texts().iter().enumerate() {
@@ -451,6 +522,15 @@ pub struct Scope {
 impl Scope {
     pub fn contains_writable(&self, id: NodeId) -> bool {
         self.writable.contains(&id)
+    }
+
+    /// One-node scope for behaviors that only write constant-time properties (visual props,
+    /// visibility, variables). It exists so the gesture machinery has a uniform shape; the
+    /// island it creates is a single leaf and is never relaid out.
+    fn anchor(snap: &SceneSnapshot, root: usize) -> Scope {
+        let mut writable = HashSet::new();
+        writable.insert(snap.nodes()[root].id);
+        Scope { root, nodes: vec![root], frozen: vec![true], fixed_size: vec![false], writable }
     }
 }
 
@@ -616,9 +696,23 @@ pub fn resolve_behavior(b: &WireBehavior, snap: &SceneSnapshot, idx: &SceneIndex
     if !idx.index_of.contains_key(&b.trigger_node) {
         return Err(BehaviorReject::UnknownTrigger(b.trigger_node));
     }
+    let has_var = |id: u32| snap.vars().iter().any(|v| v.id == id);
+
     if b.scope_root == NO_NODE {
-        return Err(BehaviorReject::NotLayoutDriving);
+        // No lease: only constant-time properties are allowed, anywhere in the tree.
+        let layout_prop = |p: u8| Prop::from_u8(p).is_some_and(|p| p.affects_layout());
+        if !b.program.reads().is_empty()
+            || b.program.starts().iter().any(|s| layout_prop(s.prop))
+            || b.program.outputs().iter().any(|o| layout_prop(o.target.prop))
+        {
+            return Err(BehaviorReject::NotLayoutDriving);
+        }
+        program::validate_vars(&b.program, &|id| idx.index_of.contains_key(&id), &has_var)
+            .map_err(BehaviorReject::Program)?;
+        let root = idx.index_of[&b.trigger_node];
+        return Ok(ResolvedBehavior { scope: Scope::anchor(snap, root), demotion: None, fallback_nodes: 0 });
     }
+
     let root = *idx
         .index_of
         .get(&b.scope_root)
@@ -638,7 +732,7 @@ pub fn resolve_behavior(b: &WireBehavior, snap: &SceneSnapshot, idx: &SceneIndex
     }
     let (cuts, fallback_nodes) = expand_scope(idx, snap, root, &forced, MAX_LEASE_NODES);
     let (scope, demotion) = finish_scope(idx, snap, b.scope_root, &cuts).map_err(BehaviorReject::Scope)?;
-    program::validate(&b.program, &|id| scope.contains_writable(id)).map_err(BehaviorReject::Program)?;
+    program::validate_vars(&b.program, &|id| scope.contains_writable(id), &has_var).map_err(BehaviorReject::Program)?;
     Ok(ResolvedBehavior { scope, demotion, fallback_nodes })
 }
 
@@ -849,9 +943,11 @@ mod tests {
         assert_eq!(std::mem::size_of::<WireNode>(), 104);
         assert_eq!(std::mem::size_of::<WireBehavior>(), 1028);
         assert_eq!(std::mem::size_of::<WireText>(), 152);
+        assert_eq!(std::mem::size_of::<WireVar>(), 8);
+        assert_eq!(std::mem::size_of::<WireBinding>(), 48);
         assert_eq!(
             std::mem::size_of::<SceneSnapshot>(),
-            24 + 1024 * 104 + 8 * 1028 + MAX_TEXTS * 152
+            32 + 1024 * 104 + 8 * 1028 + MAX_TEXTS * 152 + MAX_VARS * 8 + MAX_BINDINGS * 48
         );
         assert_eq!(std::mem::size_of::<SceneSnapshot>() % 8, 0);
     }
@@ -881,5 +977,48 @@ mod tests {
         let mut bad = with_text(&two, 2);
         bad.texts[0].bytes[0] = 0xFF;
         assert_eq!(SceneIndex::build(&bad).err(), Some(SnapReject::BadText(2)));
+    }
+
+    #[test]
+    fn bindings_are_validated() {
+        let mut s = app_tree();
+        s.vars[0] = WireVar { id: 1, value: 0.0 };
+        s.n_vars = 1;
+        let good = WireBinding { node: 3, var: 1, rhs: 1.0, target: BIND_FILL, cmp: CMP_EQ, _pad: [0; 2], then_v: [1.0; 4], else_v: [0.0; 4] };
+        s.bindings[0] = good;
+        s.n_bindings = 1;
+        assert!(SceneIndex::build(&s).is_ok());
+
+        s.bindings[0] = WireBinding { var: 2, ..good };
+        assert_eq!(SceneIndex::build(&s).err(), Some(SnapReject::BadBinding(3)));
+        s.bindings[0] = WireBinding { node: 99, ..good };
+        assert_eq!(SceneIndex::build(&s).err(), Some(SnapReject::BadBinding(99)));
+        s.bindings[0] = WireBinding { cmp: 9, ..good };
+        assert_eq!(SceneIndex::build(&s).err(), Some(SnapReject::BadBinding(3)));
+    }
+
+    #[test]
+    fn constant_time_behaviors_need_no_scope() {
+        let mut s = app_tree();
+        s.vars[0] = WireVar { id: 1, value: 0.0 };
+        s.n_vars = 1;
+        let idx = SceneIndex::build(&s).unwrap();
+        let prog = WireProgram::from_parts(
+            &[Instr::new(Op::Const, 0, 0, 0, 5.0)],
+            &[],
+            &[],
+            &[Output::new(PropRef::new(1, Prop::Var), 0)],
+        )
+        .unwrap();
+        let r = resolve_behavior(&WireBehavior::new(1, 4, prog), &s, &idx).unwrap();
+        assert_eq!(r.scope.nodes.len(), 1);
+
+        // an undeclared variable is rejected
+        s.n_vars = 0;
+        let idx = SceneIndex::build(&s).unwrap();
+        assert_eq!(
+            resolve_behavior(&WireBehavior::new(1, 4, prog), &s, &idx).err(),
+            Some(BehaviorReject::Program(Reject::UnknownVar(1)))
+        );
     }
 }

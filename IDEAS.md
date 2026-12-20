@@ -61,3 +61,6 @@ A behavior that fails validation is now only visible as a debug log from the wor
   - when dragging a divider or doing any property based relayouting (behaviour sets width etc), no async relayout would propably be best as default behaviour as it can look like the layout lagging behind, break "snappy" feel
   - For custom async behaviours: on drag would literally make no sense, set to relayout async there
   - for custom async behaviours that run in a loop for example: also always relayout async, would not make sense otherwise
+
+
+- allow the same kind of behaviour attatched to all nodes? that would propably not scale. So for complex things like advanced state based color change on click still do async?

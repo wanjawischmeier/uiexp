@@ -20,8 +20,9 @@ pub const MAX_OUTPUTS: usize = 8;
 // Properties
 // ---------------------------------------------------------------------------------------
 
-/// Layout properties a program may write. Visual properties (transform, opacity, ...) are
-/// deliberately absent for now: unknown values fail validation.
+/// Properties a program may write. Layout properties (0..=7) require a layout lease and
+/// cause a relayout. Visibility and the visual properties (16..) are constant-time: they
+/// are applied when the draw list is built and never reach Taffy.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prop {
@@ -34,6 +35,19 @@ pub enum Prop {
     MinWidth = 6,
     MaxWidth = 7,
     Visibility = 8,
+    // ---- visual only (shader inputs) ----
+    ColorR = 16,
+    ColorG = 17,
+    ColorB = 18,
+    ColorA = 19,
+    BorderR = 20,
+    BorderG = 21,
+    BorderB = 22,
+    BorderA = 23,
+    BorderWidth = 24,
+    Radius = 25,
+    // ---- daemon-owned state variable; PropRef.node holds the variable id ----
+    Var = 32,
 }
 
 impl Prop {
@@ -48,8 +62,24 @@ impl Prop {
             6 => Prop::MinWidth,
             7 => Prop::MaxWidth,
             8 => Prop::Visibility,
+            16 => Prop::ColorR,
+            17 => Prop::ColorG,
+            18 => Prop::ColorB,
+            19 => Prop::ColorA,
+            20 => Prop::BorderR,
+            21 => Prop::BorderG,
+            22 => Prop::BorderB,
+            23 => Prop::BorderA,
+            24 => Prop::BorderWidth,
+            25 => Prop::Radius,
+            32 => Prop::Var,
             _ => return None,
         })
+    }
+
+    /// Does writing this property change the layout? Visibility and visual props do not.
+    pub fn affects_layout(self) -> bool {
+        (self as u8) <= Prop::MaxWidth as u8
     }
 }
 
@@ -339,11 +369,22 @@ pub enum Reject {
     UnknownField,
     BadOutputReg,
     OutsideScope(NodeId),
+    UnknownVar(u32),
 }
 
 /// Check a program received from an untrusted app. `in_scope` answers whether a node may be
 /// touched by this behavior (inside the lease island, not frozen by a cut).
 pub fn validate(p: &WireProgram, in_scope: &dyn Fn(NodeId) -> bool) -> Result<(), Reject> {
+    validate_vars(p, in_scope, &|_| false)
+}
+
+/// Like `validate`, plus `has_var`: whether a variable id is declared in the snapshot.
+/// `Prop::Var` targets are checked against `has_var`, every other property against `in_scope`.
+pub fn validate_vars(
+    p: &WireProgram,
+    in_scope: &dyn Fn(NodeId) -> bool,
+    has_var: &dyn Fn(u32) -> bool,
+) -> Result<(), Reject> {
     if p.n_instrs as usize > MAX_OPS
         || p.n_starts as usize > MAX_STARTS
         || p.n_reads as usize > MAX_READS
@@ -353,11 +394,17 @@ pub fn validate(p: &WireProgram, in_scope: &dyn Fn(NodeId) -> bool) -> Result<()
         return Err(Reject::BadCounts);
     }
 
-    for s in p.starts() {
-        Prop::from_u8(s.prop).ok_or(Reject::UnknownProp)?;
-        if !in_scope(s.node) {
-            return Err(Reject::OutsideScope(s.node));
+    let check_target = |t: &PropRef| -> Result<(), Reject> {
+        match Prop::from_u8(t.prop).ok_or(Reject::UnknownProp)? {
+            Prop::Var if !has_var(t.node) => Err(Reject::UnknownVar(t.node)),
+            Prop::Var => Ok(()),
+            _ if !in_scope(t.node) => Err(Reject::OutsideScope(t.node)),
+            _ => Ok(()),
         }
+    };
+
+    for s in p.starts() {
+        check_target(s)?;
     }
     for r in p.reads() {
         RectField::from_u8(r.field).ok_or(Reject::UnknownField)?;
@@ -383,10 +430,7 @@ pub fn validate(p: &WireProgram, in_scope: &dyn Fn(NodeId) -> bool) -> Result<()
     }
 
     for o in p.outputs() {
-        Prop::from_u8(o.target.prop).ok_or(Reject::UnknownProp)?;
-        if !in_scope(o.target.node) {
-            return Err(Reject::OutsideScope(o.target.node));
-        }
+        check_target(&o.target)?;
         if o.src as usize >= p.n_instrs as usize {
             return Err(Reject::BadOutputReg);
         }
@@ -453,6 +497,14 @@ mod tests {
     }
 
     #[test]
+    fn var_outputs_need_a_declared_var() {
+        let out = Output::new(PropRef::new(7, Prop::Var), 0);
+        let p = WireProgram::from_parts(&[Instr::new(Op::Const, 0, 0, 0, 1.0)], &[], &[], &[out]).unwrap();
+        assert_eq!(validate_vars(&p, &|_| false, &|_| false), Err(Reject::UnknownVar(7)));
+        assert_eq!(validate_vars(&p, &|_| false, &|id| id == 7), Ok(()));
+    }
+
+    #[test]
     fn rejects_forward_and_self_reference() {
         let instrs = [Instr::new(Op::Add, 0, 0, 0, 0.0)]; // refers to itself
         let p = WireProgram::from_parts(
@@ -495,7 +547,7 @@ mod tests {
     #[test]
     fn rejects_visual_props_and_empty_outputs() {
         let mut out = Output::new(PropRef::new(LEFT, Prop::Width), 0);
-        out.target.prop = 16; // a visual property, not supported yet
+        out.target.prop = 200; // not a known property
         let p = WireProgram::from_parts(&[Instr::new(Op::Const, 0, 0, 0, 1.0)], &[], &[], &[out]).unwrap();
         assert_eq!(validate(&p, &|_| true), Err(Reject::UnknownProp));
 

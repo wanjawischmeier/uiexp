@@ -134,7 +134,7 @@ fn compose(
     let nodes = v.d.snapshot.nodes();
     let idx = &v.d.index;
     own.clear();
-    own.extend(nodes.iter().enumerate().map(|(i, n)| g.island.visibility(n.id).map_or(v.own_visible[i], |x| x > 0.0)));
+    own.extend(nodes.iter().enumerate().map(|(i, n)| g.visibility(n.id).map_or(v.own_visible[i], |x| x > 0.0)));
     hidden.clear();
     hidden.resize(nodes.len(), false);
     draw.clear();
@@ -144,14 +144,18 @@ fn compose(
         hidden[i] = !own[i] || p.is_some_and(|p| hidden[p]);
         let local = g.island.rect(nodes[i].id).unwrap_or(v.solved.rects[i]);
         let (px, py) = p.map_or((0.0, 0.0), |p| (draw[p].x, draw[p].y));
-        let mut color = nodes[i].color;
+        let lk = g.look(&nodes[i]);
+        let (mut color, mut border_color) = (lk.color, lk.border_color);
         if hidden[i] {
             color[3] = 0.0;
+            border_color[3] = 0.0;
         }
-        let mut border_color = nodes[i].border_color;
-        if hidden[i] { border_color[3] = 0.0; }
-        draw[i] = Rect { x: px + local.x, y: py + local.y, w: local.w, h: local.h, color, radius: nodes[i].radius, border_width: nodes[i].border_width, border_color };
+        draw[i] = Rect {
+            x: px + local.x, y: py + local.y, w: local.w, h: local.h,
+            color, radius: lk.radius, border_width: lk.border_width, border_color,
+        };
     }
+    layout::apply_bindings(&v.d.snapshot, idx, g.overrides(), hidden, draw);
     text::emit_glyphs(&v.solved.texts, hidden, draw, glyphs);
 }
 
