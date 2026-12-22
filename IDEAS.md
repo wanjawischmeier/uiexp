@@ -64,3 +64,4 @@ A behavior that fails validation is now only visible as a debug log from the wor
 
 
 - allow the same kind of behaviour attatched to all nodes? that would propably not scale. So for complex things like advanced state based color change on click still do async?
+- do press animation? (run behaviours on press and on release, like radius, border, color)
