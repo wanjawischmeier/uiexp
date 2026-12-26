@@ -25,3 +25,5 @@ rustc-ice-*.txt
 
 # snap builds
 *.snap
+*.assert
+credentials.txt

@@ -1,0 +1,34 @@
+#cloud-config
+autoinstall:
+  version: 1
+  interactive-sections:
+    - storage
+    - network
+  refresh-installer:
+    update: false
+  apt:
+    fallback: offline-install
+    geoip: false
+  identity:
+    hostname: ubuntu-server
+    username: ubuntu
+    password: "$6$irgDOG8oYdN0VIsD$bPrHfqveZrptTcip/Io5QjTxrfhFcdlXBObwYf4IHnr9YSiYggejw.DB1xdl/XaaA.aMqT1OxL5CbABgD/Rh3."
+  late-commands:
+    - curtin in-target -- systemctl mask getty@tty1.service
+    - curtin in-target -- systemctl mask systemd-networkd-wait-online.service
+    - mkdir -p /target/var/local/snaps
+    - cp /cdrom/snaps/*.snap /target/var/local/snaps/
+    - cp /cdrom/snaps/*.assert /target/var/local/snaps/
+  user-data:
+    runcmd:
+      - [snap, ack, /var/local/snaps/core24_2322.assert]
+      - [snap, install, /var/local/snaps/core24_2322.snap]
+      - [snap, ack, /var/local/snaps/snapd_28332.assert]
+      - [snap, install, /var/local/snaps/snapd_28332.snap]
+      - [snap, ack, /var/local/snaps/mesa-2404_1839.assert]
+      - [snap, install, /var/local/snaps/mesa-2404_1839.snap]
+      - [snap, ack, /var/local/snaps/ubuntu-frame_20083.assert]
+      - [snap, install, /var/local/snaps/ubuntu-frame_20083.snap]
+      - [snap, install, --dangerous, /var/local/snaps/uiexp_v1.snap]
+      - [/snap/uiexp/current/bin/setup.sh]
+      - [snap, set, ubuntu-frame, daemon=true]
