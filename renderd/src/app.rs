@@ -6,8 +6,8 @@ use text::GlyphList;
 use worker::Displayed;
 use ipc::IpcEvent;
 use log::{debug, error, info, warn};
-use proto::{ReadOutcome, Rect, Shm};
-use proto::scene::{SceneSnapshot, SnapMeta, END_REVERT, TRIGGER_CLICK, TRIGGER_DRAG, TRIGGER_PRESS};
+use proto::{Rect, Shm};
+use proto::scene::{END_REVERT, TRIGGER_CLICK, TRIGGER_DRAG, TRIGGER_PRESS};
 use std::{
     collections::VecDeque,
     sync::{
@@ -183,8 +183,6 @@ pub(crate) struct App {
     gfx: Option<Gfx>,
     rx: Receiver<IpcEvent>,
     session: Option<Session>,
-    snapshot: Box<SceneSnapshot>,
-    snap_meta: SnapMeta,
     layout_worker: worker::LayoutWorker,
     layout_version: u64,
     accept_from: u64, // results older than this belong to a previous session
@@ -221,8 +219,6 @@ impl App {
             gfx: None,
             rx,
             session: None,
-            snapshot: SceneSnapshot::boxed(),
-            snap_meta: SnapMeta::default(),
             layout_worker: worker::LayoutWorker::new(),
             layout_version: 0,
             accept_from: 0,
@@ -276,7 +272,6 @@ impl App {
                     self.end_seq = 0;
                     self.pending_events.clear();
                     self.overrides.clear();
-                    self.snap_meta = SnapMeta::default();
                     self.displayed = None;
                     self.active_gesture = None;
                     self.tail = None;
@@ -335,8 +330,10 @@ impl App {
         // 1. attach/detach events
         self.poll_ipc();
 
+        let mut scene_updated = false;
         if let Some(session) = self.session.as_mut() {
             if session.inbox.poll() {
+                scene_updated = true;
                 if let Some(scene) = session.inbox.current() {
                     debug!("retained scene published: session {} seq {}", session.id, scene.seq());
                 }
@@ -345,44 +342,20 @@ impl App {
 
         let Some(gfx) = self.gfx.as_mut() else { return };
 
-        // 2. latest scene from the client (never blocks)
-        let t_read = Instant::now();
-        let mut updated = false;
-        if let Some(s) = self.session.as_mut() {
-            let (outcome, retries) = s.shm.read_snapshot(self.snap_meta.generation, &mut self.snapshot, &mut self.snap_meta);
-            self.stats.retries += retries;
-            match outcome {
-                ReadOutcome::Updated => {
-                    let lat_us = (proto::now_ns() as i64 - self.snap_meta.commit_ns as i64) / 1000;
-                    let skipped = self.snap_meta.generation.saturating_sub(s.last_gen + 1);
-                    debug!(
-                        "scene update: session {} gen {} ({} generations skipped) rects={} commit->seen latency={} us",
-                        s.id,
-                        self.snap_meta.generation,
-                        if s.last_gen == 0 { 0 } else { skipped },
-                        self.snapshot.n_nodes,
-                        lat_us
-                    );
-                    s.last_gen = self.snap_meta.generation;
-                    s.last_update = Some(now);
-                    self.stats.updates += 1;
-                    self.stats.lat_last_us = lat_us;
-                    self.stats.lat_max_us = self.stats.lat_max_us.max(lat_us);
-                    updated = true;
-                }
-                ReadOutcome::Torn => {
-                    self.stats.torn += 1;
-                    warn!("scene read gave up after bounded retries (writer mid-commit?); keeping previous scene");
-                }
-                ReadOutcome::Unchanged => {}
+        // 2. Latest retained scene, published by ingest.
+        let retained = self.session.as_ref().and_then(|s| s.inbox.current_arc());
+        let updated = scene_updated;
+        if updated {
+            if let Some(session) = self.session.as_mut() {
+                session.last_update = Some(now);
+                session.last_gen = retained.as_ref().map_or(0, |s| s.seq());
+                self.stats.updates += 1;
             }
         }
-        let read_us = t_read.elapsed().as_micros() as u64;
-        self.stats.read_sum_us += read_us;
-        self.stats.read_max_us = self.stats.read_max_us.max(read_us);
 
         if updated {
-            while self.pending_events.front().is_some_and(|(seq, _)| self.snapshot.ack_seq >= *seq) {
+            let ack = retained.as_ref().map_or(0, |s| s.ack_seq());
+            while self.pending_events.front().is_some_and(|(seq, _)| ack >= *seq) {
                 if let Some((_, values)) = self.pending_events.pop_front() {
                     for (node, prop, value) in values {
                         let key = (node, prop);
@@ -397,7 +370,9 @@ impl App {
         }
         if (updated || self.layout_retry) && self.session.is_some() {
             self.layout_version = self.layout_version.wrapping_add(1);
-            self.layout_retry = !self.layout_worker.submit(self.layout_version, &self.snapshot, gfx.logical_size(), gfx.scale(), &self.overrides);
+            if let Some(scene) = retained.as_ref() {
+                self.layout_retry = !self.layout_worker.submit_scene(self.layout_version, scene.clone(), gfx.logical_size(), gfx.scale(), &self.overrides);
+            }
         }
         
         while let Some(result) = self.layout_worker.try_result() {
@@ -553,7 +528,8 @@ impl App {
     }
 
     fn events_backlogged(&self) -> bool {
-        self.snapshot.ack_seq.saturating_add(proto::EVENT_CAPACITY as u64) <= self.end_seq
+        let ack = self.session.as_ref().and_then(|s| s.inbox.current()).map_or(0, |s| s.ack_seq());
+        ack.saturating_add(proto::EVENT_CAPACITY as u64) <= self.end_seq
     }
 
     /// Index of a resolved behavior of `kind` triggered by `node` or, failing that, by its
@@ -579,7 +555,7 @@ impl App {
     fn begin_behavior(&self, bi: usize, pointer: (f32, f32), hit: u32) -> Option<ActiveGesture> {
         let v = view(&self.displayed, &self.tail)?;
         let resolved = v.d.behaviors.get(bi)?.as_ref()?;
-        let base = gesture::with_snapshot_vars(&self.overrides, &self.snapshot);
+        let base = gesture::with_snapshot_vars(&self.overrides, &v.d.snapshot);
         match ActiveGesture::begin_resolved(&v.d.snapshot, &v.d.index, v.solved, &base, bi, resolved, pointer) {
             Ok(mut g) => {
                 g.set_hit_key(hit as f32);
@@ -682,7 +658,8 @@ impl App {
     fn submit_layout(&mut self) {
         let Some(gfx) = self.gfx.as_ref() else { return };
         self.layout_version = self.layout_version.wrapping_add(1);
-        let ok = self.layout_worker.submit(self.layout_version, &self.snapshot, gfx.logical_size(), gfx.scale(), &self.overrides);
+        let Some(scene) = self.session.as_ref().and_then(|s| s.inbox.current_arc()) else { return };
+        let ok = self.layout_worker.submit_scene(self.layout_version, scene, gfx.logical_size(), gfx.scale(), &self.overrides);
         self.layout_retry = !ok;
     }
 }

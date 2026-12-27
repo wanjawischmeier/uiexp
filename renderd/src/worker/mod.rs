@@ -3,6 +3,7 @@
 
 use crate::layout::{abs_rect, full_layout_text, look, Overrides, Solved};
 use crate::text::{self, AtlasImage, GlyphList, TextEngine};
+use crate::scene::SceneVersion;
 use log::debug;
 use proto::program::Prop;
 use proto::scene::{resolve_behavior, ResolvedBehavior, SceneIndex, SceneSnapshot};
@@ -30,7 +31,7 @@ pub struct Displayed {
 
 struct Job {
     version: u64,
-    snapshot: Box<SceneSnapshot>,
+    scene: Arc<SceneVersion>,
     size: (f32, f32),
     scale: f32,
     overrides: Overrides,
@@ -44,11 +45,12 @@ struct Mailbox {
 pub struct LayoutWorker {
     mailbox: Arc<Mailbox>,
     rx: Receiver<Result<Displayed, String>>,
-    spare: Option<Job>, // render-thread-owned buffers, reused for the next submit
+    retired: mpsc::Sender<Displayed>,
 }
 
 fn build(job: Job, engine: &mut Option<TextEngine>) -> Result<Displayed, String> {
-    let Job { version, snapshot, size, scale, overrides } = job;
+    let Job { version, scene, size, scale, overrides } = job;
+    let snapshot = scene.to_snapshot();
     let index = SceneIndex::build(&snapshot).map_err(|e| format!("invalid scene: {e:?}"))?;
     let texts = match engine {
         Some(e) => e.shape_scene(&snapshot, &index, scale),
@@ -128,6 +130,7 @@ impl LayoutWorker {
     pub fn new() -> Self {
         let mailbox = Arc::new(Mailbox { slot: Mutex::new(None), wake: Condvar::new() });
         let (done, rx) = mpsc::channel();
+        let (retired, retired_rx) = mpsc::channel::<Displayed>();
         let mb = mailbox.clone();
         thread::Builder::new()
             .name("layout-worker".into())
@@ -144,6 +147,7 @@ impl LayoutWorker {
                             slot = mb.wake.wait(slot).unwrap();
                         }
                     };
+                    while let Ok(old) = retired_rx.try_recv() { drop(old); }
                     if delay != 0 {
                         thread::sleep(Duration::from_millis(delay));
                     }
@@ -153,36 +157,20 @@ impl LayoutWorker {
                 }
             })
             .expect("spawn layout worker");
-        Self { mailbox, rx, spare: None }
+        Self { mailbox, rx, retired }
     }
 
-    /// Never blocks. Returns false if the mailbox was busy (the worker is swapping the slot
-    /// right now); the caller retries next frame.
-    pub fn submit(&mut self, version: u64, snap: &SceneSnapshot, size: (f32, f32), scale: f32, ov: &Overrides) -> bool {
-        let mut job = self.spare.take().unwrap_or_else(|| Job {
-            version: 0,
-            snapshot: SceneSnapshot::boxed(),
-            size,
-            scale,
-            overrides: Overrides::new(),
-        });
-        *job.snapshot = *snap; // memcpy into an existing box
-        job.version = version;
-        job.size = size;
-        job.scale = scale;
-        job.overrides.clone_from(ov);
+    pub fn submit_scene(&mut self, version: u64, scene: Arc<SceneVersion>, size: (f32, f32), scale: f32, ov: &Overrides) -> bool {
+        let job = Job { version, scene, size, scale, overrides: ov.clone() };
         match self.mailbox.slot.try_lock() {
             Ok(mut slot) => {
-                // an older job the worker never started comes back and becomes the spare
-                self.spare = slot.replace(job);
+                let old = slot.replace(job);
                 drop(slot);
+                drop(old);
                 self.mailbox.wake.notify_one();
                 true
             }
-            Err(_) => {
-                self.spare = Some(job);
-                false
-            }
+            Err(_) => false,
         }
     }
 
@@ -190,10 +178,8 @@ impl LayoutWorker {
         self.rx.try_recv().ok()
     }
 
-    /// Give a finished bundle back so its big buffers are reused instead of freed.
+    /// Release a displayed bundle on the layout worker.
     pub fn retire(&mut self, old: Displayed) {
-        if self.spare.is_none() {
-            self.spare = Some(Job { version: 0, snapshot: old.snapshot, size: (0.0, 0.0), scale: 1.0, overrides: old.overrides });
-        }
+        let _ = self.retired.send(old);
     }
 }

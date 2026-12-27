@@ -1,5 +1,5 @@
 use proto::program::NodeId;
-use proto::scene::{WireNode, WireText, WireVar};
+use proto::scene::{SceneSnapshot, WireNode, WireText, WireVar};
 use std::{collections::HashMap, sync::Arc};
 
 pub(super) const CHUNK_SIZE: usize = 64;
@@ -32,6 +32,32 @@ pub struct SceneVersion {
 }
 
 impl SceneVersion {
+    /// Temporary adapter for the legacy layout worker. Call off the render thread.
+    pub fn to_snapshot(&self) -> Box<SceneSnapshot> {
+        let mut snap = SceneSnapshot::boxed();
+        snap.ack_seq = self.ack_seq;
+        if let Some(root) = self.index.keys().copied().find(|&id| {
+            self.node(id).is_some_and(|n| n.parent == proto::program::NO_NODE)
+        }) {
+            let mut pending = vec![root];
+            while let Some(id) = pending.pop() {
+                if let Some(entry) = self.entry(id) {
+                    snap.nodes[snap.n_nodes as usize] = entry.node;
+                    snap.n_nodes += 1;
+                    if let Some(text) = entry.text {
+                        snap.texts[snap.n_texts as usize] = text;
+                        snap.n_texts += 1;
+                    }
+                    pending.extend(entry.children.iter().rev().copied());
+                }
+            }
+        }
+        for var in self.vars.values() {
+            snap.vars[snap.n_vars as usize] = *var;
+            snap.n_vars += 1;
+        }
+        snap
+    }
     pub fn seq(&self) -> u64 { self.seq }
     pub fn ack_seq(&self) -> u64 { self.ack_seq }
     pub fn node(&self, id: NodeId) -> Option<&WireNode> {

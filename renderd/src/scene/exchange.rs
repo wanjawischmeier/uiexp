@@ -76,6 +76,10 @@ impl SceneInbox {
     pub fn current(&self) -> Option<&SceneVersion> {
         self.current.as_deref()
     }
+
+    pub fn current_arc(&self) -> Option<Arc<SceneVersion>> {
+        self.current.clone()
+    }
 }
 
 #[cfg(test)]
