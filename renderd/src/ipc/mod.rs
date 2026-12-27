@@ -3,6 +3,7 @@
 //! The render thread polls that channel with `try_recv`, so it never blocks on IPC.
 
 use log::{debug, error, info, warn};
+use crate::scene::{Ingest, SceneInbox};
 use proto::{Hello, Shm};
 use std::{
     fs, io,
@@ -15,7 +16,7 @@ use std::{
 };
 
 pub enum IpcEvent {
-    Attached { session: u64, shm: Arc<Shm>, pid: i32 },
+    Attached { session: u64, shm: Arc<Shm>, pid: i32, ingest: Ingest, inbox: SceneInbox },
     Detached { session: u64 },
 }
 
@@ -87,8 +88,15 @@ fn accept_loop(listener: UnixListener, tx: Sender<IpcEvent>) {
 
         match handshake(&stream, session) {
             Ok(shm) => {
+                let (ingest, inbox) = match Ingest::spawn(shm.clone()) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        error!("ipc: session {session}: cannot start scene ingest: {e}");
+                        continue;
+                    }
+                };
                 current = stream.try_clone().ok();
-                if tx.send(IpcEvent::Attached { session, shm, pid }).is_err() {
+                if tx.send(IpcEvent::Attached { session, shm, pid, ingest, inbox }).is_err() {
                     error!("ipc: render thread is gone, stopping accept loop");
                     return;
                 }

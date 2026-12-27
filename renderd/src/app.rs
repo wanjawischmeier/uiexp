@@ -66,6 +66,8 @@ struct Session {
     shm: Arc<Shm>,
     last_gen: u64,
     last_update: Option<Instant>,
+    _ingest: crate::scene::Ingest,
+    inbox: crate::scene::SceneInbox,
 }
 
 const HOLD_MAX: Duration = Duration::from_millis(1000);
@@ -261,12 +263,15 @@ impl App {
     fn poll_ipc(&mut self) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
-                IpcEvent::Attached { session, shm, pid } => {
+                IpcEvent::Attached { session, shm, pid, ingest, inbox } => {
                     if let Some(old) = &self.session {
                         warn!("session {} replaced by session {}", old.id, session);
                     }
                     info!("client attached: session {session}, pid {pid}");
-                    self.session = Some(Session { id: session, pid, shm, last_gen: 0, last_update: None });
+                    self.session = Some(Session {
+                        id: session, pid, shm, last_gen: 0, last_update: None,
+                        _ingest: ingest, inbox,
+                    });
                     self.clear_client();
                     self.end_seq = 0;
                     self.pending_events.clear();
@@ -329,6 +334,14 @@ impl App {
 
         // 1. attach/detach events
         self.poll_ipc();
+
+        if let Some(session) = self.session.as_mut() {
+            if session.inbox.poll() {
+                if let Some(scene) = session.inbox.current() {
+                    debug!("retained scene published: session {} seq {}", session.id, scene.seq());
+                }
+            }
+        }
 
         let Some(gfx) = self.gfx.as_mut() else { return };
 
