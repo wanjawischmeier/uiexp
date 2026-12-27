@@ -1,6 +1,6 @@
 use crate::{Gesture, SdkError};
 use proto::program::{NodeId, WireProgram};
-use proto::scene::{WireBehavior, END_KEEP, END_REVERT, END_RELAYOUT_AND_RELEASE, KEY_ESCAPE};
+use proto::scene::{WireBehavior, END_KEEP, END_REVERT, KEY_ESCAPE};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Button {
@@ -13,7 +13,6 @@ pub enum Button {
 pub enum End {
     Keep,
     Revert,
-    RelayoutAndRelease,
 }
 
 pub struct DragBuilder {
@@ -51,11 +50,6 @@ impl DragBuilder {
         self.b.slop_px = px;
         self
     }
-    /// The layout boundary (definite size) that may relayout during the gesture.
-    pub fn lease(mut self, root: NodeId) -> Self {
-        self.b.scope_root = root;
-        self
-    }
     pub fn cancel_on_escape(mut self) -> Self {
         self.b.cancel_key = KEY_ESCAPE;
         self
@@ -64,7 +58,6 @@ impl DragBuilder {
         self.b.on_end = match end {
             End::Keep => END_KEEP,
             End::Revert => END_REVERT,
-            End::RelayoutAndRelease => END_RELAYOUT_AND_RELEASE,
         };
         self
     }

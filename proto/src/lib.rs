@@ -3,7 +3,7 @@
 //! Attach flow:
 //!   1. the client connects to the UNIX socket at [`socket_path`]
 //!   2. renderd creates a *sealed* memfd and sends [`Hello`] + the fd via SCM_RIGHTS
-//!   3. the client maps the fd; from then on all data flows through the mapping
+//!   3. the client maps the fd; commits go through the ring in the mapping
 //!   4. the socket stays open only as a liveness signal (EOF == peer is gone)
 //!
 //! Trust model: the client can scribble on the shared memory at any time, so renderd
@@ -18,14 +18,12 @@ pub mod shm;
 pub mod socket;
 
 pub const MAGIC: u32 = 0x5244_3031; // "RD01"
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
-pub use caps::{EVENT_CAPACITY, MAX_RECTS};
-pub(crate) use caps::MAX_READ_TRIES;
+pub use caps::EVENT_CAPACITY;
 pub use clock::now_ns;
 pub use event::{BehaviorEnded, EndedValue};
 pub use shm::{
-    CommitConsumer, CommitInfo, CommitProducer, Header, ReadOutcome, Rect, RingError, Scene, Shm, COMMIT_OFFSET, EVENT_OFFSET, HEADER_SIZE, REGION_SIZE,
-    SNAP_OFFSET,
+    CommitConsumer, CommitProducer, Header, RingError, Shm, COMMIT_OFFSET, EVENT_OFFSET, HEADER_SIZE, REGION_SIZE,
 };
 pub use socket::{peer_cred, recv_fd, recv_hello, send_fd, send_hello, socket_path, Hello};

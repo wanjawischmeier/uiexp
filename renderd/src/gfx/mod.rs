@@ -5,7 +5,9 @@
 //! when a new scene generation arrives; the overlay is rewritten every frame.
 
 use log::{debug, error, info, warn};
-use proto::{Rect, MAX_RECTS};
+mod rect;
+
+pub use rect::{Rect, MAX_RECTS};
 use std::{sync::Arc, time::Duration, time::Instant};
 use winit::window::Window;
 

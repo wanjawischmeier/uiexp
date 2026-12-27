@@ -1,16 +1,12 @@
 //! The shared mapping: create, map, seal, and the renderd -> app atomics.
 
 mod header;
-mod legacy;
 mod ring;
-mod slot;
 
 pub use header::Header;
-pub use legacy::{CommitInfo, Rect, Scene};
 pub use ring::{CommitConsumer, CommitProducer, RingError};
-pub use slot::{ReadOutcome, SnapMeta};
 
-use crate::{event::BehaviorEnded, scene::SceneSnapshot, EVENT_CAPACITY, MAGIC, MAX_RECTS, VERSION};
+use crate::{event::BehaviorEnded, EVENT_CAPACITY, MAGIC, VERSION};
 use log::debug;
 use memmap2::{MmapMut, MmapOptions};
 use std::{
@@ -24,8 +20,7 @@ use std::{
 };
 
 pub const HEADER_SIZE: usize = size_of::<Header>();
-pub const SNAP_OFFSET: usize = HEADER_SIZE + MAX_RECTS * size_of::<Rect>();
-pub const EVENT_OFFSET: usize = SNAP_OFFSET + size_of::<SceneSnapshot>();
+pub const EVENT_OFFSET: usize = HEADER_SIZE;
 pub const COMMIT_OFFSET: usize = (EVENT_OFFSET + EVENT_CAPACITY * size_of::<BehaviorEnded>() + 63) & !63;
 pub const REGION_SIZE: usize = COMMIT_OFFSET + ring::RING_BYTES;
 
@@ -80,13 +75,10 @@ impl Shm {
         let mut map = unsafe { MmapOptions::new().len(REGION_SIZE).map_mut(&file)? };
         let base = map.as_mut_ptr();
         let h = unsafe { &*(base as *const Header) };
-        if h.magic != MAGIC || h.version != VERSION || h.max_rects as usize != MAX_RECTS {
+        if h.magic != MAGIC || h.version != VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!(
-                    "bad header: magic {:#x} version {} max_rects {}",
-                    h.magic, h.version, h.max_rects
-                ),
+                format!("bad header: magic {:#x} version {}", h.magic, h.version),
             ));
         }
         debug!("shm mapped: {} bytes at {:p}", REGION_SIZE, base);

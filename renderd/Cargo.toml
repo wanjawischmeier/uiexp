@@ -17,8 +17,5 @@ rustybuzz = "0.20"
 ab_glyph = "0.2"
 unicode-bidi = "0.3"
 
-[dev-dependencies]
-sdk = { path = "../sdk" }
-
 [profile.release]
 debug = 1

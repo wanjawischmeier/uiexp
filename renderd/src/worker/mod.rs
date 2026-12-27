@@ -1,11 +1,10 @@
 //! Latest-wins background layout. The render thread hands jobs over through a single-slot
 //! mailbox (no queue growth, never blocks) and receives complete `Displayed` bundles.
 
-use crate::layout::{abs_rect, full_layout_text, look, Overrides};
+use crate::gfx::Rect;
+use crate::layout::full_layout_text;
 use crate::scene::SceneVersion;
 use crate::text::{self, AtlasImage, GlyphList, TextEngine};
-use proto::scene::SceneIndex;
-use proto::Rect;
 use std::{
     sync::{mpsc::{self, Receiver}, Arc, Condvar, Mutex},
     thread,
@@ -40,44 +39,37 @@ pub struct LayoutWorker {
 
 fn build(job: Job, engine: &mut Option<TextEngine>) -> Result<Displayed, String> {
     let Job { version, scene, size, scale } = job;
-    let snapshot = scene.to_snapshot();
-    let index = SceneIndex::build(&snapshot).map_err(|e| format!("invalid scene: {e:?}"))?;
+    let flat = scene.flatten();
+    let n = flat.nodes.len();
     let texts = match engine {
-        Some(e) => e.shape_scene(&snapshot, &index, scale),
-        None => vec![None; index.n],
+        Some(e) => e.shape_scene(&flat, scale),
+        None => vec![None; n],
     };
     let atlas = engine.as_ref().map_or_else(|| Arc::new(AtlasImage::empty()), |e| e.atlas());
-    // Empty until renderd-owned state variables exist.
-    let overrides = Overrides::new();
-    let solved =
-        full_layout_text(&snapshot, &index, &overrides, size, &texts).map_err(|e| format!("layout failed: {e:?}"))?;
+    let solved = full_layout_text(&flat, size, &texts).map_err(|e| format!("layout failed: {e:?}"))?;
 
-    let nodes = snapshot.nodes();
-    let mut hidden = vec![false; index.n];
-    for &i in &index.preorder {
-        // parents precede children in preorder
-        hidden[i] = nodes[i].visible == 0 || index.parent[i].is_some_and(|p| hidden[p]);
-    }
-
-    let mut rects = Vec::with_capacity(index.n);
-    for (i, node) in nodes.iter().enumerate() {
-        let r = abs_rect(&index, &solved, i);
-        let lk = look(node, &overrides);
-        let (mut color, mut border_color) = (lk.color, lk.border_color);
-        if hidden[i] {
+    let mut hidden: Vec<bool> = Vec::with_capacity(n);
+    let mut rects: Vec<Rect> = Vec::with_capacity(n);
+    for (i, node) in flat.nodes.iter().enumerate() {
+        // parents precede children, so their entries already exist
+        let parent = flat.parent[i];
+        let hide = node.visible == 0 || parent.is_some_and(|p| hidden[p]);
+        hidden.push(hide);
+        let local = solved.rects[i];
+        let (px, py) = parent.map_or((0.0, 0.0), |p| (rects[p].x, rects[p].y));
+        let (mut color, mut border_color) = (node.color, node.border_color);
+        if hide {
             color[3] = 0.0;
             border_color[3] = 0.0;
         }
         rects.push(Rect {
-            x: r.x, y: r.y, w: r.w, h: r.h,
+            x: px + local.x, y: py + local.y, w: local.w, h: local.h,
             color,
-            radius: lk.radius,
-            border_width: lk.border_width,
+            radius: node.radius,
+            border_width: node.border_width,
             border_color,
         });
     }
-
-    crate::layout::apply_bindings(&snapshot, &index, &overrides, &hidden, &mut rects);
 
     let mut glyphs = GlyphList::default();
     text::emit_glyphs(&solved.texts, &hidden, &rects, &mut glyphs);

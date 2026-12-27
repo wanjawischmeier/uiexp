@@ -1,4 +1,4 @@
-use super::{Freeze, TextAlign};
+use super::TextAlign;
 use proto::program::NodeId;
 use proto::scene::{Len, WireNode, WireText, NODE_KIND_TEXT, TEXT_ALIGN_MASK, TEXT_ALIGN_SHIFT, TEXT_WRAP};
 
@@ -127,10 +127,6 @@ impl NodeSpec {
     }
     pub fn visible(mut self, visible: bool) -> Self {
         self.0.visible = u8::from(visible);
-        self
-    }
-    pub fn freeze(mut self, f: Freeze) -> Self {
-        self.0.freeze = f as u8;
         self
     }
     /// Make the node take part in hit-testing.

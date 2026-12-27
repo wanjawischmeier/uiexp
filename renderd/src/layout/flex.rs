@@ -15,9 +15,6 @@ fn measure_cb(known: Size<Option<f32>>, avail: Size<AvailableSpace>, ctx: Option
     Size { width, height }
 }
 
-/// (node id, Prop as u8) -> value. Written by gestures, sticky until the app acknowledges.
-pub type Overrides = HashMap<(NodeId, u8), f32>;
-
 /// A rect relative to its parent.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LRect {
@@ -27,11 +24,11 @@ pub struct LRect {
     pub h: f32,
 }
 
-/// Solved layout, parallel to the snapshot's node array.
+/// Solved layout, parallel to the flattened scene.
 #[derive(Clone, Debug, Default)]
 pub struct Solved {
     pub rects: Vec<LRect>,
-    /// The shaped runs this layout was measured with (parallel to nodes; None = not text).
+    /// The shaped runs this layout was measured with (None = not text).
     pub texts: Vec<Option<Arc<Shaped>>>,
 }
 
@@ -45,18 +42,6 @@ fn te<E: std::fmt::Debug>(e: E) -> LayoutError {
     LayoutError::Taffy(format!("{e:?}"))
 }
 
-/// Absolute rect of node `i`: its own rect plus all ancestors' offsets.
-pub fn abs_rect(idx: &SceneIndex, solved: &Solved, i: usize) -> LRect {
-    let mut r = solved.rects[i];
-    let mut cur = idx.parent[i];
-    while let Some(p) = cur {
-        r.x += solved.rects[p].x;
-        r.y += solved.rects[p].y;
-        cur = idx.parent[p];
-    }
-    r
-}
-
 fn read_rect(tree: &Tree, n: TNode) -> Result<LRect, LayoutError> {
     let l = tree.layout(n).map_err(te)?;
     Ok(LRect { x: l.location.x, y: l.location.y, w: l.size.width, h: l.size.height })
@@ -66,65 +51,52 @@ fn definite(w: f32, h: f32) -> Size<AvailableSpace> {
     Size { width: AvailableSpace::Definite(w), height: AvailableSpace::Definite(h) }
 }
 
-// ---------------------------------------------------------------------------------------
-// Full layout (worker)
-// ---------------------------------------------------------------------------------------
-
-#[cfg(test)]
-/// Lay out the whole snapshot. The root fills `root_size` unless it declares a size.
-pub fn full_layout(
-    snap: &SceneSnapshot,
-    idx: &SceneIndex,
-    ov: &Overrides,
-    root_size: (f32, f32),
-) -> Result<Solved, LayoutError> {
-    full_layout_text(snap, idx, ov, root_size, &[])
-}
-
-/// Lay out the whole snapshot. `texts` is parallel to the nodes (shorter or empty = no text).
+/// Lay out the whole scene. The root fills `root_size` unless it declares a size. `texts`
+/// is parallel to the nodes (shorter or empty = no text).
 pub fn full_layout_text(
-    snap: &SceneSnapshot,
-    idx: &SceneIndex,
-    ov: &Overrides,
+    scene: &FlatScene,
     root_size: (f32, f32),
     texts: &[Option<Arc<Shaped>>],
 ) -> Result<Solved, LayoutError> {
-    let nodes = snap.nodes();
+    let n = scene.nodes.len();
+    if n == 0 {
+        return Ok(Solved::default());
+    }
     let (rw, rh) = (sane(root_size.0), sane(root_size.1));
     let mut tree: Tree = TaffyTree::new();
     tree.disable_rounding();
 
-    let mut tn: Vec<Option<TNode>> = vec![None; idx.n];
-    for &i in idx.preorder.iter().rev() {
-        let nd = &nodes[i];
-        let mut style = base_style(nd, ov);
-        if i == idx.root {
-            if nd.width.kind == 0 && ovr(ov, nd.id, Prop::Width).is_none() {
+    let mut tn: Vec<Option<TNode>> = vec![None; n];
+    for i in (0..n).rev() {
+        let nd = scene.nodes[i];
+        let mut style = base_style(nd);
+        if i == 0 {
+            if nd.width.kind == 0 {
                 style.size.width = Dimension::length(rw);
             }
-            if nd.height.kind == 0 && ovr(ov, nd.id, Prop::Height).is_none() {
+            if nd.height.kind == 0 {
                 style.size.height = Dimension::length(rh);
             }
         }
         tn[i] = Some(match texts.get(i).and_then(|t| t.clone()) {
-            Some(sh) if idx.children[i].is_empty() => tree.new_leaf_with_context(style, sh).map_err(te)?,
+            Some(sh) if scene.children[i].is_empty() => tree.new_leaf_with_context(style, sh).map_err(te)?,
             _ => {
                 let kids: Vec<TNode> =
-                    idx.children[i].iter().map(|&c| tn[c].expect("children are built first")).collect();
+                    scene.children[i].iter().map(|&c| tn[c].expect("children are built first")).collect();
                 tree.new_with_children(style, &kids).map_err(te)?
             }
         });
     }
 
-    let root = tn[idx.root].expect("root built");
+    let root = tn[0].expect("root built");
     tree.compute_layout_with_measure(root, definite(rw, rh), |inputs, _, ctx, style| {
         taffy::compute_leaf_layout(inputs, style, |_, _| 0.0, |k, a| measure_cb(k, a, ctx))
     })
     .map_err(te)?;
 
-    let mut out = Solved { rects: vec![LRect::default(); idx.n], texts: texts.to_vec() };
-    out.texts.resize(idx.n, None);
-    for i in 0..idx.n {
+    let mut out = Solved { rects: vec![LRect::default(); n], texts: texts.to_vec() };
+    out.texts.resize(n, None);
+    for i in 0..n {
         out.rects[i] = read_rect(&tree, tn[i].expect("all built"))?;
     }
     Ok(out)
@@ -133,31 +105,45 @@ pub fn full_layout_text(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sdk::{Len, NodeSpec, SceneBuilder, NO_NODE};
+    use crate::scene::SceneVersion;
+    use proto::program::{NodeId, NO_NODE};
+    use proto::scene::{Commit, Patch};
 
     fn close(a: f32, b: f32) {
         assert!((a - b).abs() < 0.01, "{a} != {b}");
     }
 
     // window(1) 800x600 -> row(2) -> [left(3) 300px, divider(4) 8px, right(5) fills -> cards 6, 7]
-    fn divider_scene() -> Box<SceneSnapshot> {
-        let mut s = SceneBuilder::new();
-        s.node(NodeSpec::new(1, NO_NODE).size(Len::px(800.0), Len::px(600.0)))
-            .node(NodeSpec::new(2, 1).size(Len::px(800.0), Len::px(600.0)))
-            .node(NodeSpec::new(3, 2).width(Len::px(300.0)).shrink(0.0))
-            .node(NodeSpec::new(4, 2).width(Len::px(8.0)).shrink(0.0))
-            .node(NodeSpec::new(5, 2).grow(1.0).basis(Len::px(0.0)))
-            .node(NodeSpec::new(6, 5).size(Len::px(50.0), Len::px(50.0)))
-            .node(NodeSpec::new(7, 5).size(Len::px(50.0), Len::px(50.0)));
-        s.finish().unwrap()
+    fn divider_scene(hostile: bool) -> SceneVersion {
+        let spec: [(NodeId, NodeId); 7] = [(1, NO_NODE), (2, 1), (3, 2), (4, 2), (5, 2), (6, 5), (7, 5)];
+        let patches = spec.iter().map(|&(id, parent)| {
+            let mut n = WireNode::new(id, parent);
+            match id {
+                1 | 2 => (n.width, n.height) = (Len::px(800.0), Len::px(600.0)),
+                3 => (n.width, n.flex_shrink) = (Len::px(300.0), 0.0),
+                4 => (n.width, n.flex_shrink) = (Len::px(8.0), 0.0),
+                5 => (n.flex_grow, n.flex_basis) = (1.0, Len::px(0.0)),
+                _ => (n.width, n.height) = (Len::px(50.0), Len::px(50.0)),
+            }
+            if hostile {
+                match id {
+                    3 => n.width = Len::px(f32::NAN),
+                    4 => n.height = Len::percent(1.0e30),
+                    5 => (n.flex_grow, n.padding) = (-5.0, [f32::INFINITY; 4]),
+                    _ => {}
+                }
+            }
+            Patch::Insert { node: n, before: None, text: None }
+        }).collect();
+        SceneVersion::default().apply(&Commit { seq: 1, ack_seq: 0, patches }).unwrap()
     }
 
     #[test]
     fn full_layout_of_the_divider_scene() {
-        let snap = divider_scene();
-        let idx = SceneIndex::build(&snap).unwrap();
-        let s = full_layout(&snap, &idx, &Overrides::new(), (800.0, 600.0)).unwrap();
-        let r = |id: u32| s.rects[idx.index_of[&id]];
+        let scene = divider_scene(false);
+        let flat = scene.flatten();
+        let s = full_layout_text(&flat, (800.0, 600.0), &[]).unwrap();
+        let r = |id: NodeId| s.rects[flat.nodes.iter().position(|n| n.id == id).unwrap()];
         assert_eq!((r(3).x, r(3).w, r(3).h), (0.0, 300.0, 600.0));
         assert_eq!((r(4).x, r(4).w), (300.0, 8.0));
         close(r(5).x, 308.0);
@@ -166,13 +152,8 @@ mod tests {
 
     #[test]
     fn layout_survives_hostile_values() {
-        let mut snap = divider_scene();
-        snap.nodes[2].width = Len::px(f32::NAN);
-        snap.nodes[3].height = Len::percent(1.0e30);
-        snap.nodes[4].flex_grow = -5.0;
-        snap.nodes[4].padding = [f32::INFINITY; 4];
-        let idx = SceneIndex::build(&snap).unwrap();
-        let s = full_layout(&snap, &idx, &Overrides::new(), (800.0, 600.0)).unwrap();
+        let scene = divider_scene(true);
+        let s = full_layout_text(&scene.flatten(), (800.0, 600.0), &[]).unwrap();
         assert!(s.rects.iter().all(|r| r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite()));
     }
 }

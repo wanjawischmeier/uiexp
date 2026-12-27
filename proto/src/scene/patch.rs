@@ -1,7 +1,16 @@
 use crate::program::NodeId;
-use super::{WireNode, WireText, WireVar};
+use super::{WireNode, WireText};
+use bytemuck::{Pod, Zeroable};
 
-/// In-process patch representation. The commit-ring encoding comes later.
+/// A renderd-visible state variable with the app's value.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct WireVar {
+    pub id: u32,
+    pub value: f32,
+}
+
+/// One change to the retained scene. See `codec.rs` for the wire encoding.
 #[derive(Clone, Copy, Debug)]
 pub enum Patch {
     Insert { node: WireNode, before: Option<NodeId>, text: Option<WireText> },

@@ -18,8 +18,9 @@
 use ab_glyph::{point, Font, FontRef, GlyphId, PxScale};
 use bytemuck::{Pod, Zeroable};
 use log::{info, warn};
-use proto::scene::{SceneIndex, SceneSnapshot, WireText, MAX_TEXTS, MAX_TEXT_BYTES, TEXT_ALIGN_MASK, TEXT_ALIGN_SHIFT, TEXT_WRAP};
-use proto::Rect;
+use proto::scene::{WireText, MAX_TEXTS, MAX_TEXT_BYTES, TEXT_ALIGN_MASK, TEXT_ALIGN_SHIFT, TEXT_WRAP};
+use crate::gfx::Rect;
+use crate::scene::FlatScene;
 use std::{collections::HashMap, ops::Range, sync::Arc};
 use unicode_bidi::BidiInfo;
 

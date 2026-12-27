@@ -162,24 +162,22 @@ impl TextEngine {
         self.atlas.clone()
     }
 
-    /// Shape every text node; result is parallel to the snapshot's nodes. `scale` is the
+    /// Shape every text node; result is parallel to the flattened nodes. `scale` is the
     /// window scale factor: glyphs are rasterized at `size * scale`. A scale change or a
     /// full atlas clears the atlas (and the shape cache); a full atlas reshapes once more.
-    pub fn shape_scene(&mut self, snap: &SceneSnapshot, idx: &SceneIndex, scale: f32) -> Vec<Option<Arc<Shaped>>> {
+    pub fn shape_scene(&mut self, scene: &FlatScene, scale: f32) -> Vec<Option<Arc<Shaped>>> {
         let scale = if scale.is_finite() { scale.clamp(0.5, 4.0) } else { 1.0 };
         if (scale - self.scale).abs() > 1e-3 {
             self.scale = scale;
             self.reset_atlas();
         }
-        let texts = snap.texts();
         for attempt in 0..2 {
             self.full = false;
             self.touched = false;
             let mut next: HashMap<ShapeKey, Arc<Shaped>> = HashMap::new();
-            let mut out: Vec<Option<Arc<Shaped>>> = vec![None; idx.n];
-            for (i, ti) in idx.text_of.iter().enumerate() {
-                let Some(ti) = ti else { continue };
-                let wt = &texts[*ti];
+            let mut out: Vec<Option<Arc<Shaped>>> = vec![None; scene.nodes.len()];
+            for (i, wt) in scene.texts.iter().enumerate() {
+                let Some(wt) = *wt else { continue };
                 let key = ShapeKey::of(wt);
                 let hit = self.shapes.get(&key).cloned();
                 let sh = match hit {

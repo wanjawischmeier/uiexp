@@ -1,8 +1,8 @@
 use crate::{gfx, ipc, worker};
-use gfx::Gfx;
+use gfx::{Gfx, Rect};
 use ipc::IpcEvent;
 use log::{debug, info, warn};
-use proto::{Rect, Shm};
+use proto::Shm;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},

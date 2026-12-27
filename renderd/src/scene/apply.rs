@@ -190,3 +190,53 @@ mod tests {
         ])).is_err());
     }
 }
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+    use proto::scene::{WireNode, WireText};
+
+    fn insert(id: NodeId, parent: NodeId) -> Patch {
+        Patch::Insert { node: WireNode::new(id, parent), before: None, text: None }
+    }
+
+    fn text_node(id: NodeId, parent: NodeId, text: Option<WireText>) -> Patch {
+        let mut node = WireNode::new(id, parent);
+        node.kind = NODE_KIND_TEXT;
+        Patch::Insert { node, before: None, text }
+    }
+
+    fn reject(patches: Vec<Patch>) -> Option<ApplyError> {
+        SceneVersion::default().apply(&Commit { seq: 1, ack_seq: 0, patches }).err()
+    }
+
+    #[test]
+    fn rejects_bad_trees() {
+        let root = insert(1, NO_NODE);
+        assert_eq!(reject(vec![root, root]), Some(ApplyError::Duplicate(1)));
+        assert_eq!(reject(vec![root, insert(2, 9)]), Some(ApplyError::Missing(9)));
+        assert_eq!(reject(vec![root, insert(2, NO_NODE)]), Some(ApplyError::Structure));
+        assert_eq!(reject(vec![insert(2, 2)]), Some(ApplyError::Missing(2)));
+        assert_eq!(reject(vec![insert(NO_NODE, NO_NODE)]), Some(ApplyError::Duplicate(NO_NODE)));
+        let mut odd = WireNode::new(1, NO_NODE);
+        odd.kind = 7;
+        assert_eq!(reject(vec![Patch::Insert { node: odd, before: None, text: None }]), Some(ApplyError::Text(1)));
+
+        let mut chain = vec![root];
+        chain.extend((2..=MAX_DEPTH as NodeId + 2).map(|id| insert(id, id - 1)));
+        assert_eq!(reject(chain), Some(ApplyError::Structure));
+    }
+
+    #[test]
+    fn rejects_bad_text() {
+        let root = insert(1, NO_NODE);
+        let text = WireText::new(2, "hi", 14.0).0;
+        assert_eq!(reject(vec![root, text_node(2, 1, Some(text))]), None);
+        assert_eq!(reject(vec![root, text_node(2, 1, None)]), Some(ApplyError::Text(2)));
+        assert_eq!(reject(vec![root, text_node(2, 1, Some(WireText::new(9, "hi", 14.0).0))]), Some(ApplyError::Text(2)));
+        let mut bad = text;
+        bad.bytes[0] = 0xFF;
+        assert_eq!(reject(vec![root, text_node(2, 1, Some(bad))]), Some(ApplyError::Text(2)));
+        assert_eq!(reject(vec![root, text_node(2, 1, Some(text)), insert(3, 2)]), Some(ApplyError::Structure));
+    }
+}
