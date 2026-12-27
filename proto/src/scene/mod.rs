@@ -4,6 +4,7 @@
 
 mod behavior;
 mod binding;
+mod codec;
 mod index;
 mod node;
 mod patch;
@@ -18,6 +19,7 @@ pub use crate::caps::{
 pub use crate::shm::SnapMeta;
 pub use behavior::*;
 pub use binding::*;
+pub use codec::{decode_commit, encode_commit, CodecError};
 pub use index::*;
 pub use node::*;
 pub use patch::*;

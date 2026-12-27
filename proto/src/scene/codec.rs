@@ -1,0 +1,144 @@
+use super::{Commit, Patch, WireNode, WireText, WireVar};
+use crate::{caps::{COMMIT_SLOT_BYTES, MAX_PATCHES}, program::NodeId};
+use bytemuck::Pod;
+
+const FORMAT: u32 = 1;
+const _: () = assert!(cfg!(target_endian = "little"));
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CodecError {
+    TooLarge,
+    TooManyPatches,
+    Truncated,
+    Format,
+    Tag,
+    TrailingBytes,
+}
+
+fn put<T: Pod>(out: &mut Vec<u8>, value: &T) {
+    out.extend_from_slice(bytemuck::bytes_of(value));
+}
+
+fn optional<T>(out: &mut Vec<u8>, value: Option<T>, f: impl FnOnce(&mut Vec<u8>, T)) {
+    match value {
+        Some(v) => { out.push(1); f(out, v); }
+        None => out.push(0),
+    }
+}
+
+/// Encode one complete batch. On error the output is cleared.
+pub fn encode_commit(commit: &Commit, out: &mut Vec<u8>) -> Result<(), CodecError> {
+    out.clear();
+    if commit.patches.len() > MAX_PATCHES { return Err(CodecError::TooManyPatches); }
+    put(out, &FORMAT);
+    put(out, &commit.seq);
+    put(out, &commit.ack_seq);
+    put(out, &(commit.patches.len() as u32));
+    for patch in &commit.patches {
+        match *patch {
+            Patch::Insert { node, before, text } => {
+                out.push(0);
+                put(out, &node);
+                optional(out, before, |o, n| put(o, &n));
+                optional(out, text, |o, t| put(o, &t));
+            }
+            Patch::Remove { node } => { out.push(1); put(out, &node); }
+            Patch::Move { node, parent, before } => {
+                out.push(2);
+                put(out, &node);
+                put(out, &parent);
+                optional(out, before, |o, n| put(o, &n));
+            }
+            Patch::SetNode { node } => { out.push(3); put(out, &node); }
+            Patch::SetText { node, text } => {
+                out.push(4);
+                put(out, &node);
+                optional(out, text, |o, t| put(o, &t));
+            }
+            Patch::SetVar(var) => { out.push(5); put(out, &var); }
+        }
+        if out.len() > COMMIT_SLOT_BYTES {
+            out.clear();
+            return Err(CodecError::TooLarge);
+        }
+    }
+    Ok(())
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn take<T: Pod>(&mut self) -> Result<T, CodecError> {
+        let n = std::mem::size_of::<T>();
+        let (value, rest) = self.0.split_at_checked(n).ok_or(CodecError::Truncated)?;
+        self.0 = rest;
+        Ok(bytemuck::pod_read_unaligned(value))
+    }
+
+    fn optional<T: Pod>(&mut self) -> Result<Option<T>, CodecError> {
+        match self.take::<u8>()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.take()?)),
+            _ => Err(CodecError::Tag),
+        }
+    }
+}
+
+/// Decode the batch representation. Scene semantics are checked when applying it.
+pub fn decode_commit(bytes: &[u8]) -> Result<Commit, CodecError> {
+    if bytes.len() > COMMIT_SLOT_BYTES { return Err(CodecError::TooLarge); }
+    let mut r = Reader(bytes);
+    if r.take::<u32>()? != FORMAT { return Err(CodecError::Format); }
+    let seq = r.take()?;
+    let ack_seq = r.take()?;
+    let count = r.take::<u32>()? as usize;
+    if count > MAX_PATCHES { return Err(CodecError::TooManyPatches); }
+    let mut patches = Vec::with_capacity(count);
+    for _ in 0..count {
+        patches.push(match r.take::<u8>()? {
+            0 => Patch::Insert { node: r.take::<WireNode>()?, before: r.optional::<NodeId>()?, text: r.optional::<WireText>()? },
+            1 => Patch::Remove { node: r.take()? },
+            2 => Patch::Move { node: r.take()?, parent: r.take()?, before: r.optional()? },
+            3 => Patch::SetNode { node: r.take()? },
+            4 => Patch::SetText { node: r.take()?, text: r.optional()? },
+            5 => Patch::SetVar(r.take::<WireVar>()?),
+            _ => return Err(CodecError::Tag),
+        });
+    }
+    if !r.0.is_empty() { return Err(CodecError::TrailingBytes); }
+    Ok(Commit { seq, ack_seq, patches })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::program::NO_NODE;
+
+    #[test]
+    fn round_trip_and_truncation() {
+        let node = WireNode::new(1, NO_NODE);
+        let commit = Commit {
+            seq: 12, ack_seq: 4,
+            patches: vec![
+                Patch::Insert { node, before: None, text: None },
+                Patch::SetNode { node },
+                Patch::Move { node: 2, parent: 1, before: Some(3) },
+                Patch::SetText { node: 2, text: Some(WireText::new(2, "hello", 14.0).0) },
+                Patch::SetVar(WireVar { id: 8, value: 2.5 }),
+                Patch::Remove { node: 2 },
+            ],
+        };
+        let mut bytes = Vec::new();
+        encode_commit(&commit, &mut bytes).unwrap();
+        let decoded = decode_commit(&bytes).unwrap();
+        assert_eq!((decoded.seq, decoded.ack_seq, decoded.patches.len()), (12, 4, 6));
+        let mut again = Vec::new();
+        encode_commit(&decoded, &mut again).unwrap();
+        assert_eq!(bytes, again);
+        for n in 0..bytes.len() {
+            assert!(decode_commit(&bytes[..n]).is_err());
+        }
+        bytes.push(0);
+        assert!(matches!(decode_commit(&bytes), Err(CodecError::TrailingBytes)));
+    }
+}
