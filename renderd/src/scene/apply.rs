@@ -1,0 +1,192 @@
+use super::store::Entry;
+use super::{Handle, SceneVersion};
+use proto::{caps::{MAX_DEPTH, MAX_NODES, MAX_PATCHES, MAX_TEXTS, MAX_VARS}, program::{NodeId, NO_NODE},
+    scene::{Commit, Patch, NODE_KIND_BOX, NODE_KIND_TEXT}};
+use std::sync::Arc;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ApplyError {
+    Sequence,
+    Capacity,
+    Missing(NodeId),
+    Duplicate(NodeId),
+    Structure,
+    Text(NodeId),
+    GenerationExhausted,
+}
+
+impl SceneVersion {
+    /// Apply to a private candidate. The original remains unchanged on failure.
+    pub fn apply(&self, commit: &Commit) -> Result<Self, ApplyError> {
+        if commit.seq <= self.seq || commit.ack_seq < self.ack_seq {
+            return Err(ApplyError::Sequence);
+        }
+        if commit.patches.len() > MAX_PATCHES { return Err(ApplyError::Capacity); }
+        let mut next = self.clone();
+        for patch in &commit.patches {
+            match *patch {
+                Patch::Insert { node, before, text } => {
+                    if node.id == NO_NODE || next.entry(node.id).is_some() {
+                        return Err(ApplyError::Duplicate(node.id));
+                    }
+                    if next.index.len() >= MAX_NODES { return Err(ApplyError::Capacity); }
+                    next.check_parent(node.parent, before)?;
+                    if node.parent == NO_NODE && (!next.index.is_empty() || before.is_some()) {
+                        return Err(ApplyError::Structure);
+                    }
+                    next.generation = next.generation.checked_add(1).ok_or(ApplyError::GenerationExhausted)?;
+                    next.allocate(Entry {
+                        handle: Handle { id: node.id, generation: next.generation },
+                        node, text, children: Arc::new(Vec::new()),
+                    });
+                    next.attach(node.id, node.parent, before)?;
+                }
+                Patch::Remove { node } => {
+                    let parent = next.entry(node).ok_or(ApplyError::Missing(node))?.node.parent;
+                    next.detach(node, parent)?;
+                    let mut pending = vec![node];
+                    while let Some(id) = pending.pop() {
+                        let entry = next.entry(id).ok_or(ApplyError::Missing(id))?;
+                        pending.extend(entry.children.iter().copied());
+                        next.remove_slot(id);
+                    }
+                }
+                Patch::Move { node, parent, before } => {
+                    let old_parent = next.entry(node).ok_or(ApplyError::Missing(node))?.node.parent;
+                    if old_parent == NO_NODE || parent == NO_NODE || before == Some(node) {
+                        return Err(ApplyError::Structure);
+                    }
+                    next.check_parent(parent, before)?;
+                    let mut ancestor = parent;
+                    for _ in 0..=MAX_DEPTH {
+                        if ancestor == node { return Err(ApplyError::Structure); }
+                        if ancestor == NO_NODE { break; }
+                        ancestor = next.entry(ancestor).ok_or(ApplyError::Missing(ancestor))?.node.parent;
+                    }
+                    if ancestor != NO_NODE { return Err(ApplyError::Structure); }
+                    next.detach(node, old_parent)?;
+                    next.entry_mut(node).ok_or(ApplyError::Missing(node))?.node.parent = parent;
+                    next.attach(node, parent, before)?;
+                }
+                Patch::SetNode { node } => {
+                    let entry = next.entry_mut(node.id).ok_or(ApplyError::Missing(node.id))?;
+                    if entry.node.parent != node.parent { return Err(ApplyError::Structure); }
+                    entry.node = node;
+                }
+                Patch::SetText { node, text } => {
+                    next.entry_mut(node).ok_or(ApplyError::Missing(node))?.text = text;
+                }
+                Patch::SetVar(var) => {
+                    if !next.vars.contains_key(&var.id) && next.vars.len() >= MAX_VARS {
+                        return Err(ApplyError::Capacity);
+                    }
+                    Arc::make_mut(&mut next.vars).insert(var.id, var);
+                }
+            }
+        }
+        let mut texts = 0;
+        for &id in next.index.keys() {
+            let entry = next.entry(id).ok_or(ApplyError::Missing(id))?;
+            match (entry.node.kind, entry.text) {
+                (NODE_KIND_BOX, None) => {}
+                (NODE_KIND_TEXT, Some(t)) if t.node == id && entry.children.is_empty()
+                    && (t.len as usize) <= t.bytes.len()
+                    && std::str::from_utf8(&t.bytes[..t.len as usize]).is_ok() => { texts += 1; }
+                _ => return Err(ApplyError::Text(id)),
+            }
+            let mut cur = id;
+            let mut depth = 0;
+            while cur != NO_NODE {
+                if depth > MAX_DEPTH { return Err(ApplyError::Structure); }
+                cur = next.entry(cur).ok_or(ApplyError::Missing(cur))?.node.parent;
+                depth += 1;
+            }
+        }
+        if texts > MAX_TEXTS { return Err(ApplyError::Capacity); }
+        next.seq = commit.seq;
+        next.ack_seq = commit.ack_seq;
+        Ok(next)
+    }
+
+    fn check_parent(&self, parent: NodeId, before: Option<NodeId>) -> Result<(), ApplyError> {
+        if parent == NO_NODE {
+            return if before.is_none() { Ok(()) } else { Err(ApplyError::Structure) };
+        }
+        let p = self.entry(parent).ok_or(ApplyError::Missing(parent))?;
+        if p.node.kind != NODE_KIND_BOX || before.is_some_and(|id| !p.children.contains(&id)) {
+            return Err(ApplyError::Structure);
+        }
+        Ok(())
+    }
+
+    fn attach(&mut self, node: NodeId, parent: NodeId, before: Option<NodeId>) -> Result<(), ApplyError> {
+        if parent == NO_NODE { return Ok(()); }
+        let p = self.entry_mut(parent).ok_or(ApplyError::Missing(parent))?;
+        let children = Arc::make_mut(&mut p.children);
+        let pos = match before {
+            Some(id) => children.iter().position(|&n| n == id).ok_or(ApplyError::Structure)?,
+            None => children.len(),
+        };
+        children.insert(pos, node);
+        Ok(())
+    }
+
+    fn detach(&mut self, node: NodeId, parent: NodeId) -> Result<(), ApplyError> {
+        if parent == NO_NODE { return Ok(()); }
+        let p = self.entry_mut(parent).ok_or(ApplyError::Missing(parent))?;
+        let children = Arc::make_mut(&mut p.children);
+        let pos = children.iter().position(|&n| n == node).ok_or(ApplyError::Structure)?;
+        children.remove(pos);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proto::scene::WireNode;
+
+    fn commit(seq: u64, patches: Vec<Patch>) -> Commit {
+        Commit { seq, ack_seq: 0, patches }
+    }
+
+    #[test]
+    fn edits_share_old_versions_and_fail_atomically() {
+        let empty = SceneVersion::default();
+        let root = WireNode::new(1, NO_NODE);
+        let child = WireNode::new(2, 1);
+        let first = empty.apply(&commit(1, vec![
+            Patch::Insert { node: root, before: None, text: None },
+            Patch::Insert { node: child, before: None, text: None },
+        ])).unwrap();
+        assert_eq!(first.children(1), Some([2].as_slice()));
+        assert!(first.apply(&commit(2, vec![
+            Patch::Remove { node: 2 },
+            Patch::Remove { node: 99 },
+        ])).is_err());
+        assert!(first.node(2).is_some());
+        let old_handle = first.handle(2).unwrap();
+        let second = first.apply(&commit(2, vec![
+            Patch::Remove { node: 2 },
+            Patch::Insert { node: child, before: None, text: None },
+        ])).unwrap();
+        assert!(second.resolve(old_handle).is_none());
+        assert!(first.resolve(old_handle).is_some());
+    }
+
+    #[test]
+    fn move_reorders_siblings_and_rejects_cycles() {
+        let scene = SceneVersion::default().apply(&commit(1, vec![
+            Patch::Insert { node: WireNode::new(1, NO_NODE), before: None, text: None },
+            Patch::Insert { node: WireNode::new(2, 1), before: None, text: None },
+            Patch::Insert { node: WireNode::new(3, 1), before: None, text: None },
+        ])).unwrap();
+        let reordered = scene.apply(&commit(2, vec![
+            Patch::Move { node: 3, parent: 1, before: Some(2) },
+        ])).unwrap();
+        assert_eq!(reordered.children(1), Some([3, 2].as_slice()));
+        assert!(reordered.apply(&commit(3, vec![
+            Patch::Move { node: 2, parent: 2, before: None },
+        ])).is_err());
+    }
+}

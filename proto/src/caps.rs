@@ -13,6 +13,9 @@ pub const MAX_OUTPUTS: usize = 8;
 
 // scene
 pub const MAX_NODES: usize = 1024;
+pub const MAX_PATCHES: usize = 2048;
+pub const COMMIT_RING_SLOTS: usize = 8;
+pub const COMMIT_SLOT_BYTES: usize = 512 * 1024;
 pub const MAX_BEHAVIORS: usize = 8;
 pub const MAX_CUTS: usize = 16;
 pub const MAX_DEPTH: usize = 64;

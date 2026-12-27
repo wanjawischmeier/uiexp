@@ -18,14 +18,14 @@ pub mod shm;
 pub mod socket;
 
 pub const MAGIC: u32 = 0x5244_3031; // "RD01"
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 pub use caps::{EVENT_CAPACITY, MAX_RECTS};
 pub(crate) use caps::MAX_READ_TRIES;
 pub use clock::now_ns;
 pub use event::{BehaviorEnded, EndedValue};
 pub use shm::{
-    CommitInfo, Header, ReadOutcome, Rect, Scene, Shm, EVENT_OFFSET, HEADER_SIZE, REGION_SIZE,
+    CommitConsumer, CommitInfo, CommitProducer, Header, ReadOutcome, Rect, RingError, Scene, Shm, COMMIT_OFFSET, EVENT_OFFSET, HEADER_SIZE, REGION_SIZE,
     SNAP_OFFSET,
 };
 pub use socket::{peer_cred, recv_fd, recv_hello, send_fd, send_hello, socket_path, Hello};

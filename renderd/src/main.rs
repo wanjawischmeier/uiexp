@@ -4,6 +4,7 @@ mod gfx;
 mod ipc;
 mod layout;
 mod platform;
+mod scene;
 mod text;
 mod worker;
 

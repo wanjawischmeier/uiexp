@@ -6,6 +6,7 @@ mod behavior;
 mod binding;
 mod index;
 mod node;
+mod patch;
 mod scope; // temporary: goes away with the island
 mod text;
 mod validate;
@@ -19,6 +20,7 @@ pub use behavior::*;
 pub use binding::*;
 pub use index::*;
 pub use node::*;
+pub use patch::*;
 pub use scope::{resolve_scope, Cut, Demotion, Scope, ScopeReject};
 pub use text::*;
 pub use validate::*;

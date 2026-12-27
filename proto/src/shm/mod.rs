@@ -2,10 +2,12 @@
 
 mod header;
 mod legacy;
+mod ring;
 mod slot;
 
 pub use header::Header;
 pub use legacy::{CommitInfo, Rect, Scene};
+pub use ring::{CommitConsumer, CommitProducer, RingError};
 pub use slot::{ReadOutcome, SnapMeta};
 
 use crate::{event::BehaviorEnded, scene::SceneSnapshot, EVENT_CAPACITY, MAGIC, MAX_RECTS, VERSION};
@@ -24,7 +26,8 @@ use std::{
 pub const HEADER_SIZE: usize = size_of::<Header>();
 pub const SNAP_OFFSET: usize = HEADER_SIZE + MAX_RECTS * size_of::<Rect>();
 pub const EVENT_OFFSET: usize = SNAP_OFFSET + size_of::<SceneSnapshot>();
-pub const REGION_SIZE: usize = EVENT_OFFSET + EVENT_CAPACITY * size_of::<BehaviorEnded>();
+pub const COMMIT_OFFSET: usize = (EVENT_OFFSET + EVENT_CAPACITY * size_of::<BehaviorEnded>() + 63) & !63;
+pub const REGION_SIZE: usize = COMMIT_OFFSET + ring::RING_BYTES;
 
 pub struct Shm {
     _map: MmapMut,
@@ -56,6 +59,8 @@ impl Shm {
         let mut map = unsafe { MmapOptions::new().len(REGION_SIZE).map_mut(&file)? };
         let base = map.as_mut_ptr();
         unsafe { ptr::write(base as *mut Header, Header::new()) };
+        // A newly created memfd is zero-filled, including the ring payload.
+        unsafe { ring::initialize(base.add(COMMIT_OFFSET)) };
         debug!("shm created: {} bytes at {:p}, sealed against shrink/grow", REGION_SIZE, base);
         Ok((Shm { _map: map, base }, fd))
     }
