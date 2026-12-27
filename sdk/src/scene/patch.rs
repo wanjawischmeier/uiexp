@@ -1,0 +1,82 @@
+use super::NodeSpec;
+use crate::SdkError;
+use proto::program::NodeId;
+use proto::scene::{Patch, WireVar};
+
+/// Changes to the retained scene, sent as one atomic commit by `Client::commit`.
+#[derive(Default)]
+pub struct Patches {
+    list: Vec<Patch>,
+    err: Option<SdkError>,
+}
+
+impl Patches {
+    pub fn new() -> Patches {
+        Patches::default()
+    }
+
+    /// Append `spec` as the last child of its parent.
+    pub fn insert(&mut self, spec: NodeSpec) -> &mut Self {
+        self.insert_at(spec, None)
+    }
+
+    pub fn insert_before(&mut self, spec: NodeSpec, before: NodeId) -> &mut Self {
+        self.insert_at(spec, Some(before))
+    }
+
+    /// Replace all properties (and the text, for text nodes) of an existing node.
+    /// The parent must be unchanged; use `move_to` to reparent.
+    pub fn update(&mut self, spec: NodeSpec) -> &mut Self {
+        self.check(&spec);
+        self.list.push(Patch::SetNode { node: spec.0 });
+        if spec.1.is_some() {
+            self.list.push(Patch::SetText { node: spec.0.id, text: spec.1 });
+        }
+        self
+    }
+
+    /// Remove a node and its subtree.
+    pub fn remove(&mut self, node: NodeId) -> &mut Self {
+        self.list.push(Patch::Remove { node });
+        self
+    }
+
+    /// Move a node in front of `before`, or to the end of `parent`.
+    pub fn move_to(&mut self, node: NodeId, parent: NodeId, before: Option<NodeId>) -> &mut Self {
+        self.list.push(Patch::Move { node, parent, before });
+        self
+    }
+
+    pub fn var(&mut self, id: u32, value: f32) -> &mut Self {
+        self.list.push(Patch::SetVar(WireVar { id, value }));
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    pub(crate) fn error(&self) -> Option<SdkError> {
+        self.err
+    }
+
+    pub(crate) fn take(&mut self) -> Vec<Patch> {
+        std::mem::take(&mut self.list)
+    }
+
+    pub(crate) fn restore(&mut self, list: Vec<Patch>) {
+        self.list = list;
+    }
+
+    fn insert_at(&mut self, spec: NodeSpec, before: Option<NodeId>) -> &mut Self {
+        self.check(&spec);
+        self.list.push(Patch::Insert { node: spec.0, before, text: spec.1 });
+        self
+    }
+
+    fn check(&mut self, spec: &NodeSpec) {
+        if spec.2 {
+            self.err.get_or_insert(SdkError::TextTooLong(spec.0.id));
+        }
+    }
+}

@@ -1,6 +1,6 @@
 name: uiexp
 version: "0.1"
-summary: Renderd graphical app with demo2 backend
+summary: Renderd graphical app with demo3 backend
 description: |
   A graphical Wayland application and its backend service.
 base: core24
@@ -21,8 +21,8 @@ apps:
       - gpu-2404
       - network-bind
 
-  demo2:
-    command: bin/demo2
+  demo3:
+    command: bin/demo3
     daemon: simple
     restart-condition: always
 
@@ -45,5 +45,5 @@ parts:
     source: .
     rust-path:
       - renderd
-      - demo2
+      - demo3
     rust-channel: stable

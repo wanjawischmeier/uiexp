@@ -1,8 +1,10 @@
 mod builder;
 mod node_spec;
+mod patch;
 
 pub use builder::SceneBuilder;
 pub use node_spec::{AlignItems, Justify, NodeSpec};
+pub use patch::Patches;
 use proto::scene::{BIND_BORDER, BIND_BORDER_WIDTH, BIND_FILL, BIND_RADIUS};
 
 #[derive(Clone, Copy, Debug)]

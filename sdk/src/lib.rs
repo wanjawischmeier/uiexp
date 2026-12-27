@@ -5,10 +5,12 @@
 //! The resulting flat program is what gets shipped to the daemon and evaluated every frame.
 
 mod behavior;
+mod client;
 mod record;
 mod scene;
 
 pub use behavior::*;
+pub use client::{Client, ClientError};
 pub use record::{Gesture, Sym};
 pub use scene::*;
 pub use proto::program::{NodeId, Prop, Reject, RectField, NO_NODE};

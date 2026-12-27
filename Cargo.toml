@@ -1,4 +1,4 @@
 [workspace]
 resolver = "2"
-members = ["proto", "sdk", "renderd"]
+members = ["proto", "sdk", "renderd", "demo3"]
 exclude = ["app", "demo2"]
