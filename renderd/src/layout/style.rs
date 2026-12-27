@@ -194,3 +194,31 @@ pub(super) fn base_style(nd: &WireNode, ov: &Overrides) -> Style {
     s
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sdk::{Bind, Cmp, Len, NodeSpec, SceneBuilder, NO_NODE};
+
+    #[test]
+    fn bound_fill_follows_the_variable() {
+        let (red, blue) = ([1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]);
+        let mut s = SceneBuilder::new();
+        s.node(NodeSpec::new(1, NO_NODE).size(Len::px(100.0), Len::px(100.0)))
+            .node(NodeSpec::new(2, 1).size(Len::px(50.0), Len::px(50.0)).color([0.0; 4]))
+            .var(9, 0.0)
+            .bind(2, Bind::Fill, 9, Cmp::Eq, 1.0, red, blue);
+        let snap = s.finish().unwrap();
+        let idx = SceneIndex::build(&snap).unwrap();
+        let hidden = [false; 2];
+        let i = idx.index_of[&2];
+
+        let mut draw = vec![proto::Rect::default(); idx.n];
+        apply_bindings(&snap, &idx, &Overrides::new(), &hidden, &mut draw);
+        assert_eq!(draw[i].color, blue);
+
+        let mut ov = Overrides::new();
+        ov.insert((9, Prop::Var as u8), 1.0);
+        apply_bindings(&snap, &idx, &ov, &hidden, &mut draw);
+        assert_eq!(draw[i].color, red);
+    }
+}

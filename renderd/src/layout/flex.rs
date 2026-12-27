@@ -35,6 +35,7 @@ pub struct Solved {
     pub texts: Vec<Option<Arc<Shaped>>>,
 }
 
+#[allow(dead_code)] // the message is read through Debug
 #[derive(Debug)]
 pub enum LayoutError {
     Taffy(String),
@@ -69,6 +70,7 @@ fn definite(w: f32, h: f32) -> Size<AvailableSpace> {
 // Full layout (worker)
 // ---------------------------------------------------------------------------------------
 
+#[cfg(test)]
 /// Lay out the whole snapshot. The root fills `root_size` unless it declares a size.
 pub fn full_layout(
     snap: &SceneSnapshot,
@@ -128,206 +130,49 @@ pub fn full_layout_text(
     Ok(out)
 }
 
-// ---------------------------------------------------------------------------------------
-// Island (gesture relayout)
-// ---------------------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sdk::{Len, NodeSpec, SceneBuilder, NO_NODE};
 
-/// Style of an island node.
-/// - fixed: size frozen at the last-solved value, no grow or shrink.
-/// - frozen (interior only): the box keeps its own style and still flexes. Its content is no
-///   longer in the tree, so an axis that would be sized from content (auto size, auto basis,
-///   no grow, and it is the parent's main axis) is pinned to the last-solved size instead of
-///   collapsing to 0. The parent's cross axis stretches, so it needs no pin.
-/// - island root: keeps its last-solved size unless a program writes it, so while a lease is
-///   active nothing inside can push siblings or ancestors around.
-fn island_style(
-    nd: &WireNode,
-    frozen: bool,
-    fixed: bool,
-    is_root: bool,
-    solved: LRect,
-    parent_column: Option<bool>,
-    ov: &Overrides,
-) -> Style {
-    let mut s = base_style(nd, ov);
-    if fixed {
-        s.size = Size { width: Dimension::length(sane(solved.w)), height: Dimension::length(sane(solved.h)) };
-        s.flex_basis = Dimension::auto();
-        s.flex_grow = 0.0;
-        s.flex_shrink = 0.0;
-    } else if is_root {
-        if ovr(ov, nd.id, Prop::Width).is_none() {
-            s.size.width = Dimension::length(sane(solved.w));
-        }
-        if ovr(ov, nd.id, Prop::Height).is_none() {
-            s.size.height = Dimension::length(sane(solved.h));
-        }
-    } else if frozen {
-        if let Some(col) = parent_column {
-            let content_sized = nd.flex_basis.kind == 0 && sane(nd.flex_grow) == 0.0;
-            if !col && nd.width.kind == 0 && content_sized && ovr(ov, nd.id, Prop::Width).is_none() {
-                s.size.width = Dimension::length(sane(solved.w));
-            }
-            if col && nd.height.kind == 0 && content_sized && ovr(ov, nd.id, Prop::Height).is_none() {
-                s.size.height = Dimension::length(sane(solved.h));
-            }
-        }
-    }
-    s
-}
-
-pub struct Island {
-    tree: Tree,
-    tn: Vec<TNode>,       // parallel to the scope's nodes (index 0 = root)
-    wire: Vec<WireNode>,  // copies of the island's nodes
-    frozen: Vec<bool>,
-    fixed: Vec<bool>,
-    parent_col: Vec<Option<bool>>, // is the parent a column container (None for the root)
-    solved: Vec<LRect>,   // rects at lease start
-    pos_of: HashMap<NodeId, usize>,
-    base: Overrides,      // sticky overrides from earlier gestures
-    overrides: Overrides, // base + what the running program wrote
-    /// A layout-affecting property was written since the last `layout()`.
-    dirty: bool,
-    /// Current rects, relative to the parent, parallel to the scope's nodes.
-    pub rects: Vec<LRect>,
-}
-
-impl Island {
-    pub fn new(
-        snap: &SceneSnapshot,
-        idx: &SceneIndex,
-        scope: &Scope,
-        solved: &Solved,
-        base: &Overrides,
-    ) -> Result<Island, LayoutError> {
-        let nodes = snap.nodes();
-        let n = scope.nodes.len();
-        let mut island_pos = vec![usize::MAX; idx.n];
-        for (k, &i) in scope.nodes.iter().enumerate() {
-            island_pos[i] = k;
-        }
-        let parent_col: Vec<Option<bool>> = scope
-            .nodes
-            .iter()
-            .enumerate()
-            .map(|(k, &i)| if k == 0 { None } else { idx.parent[i].map(|p| nodes[p].direction == DIR_COLUMN) })
-            .collect();
-
-        let mut tree: Tree = TaffyTree::new();
-        tree.disable_rounding();
-        let mut tn: Vec<Option<TNode>> = vec![None; n];
-        for k in (0..n).rev() {
-            let i = scope.nodes[k];
-            let frozen = scope.frozen[k];
-            let style = island_style(&nodes[i], frozen, scope.fixed_size[k], k == 0, solved.rects[i], parent_col[k], base);
-            let kids: Vec<TNode> = if frozen {
-                Vec::new()
-            } else {
-                idx.children[i].iter().map(|&c| tn[island_pos[c]].expect("children are built first")).collect()
-            };
-            tn[k] = Some(match solved.texts.get(i).and_then(|t| t.clone()) {
-                Some(sh) if kids.is_empty() => tree.new_leaf_with_context(style, sh).map_err(te)?,
-                _ => tree.new_with_children(style, &kids).map_err(te)?,
-            });
-        }
-
-        let mut island = Island {
-            tree,
-            tn: tn.into_iter().map(|t| t.expect("all built")).collect(),
-            wire: scope.nodes.iter().map(|&i| nodes[i]).collect(),
-            frozen: scope.frozen.clone(),
-            fixed: scope.fixed_size.clone(),
-            parent_col,
-            solved: scope.nodes.iter().map(|&i| solved.rects[i]).collect(),
-            pos_of: scope.nodes.iter().enumerate().map(|(k, &i)| (nodes[i].id, k)).collect(),
-            base: base.clone(),
-            overrides: base.clone(),
-            dirty: false,
-            rects: vec![LRect::default(); n],
-        };
-        island.layout()?;
-        Ok(island)
+    fn close(a: f32, b: f32) {
+        assert!((a - b).abs() < 0.01, "{a} != {b}");
     }
 
-    fn restyle(&mut self, k: usize) -> Result<(), LayoutError> {
-        let style = island_style(
-            &self.wire[k],
-            self.frozen[k],
-            self.fixed[k],
-            k == 0,
-            self.solved[k],
-            self.parent_col[k],
-            &self.overrides,
-        );
-        self.tree.set_style(self.tn[k], style).map_err(te)?;
-        self.tree.mark_dirty(self.tn[k]).map_err(te)
+    // window(1) 800x600 -> row(2) -> [left(3) 300px, divider(4) 8px, right(5) fills -> cards 6, 7]
+    fn divider_scene() -> Box<SceneSnapshot> {
+        let mut s = SceneBuilder::new();
+        s.node(NodeSpec::new(1, NO_NODE).size(Len::px(800.0), Len::px(600.0)))
+            .node(NodeSpec::new(2, 1).size(Len::px(800.0), Len::px(600.0)))
+            .node(NodeSpec::new(3, 2).width(Len::px(300.0)).shrink(0.0))
+            .node(NodeSpec::new(4, 2).width(Len::px(8.0)).shrink(0.0))
+            .node(NodeSpec::new(5, 2).grow(1.0).basis(Len::px(0.0)))
+            .node(NodeSpec::new(6, 5).size(Len::px(50.0), Len::px(50.0)))
+            .node(NodeSpec::new(7, 5).size(Len::px(50.0), Len::px(50.0)));
+        s.finish().unwrap()
     }
 
-    /// Write a property. Unknown or frozen nodes are ignored (the validator already keeps
-    /// programs away from them). Only layout properties restyle the Taffy node.
-    pub fn needs_layout(&self) -> bool {
-        self.dirty
+    #[test]
+    fn full_layout_of_the_divider_scene() {
+        let snap = divider_scene();
+        let idx = SceneIndex::build(&snap).unwrap();
+        let s = full_layout(&snap, &idx, &Overrides::new(), (800.0, 600.0)).unwrap();
+        let r = |id: u32| s.rects[idx.index_of[&id]];
+        assert_eq!((r(3).x, r(3).w, r(3).h), (0.0, 300.0, 600.0));
+        assert_eq!((r(4).x, r(4).w), (300.0, 8.0));
+        close(r(5).x, 308.0);
+        close(r(5).w, 492.0);
     }
 
-    pub fn set(&mut self, id: NodeId, prop: Prop, value: f32) -> Result<(), LayoutError> {
-        let Some(&k) = self.pos_of.get(&id) else { return Ok(()) };
-        if self.fixed[k] {
-            return Ok(());
-        }
-        self.overrides.insert((id, prop as u8), if value.is_finite() { value } else { 0.0 });
-        if prop.affects_layout() {
-            self.dirty = true;
-            self.restyle(k)
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Visual state of an island node (base overrides plus what the program wrote).
-    pub fn look(&self, id: NodeId) -> Option<Look> {
-        self.pos_of.get(&id).map(|&k| look(&self.wire[k], &self.overrides))
-    }
-
-    /// Drop everything the program wrote, back to the sticky base overrides.
-    pub fn reset(&mut self) -> Result<(), LayoutError> {
-        self.overrides = self.base.clone();
-        for k in 0..self.tn.len() {
-            self.restyle(k)?;
-        }
-        self.layout()
-    }
-
-    pub fn layout(&mut self) -> Result<(), LayoutError> {
-        let root = self.solved[0];
-        let id = self.wire[0].id;
-        let w = sane(ovr(&self.overrides, id, Prop::Width).unwrap_or(root.w));
-        let h = sane(ovr(&self.overrides, id, Prop::Height).unwrap_or(root.h));
-        self.tree
-            .compute_layout_with_measure(self.tn[0], definite(w, h), |inputs, _, ctx, style| {
-                taffy::compute_leaf_layout(inputs, style, |_, _| 0.0, |k, a| measure_cb(k, a, ctx))
-            })
-            .map_err(te)?;
-        for k in 0..self.tn.len() {
-            self.rects[k] = read_rect(&self.tree, self.tn[k])?;
-        }
-        // the root stays where it was inside its parent
-        self.rects[0].x = root.x;
-        self.rects[0].y = root.y;
-        self.dirty = false;
-        Ok(())
-    }
-
-    pub fn rect(&self, id: NodeId) -> Option<LRect> {
-        self.pos_of.get(&id).map(|&k| self.rects[k])
-    }
-
-    pub fn node_count(&self) -> usize {
-        self.tn.len()
-    }
-
-    /// Visibility written by the running program or left by an earlier gesture, if any.
-    pub fn visibility(&self, id: NodeId) -> Option<f32> {
-        self.overrides.get(&(id, Prop::Visibility as u8)).copied()
+    #[test]
+    fn layout_survives_hostile_values() {
+        let mut snap = divider_scene();
+        snap.nodes[2].width = Len::px(f32::NAN);
+        snap.nodes[3].height = Len::percent(1.0e30);
+        snap.nodes[4].flex_grow = -5.0;
+        snap.nodes[4].padding = [f32::INFINITY; 4];
+        let idx = SceneIndex::build(&snap).unwrap();
+        let s = full_layout(&snap, &idx, &Overrides::new(), (800.0, 600.0)).unwrap();
+        assert!(s.rects.iter().all(|r| r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite()));
     }
 }

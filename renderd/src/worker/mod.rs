@@ -1,12 +1,10 @@
 //! Latest-wins background layout. The render thread hands jobs over through a single-slot
 //! mailbox (no queue growth, never blocks) and receives complete `Displayed` bundles.
 
-use crate::layout::{abs_rect, full_layout_text, look, Overrides, Solved};
-use crate::text::{self, AtlasImage, GlyphList, TextEngine};
+use crate::layout::{abs_rect, full_layout_text, look, Overrides};
 use crate::scene::SceneVersion;
-use log::debug;
-use proto::program::Prop;
-use proto::scene::{resolve_behavior, ResolvedBehavior, SceneIndex, SceneSnapshot};
+use crate::text::{self, AtlasImage, GlyphList, TextEngine};
+use proto::scene::SceneIndex;
 use proto::Rect;
 use std::{
     sync::{mpsc::{self, Receiver}, Arc, Condvar, Mutex},
@@ -14,19 +12,12 @@ use std::{
     time::Duration,
 };
 
-/// Everything the render thread may look at, produced together from one snapshot.
+/// What the render thread uploads, produced together from one scene version.
 pub struct Displayed {
     pub version: u64,
-    pub snapshot: Box<SceneSnapshot>,
-    pub overrides: Overrides, // the overrides this layout was computed with
-    pub index: SceneIndex,
-    pub solved: Solved,
-    pub rects: Vec<Rect>,            // draw list (hidden nodes have alpha 0)
-    pub own_visible: Vec<bool>,      // node's own visibility, overrides applied
-    pub hidden: Vec<bool>,           // effective: own or any ancestor invisible
-    pub behaviors: Vec<Option<ResolvedBehavior>>, // parallel to snapshot.behaviors(); None = rejected
-    pub glyphs: GlyphList,       // glyph quads + paint-order batches of the displayed layout
-    pub atlas: Arc<AtlasImage>,  // the atlas those quads' UVs refer to
+    pub rects: Vec<Rect>,      // draw list (hidden nodes have alpha 0)
+    pub glyphs: GlyphList,     // glyph quads + paint-order batches of this layout
+    pub atlas: Arc<AtlasImage>, // the atlas those quads' UVs refer to
 }
 
 struct Job {
@@ -34,7 +25,6 @@ struct Job {
     scene: Arc<SceneVersion>,
     size: (f32, f32),
     scale: f32,
-    overrides: Overrides,
 }
 
 struct Mailbox {
@@ -49,7 +39,7 @@ pub struct LayoutWorker {
 }
 
 fn build(job: Job, engine: &mut Option<TextEngine>) -> Result<Displayed, String> {
-    let Job { version, scene, size, scale, overrides } = job;
+    let Job { version, scene, size, scale } = job;
     let snapshot = scene.to_snapshot();
     let index = SceneIndex::build(&snapshot).map_err(|e| format!("invalid scene: {e:?}"))?;
     let texts = match engine {
@@ -57,18 +47,16 @@ fn build(job: Job, engine: &mut Option<TextEngine>) -> Result<Displayed, String>
         None => vec![None; index.n],
     };
     let atlas = engine.as_ref().map_or_else(|| Arc::new(AtlasImage::empty()), |e| e.atlas());
+    // Empty until renderd-owned state variables exist.
+    let overrides = Overrides::new();
     let solved =
         full_layout_text(&snapshot, &index, &overrides, size, &texts).map_err(|e| format!("layout failed: {e:?}"))?;
 
     let nodes = snapshot.nodes();
-    let own_visible: Vec<bool> = nodes
-        .iter()
-        .map(|n| overrides.get(&(n.id, Prop::Visibility as u8)).copied().unwrap_or(n.visible as f32) > 0.0)
-        .collect();
     let mut hidden = vec![false; index.n];
     for &i in &index.preorder {
         // parents precede children in preorder
-        hidden[i] = !own_visible[i] || index.parent[i].is_some_and(|p| hidden[p]);
+        hidden[i] = nodes[i].visible == 0 || index.parent[i].is_some_and(|p| hidden[p]);
     }
 
     let mut rects = Vec::with_capacity(index.n);
@@ -94,36 +82,7 @@ fn build(job: Job, engine: &mut Option<TextEngine>) -> Result<Displayed, String>
     let mut glyphs = GlyphList::default();
     text::emit_glyphs(&solved.texts, &hidden, &rects, &mut glyphs);
 
-    let behaviors = snapshot
-        .behaviors()
-        .iter()
-        .map(|b| match resolve_behavior(b, &snapshot, &index) {
-            Ok(r) => {
-                if r.fallback_nodes > 0 {
-                    debug!("behavior {}: {} node(s) took their freeze fallback", b.id, r.fallback_nodes);
-                }
-                Some(r)
-            }
-            Err(e) => {
-                debug!("behavior {} rejected: {e:?}", b.id);
-                None
-            }
-        })
-        .collect();
-
-    Ok(Displayed {
-        version,
-        snapshot,
-        overrides,
-        index,
-        solved,
-        rects,
-        own_visible,
-        hidden,
-        behaviors,
-        glyphs,
-        atlas,
-    })
+    Ok(Displayed { version, rects, glyphs, atlas })
 }
 
 impl LayoutWorker {
@@ -160,8 +119,9 @@ impl LayoutWorker {
         Self { mailbox, rx, retired }
     }
 
-    pub fn submit_scene(&mut self, version: u64, scene: Arc<SceneVersion>, size: (f32, f32), scale: f32, ov: &Overrides) -> bool {
-        let job = Job { version, scene, size, scale, overrides: ov.clone() };
+    /// Never blocks. Returns false if the mailbox was busy; the caller retries next frame.
+    pub fn submit_scene(&mut self, version: u64, scene: Arc<SceneVersion>, size: (f32, f32), scale: f32) -> bool {
+        let job = Job { version, scene, size, scale };
         match self.mailbox.slot.try_lock() {
             Ok(mut slot) => {
                 let old = slot.replace(job);
@@ -178,7 +138,7 @@ impl LayoutWorker {
         self.rx.try_recv().ok()
     }
 
-    /// Release a displayed bundle on the layout worker.
+    /// Release an uploaded bundle on the layout worker.
     pub fn retire(&mut self, old: Displayed) {
         let _ = self.retired.send(old);
     }
