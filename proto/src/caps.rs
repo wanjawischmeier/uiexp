@@ -18,3 +18,9 @@ pub const MAX_DEPTH: usize = 64;
 pub const MAX_TEXTS: usize = 64;
 pub const MAX_TEXT_BYTES: usize = 120;
 pub const MAX_VARS: usize = 64;
+pub const MAX_REGIONS: usize = 64;
+
+// scaffold
+pub const MAX_SIZE: f32 = 1.0e6; // any length, logical px
+pub const MIN_WEIGHT: f32 = 0.01; // weight 0 (fixed size) is also allowed
+pub const MAX_WEIGHT: f32 = 100.0;

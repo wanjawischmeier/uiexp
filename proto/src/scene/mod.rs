@@ -21,7 +21,7 @@ mod tests {
 
     #[test]
     fn wire_sizes_are_pinned() {
-        assert_eq!(size_of::<WireNode>(), 128);
+        assert_eq!(size_of::<WireNode>(), 164);
         assert_eq!(size_of::<WireBehavior>(), 1024);
         assert_eq!(size_of::<WireText>(), 152);
         assert_eq!(size_of::<WireVar>(), 8);

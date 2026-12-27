@@ -1,4 +1,4 @@
-use crate::program::NodeId;
+use crate::{caps::MAX_SIZE, program::NodeId};
 use bytemuck::{Pod, Zeroable};
 
 #[repr(C)]
@@ -29,6 +29,15 @@ pub const DIR_ROW: u8 = 0;
 
 pub const DIR_COLUMN: u8 = 1;
 
+// Who places a node's children. Scaffold containers are solved by the render thread and may
+// only sit at the root or inside another scaffold container. A FLEX node in that position
+// (or at the root) is a region: the layout worker fills the box the scaffold gives it.
+pub const LAYOUT_FLEX: u8 = 0;
+pub const LAYOUT_ROW: u8 = 1;
+pub const LAYOUT_COLUMN: u8 = 2;
+pub const LAYOUT_GRID: u8 = 3; // uniform cells
+pub const LAYOUT_STACK: u8 = 4; // every child gets the whole box, minus its inset
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct WireNode {
@@ -40,8 +49,9 @@ pub struct WireNode {
     pub wrap: u8,        // 0 nowrap, 1 wrap
     pub align_items: u8, // 0 stretch, 1 start, 2 center, 3 end
     pub justify: u8,     // 0 start, 1 center, 2 end, 3 space-between
-    pub visible: u8,
-    pub _pad: [u8; 2],
+    pub visible: u8, // hidden nodes keep their space
+    pub layout: u8,  // LAYOUT_*
+    pub _pad: [u8; 1],
     pub width: Len,
     pub height: Len,
     pub min_width: Len,
@@ -55,9 +65,22 @@ pub struct WireNode {
     pub radius: f32,
     pub border_width: f32,
     pub border_color: [f32; 4],
+    // Size along a scaffold row/column: weight 0 means exactly min_size, otherwise the node
+    // takes a share of the free space, within min_size..=max_size.
+    pub weight: f32,
+    pub min_size: f32,
+    pub max_size: f32,
+    // LAYOUT_GRID containers only
+    pub cell_min_width: f32,
+    pub cell_height: f32,
+    pub inset: [f32; 4], // l, t, r, b inside a scaffold stack
 }
 
 impl WireNode {
+    pub fn is_scaffold(&self) -> bool {
+        matches!(self.layout, LAYOUT_ROW | LAYOUT_COLUMN | LAYOUT_GRID | LAYOUT_STACK)
+    }
+
     pub fn new(id: NodeId, parent: NodeId) -> WireNode {
         WireNode {
             id,
@@ -69,7 +92,8 @@ impl WireNode {
             align_items: 0,
             justify: 0,
             visible: 1,
-            _pad: [0; 2],
+            layout: LAYOUT_FLEX,
+            _pad: [0; 1],
             width: Len::AUTO,
             height: Len::AUTO,
             min_width: Len::AUTO,
@@ -83,6 +107,12 @@ impl WireNode {
             radius: 0.0,
             border_width: 0.0,
             border_color: [0.0; 4],
+            weight: 1.0,
+            min_size: 0.0,
+            max_size: MAX_SIZE,
+            cell_min_width: 0.0,
+            cell_height: 0.0,
+            inset: [0.0; 4],
         }
     }
 }

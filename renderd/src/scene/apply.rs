@@ -1,7 +1,11 @@
 use super::store::Entry;
 use super::{Handle, SceneVersion};
-use proto::{caps::{MAX_DEPTH, MAX_NODES, MAX_PATCHES, MAX_TEXTS, MAX_VARS}, program::{NodeId, NO_NODE},
-    scene::{Commit, Patch, NODE_KIND_BOX, NODE_KIND_TEXT}};
+use proto::{
+    caps::{MAX_DEPTH, MAX_NODES, MAX_PATCHES, MAX_REGIONS, MAX_SIZE, MAX_TEXTS, MAX_VARS, MAX_WEIGHT, MIN_WEIGHT},
+    program::{NodeId, NO_NODE},
+    scene::{Commit, Patch, WireNode, LAYOUT_COLUMN, LAYOUT_FLEX, LAYOUT_GRID, LAYOUT_ROW, LAYOUT_STACK,
+        NODE_KIND_BOX, NODE_KIND_TEXT},
+};
 use std::sync::Arc;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -12,6 +16,7 @@ pub enum ApplyError {
     Duplicate(NodeId),
     Structure,
     Text(NodeId),
+    Layout(NodeId),
     GenerationExhausted,
 }
 
@@ -40,10 +45,12 @@ impl SceneVersion {
                         node, text, children: Arc::new(Vec::new()),
                     });
                     next.attach(node.id, node.parent, before)?;
+                    if node.parent == NO_NODE { next.root = Some(node.id); }
                 }
                 Patch::Remove { node } => {
                     let parent = next.entry(node).ok_or(ApplyError::Missing(node))?.node.parent;
                     next.detach(node, parent)?;
+                    if next.root == Some(node) { next.root = None; }
                     let mut pending = vec![node];
                     while let Some(id) = pending.pop() {
                         let entry = next.entry(id).ok_or(ApplyError::Missing(id))?;
@@ -85,6 +92,7 @@ impl SceneVersion {
             }
         }
         let mut texts = 0;
+        let mut regions = 0;
         for &id in next.index.keys() {
             let entry = next.entry(id).ok_or(ApplyError::Missing(id))?;
             match (entry.node.kind, entry.text) {
@@ -94,6 +102,12 @@ impl SceneVersion {
                     && std::str::from_utf8(&t.bytes[..t.len as usize]).is_ok() => { texts += 1; }
                 _ => return Err(ApplyError::Text(id)),
             }
+            let in_scaffold = match entry.node.parent {
+                NO_NODE => true,
+                p => next.entry(p).ok_or(ApplyError::Missing(p))?.node.is_scaffold(),
+            };
+            if !valid_layout(&entry.node, in_scaffold) { return Err(ApplyError::Layout(id)); }
+            if in_scaffold && !entry.node.is_scaffold() { regions += 1; }
             let mut cur = id;
             let mut depth = 0;
             while cur != NO_NODE {
@@ -102,7 +116,7 @@ impl SceneVersion {
                 depth += 1;
             }
         }
-        if texts > MAX_TEXTS { return Err(ApplyError::Capacity); }
+        if texts > MAX_TEXTS || regions > MAX_REGIONS { return Err(ApplyError::Capacity); }
         next.seq = commit.seq;
         next.ack_seq = commit.ack_seq;
         Ok(next)
@@ -138,6 +152,22 @@ impl SceneVersion {
         let pos = children.iter().position(|&n| n == node).ok_or(ApplyError::Structure)?;
         children.remove(pos);
         Ok(())
+    }
+}
+
+/// `in_scaffold`: the node is the root or a child of a scaffold container. The ranges also
+/// reject NaN and infinity.
+fn valid_layout(n: &WireNode, in_scaffold: bool) -> bool {
+    let length = |v: f32| (0.0..=MAX_SIZE).contains(&v);
+    let weight = n.weight == 0.0 || (MIN_WEIGHT..=MAX_WEIGHT).contains(&n.weight);
+    let item = weight && length(n.min_size) && length(n.max_size) && n.min_size <= n.max_size
+        && n.inset.iter().all(|&v| length(v));
+    let container = n.kind == NODE_KIND_BOX && in_scaffold;
+    item && match n.layout {
+        LAYOUT_FLEX => true,
+        LAYOUT_ROW | LAYOUT_COLUMN | LAYOUT_STACK => container,
+        LAYOUT_GRID => container && (1.0..=MAX_SIZE).contains(&n.cell_min_width) && length(n.cell_height),
+        _ => false,
     }
 }
 
@@ -225,6 +255,34 @@ mod validation_tests {
         let mut chain = vec![root];
         chain.extend((2..=MAX_DEPTH as NodeId + 2).map(|id| insert(id, id - 1)));
         assert_eq!(reject(chain), Some(ApplyError::Structure));
+    }
+
+    fn put(id: NodeId, parent: NodeId, edit: fn(&mut WireNode)) -> Patch {
+        let mut node = WireNode::new(id, parent);
+        edit(&mut node);
+        Patch::Insert { node, before: None, text: None }
+    }
+
+    #[test]
+    fn rejects_bad_layouts() {
+        let column = put(1, NO_NODE, |n| n.layout = LAYOUT_COLUMN);
+        assert_eq!(reject(vec![column, put(2, 1, |n| n.layout = LAYOUT_ROW)]), None);
+        assert_eq!(reject(vec![insert(1, NO_NODE), put(2, 1, |n| n.layout = LAYOUT_ROW)]), Some(ApplyError::Layout(2)));
+        let bad: [fn(&mut WireNode); 5] = [
+            |n| n.layout = 9,
+            |n| n.weight = f32::NAN,
+            |n| n.weight = 1000.0,
+            |n| (n.min_size, n.max_size) = (2.0, 1.0),
+            |n| n.layout = LAYOUT_GRID, // no cell width
+        ];
+        for edit in bad {
+            assert_eq!(reject(vec![column, put(2, 1, edit)]), Some(ApplyError::Layout(2)));
+        }
+        let mut many = vec![column];
+        many.extend((2..MAX_REGIONS as NodeId + 2).map(|id| insert(id, 1)));
+        assert_eq!(reject(many.clone()), None);
+        many.push(insert(1000, 1));
+        assert_eq!(reject(many), Some(ApplyError::Capacity));
     }
 
     #[test]

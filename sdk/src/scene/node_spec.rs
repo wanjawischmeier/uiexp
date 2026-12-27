@@ -1,6 +1,7 @@
 use super::TextAlign;
 use proto::program::NodeId;
-use proto::scene::{Len, WireNode, WireText, NODE_KIND_TEXT, TEXT_ALIGN_MASK, TEXT_ALIGN_SHIFT, TEXT_WRAP};
+use proto::scene::{Len, WireNode, WireText, LAYOUT_COLUMN, LAYOUT_GRID, LAYOUT_ROW, LAYOUT_STACK,
+    NODE_KIND_TEXT, TEXT_ALIGN_MASK, TEXT_ALIGN_SHIFT, TEXT_WRAP};
 
 #[derive(Clone, Copy, Debug)]
 pub enum AlignItems {
@@ -127,6 +128,55 @@ impl NodeSpec {
     }
     pub fn visible(mut self, visible: bool) -> Self {
         self.0.visible = u8::from(visible);
+        self
+    }
+    // Scaffold containers are placed by the render thread, in the same frame as the change.
+    // They may only sit at the root or inside another scaffold container. Any other node in
+    // that position is a region, laid out by the worker inside the box it is given.
+
+    /// Children side by side, sized by `fixed`, `fill` and `limits`.
+    pub fn scaffold_row(mut self) -> Self {
+        self.0.layout = LAYOUT_ROW;
+        self
+    }
+    /// Children on top of each other, sized by `fixed`, `fill` and `limits`.
+    pub fn scaffold_column(mut self) -> Self {
+        self.0.layout = LAYOUT_COLUMN;
+        self
+    }
+    /// Uniform cells: as many columns of at least `min_cell_width` as fit.
+    pub fn grid(mut self, min_cell_width: f32, cell_height: f32) -> Self {
+        self.0.layout = LAYOUT_GRID;
+        self.0.cell_min_width = min_cell_width;
+        self.0.cell_height = cell_height;
+        self
+    }
+    /// Every child gets the whole box, minus its `inset`. Later children paint on top.
+    pub fn stack(mut self) -> Self {
+        self.0.layout = LAYOUT_STACK;
+        self
+    }
+    /// Exactly `size` px along the parent scaffold row or column.
+    pub fn fixed(mut self, size: f32) -> Self {
+        self.0.weight = 0.0;
+        self.0.min_size = size;
+        self.0.max_size = size;
+        self
+    }
+    /// A share of the free space along the parent scaffold row or column (default 1).
+    pub fn fill(mut self, weight: f32) -> Self {
+        self.0.weight = weight;
+        self
+    }
+    /// Bounds for `fill`.
+    pub fn limits(mut self, min: f32, max: f32) -> Self {
+        self.0.min_size = min;
+        self.0.max_size = max;
+        self
+    }
+    /// Distance from the edges of a scaffold stack.
+    pub fn inset(mut self, px: f32) -> Self {
+        self.0.inset = [px; 4];
         self
     }
     /// Make the node take part in hit-testing.

@@ -28,12 +28,14 @@ pub struct SceneVersion {
     pub(super) chunks: Vec<Arc<Vec<Option<Entry>>>>,
     pub(super) free: Vec<usize>,
     pub(super) slots: usize,
+    pub(super) root: Option<NodeId>,
     pub(super) vars: Arc<HashMap<u32, WireVar>>,
 }
 
 impl SceneVersion {
     pub fn seq(&self) -> u64 { self.seq }
     pub fn ack_seq(&self) -> u64 { self.ack_seq }
+    pub fn root(&self) -> Option<NodeId> { self.root }
     pub fn node(&self, id: NodeId) -> Option<&WireNode> {
         Some(&self.entry(id)?.node)
     }
