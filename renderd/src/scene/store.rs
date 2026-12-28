@@ -56,7 +56,6 @@ impl SceneVersion {
         !node.is_scaffold() && (node.parent == NO_NODE || self.node(node.parent).is_some_and(|p| p.is_scaffold()))
     }
     /// Changes whenever the content of this region does. Only meaningful for regions.
-    #[allow(dead_code)] // read by the per-region jobs of the next chunk
     pub fn revision(&self, id: NodeId) -> Option<u64> {
         Some(self.entry(id)?.rev)
     }

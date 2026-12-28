@@ -1,0 +1,165 @@
+//! The newest content of each region, and which regions need a job. Render thread only.
+
+use crate::layout::Placed;
+use crate::scene::{Handle, SceneVersion};
+use crate::worker::{Inputs, RegionLayout};
+use proto::caps::MAX_REGIONS;
+use std::collections::HashMap;
+
+struct Region {
+    wanted: Inputs,
+    visible: bool,
+    requested: bool, // nothing to submit: a job is under way or the content matches
+    content: Option<RegionLayout>,
+    pass: u64, // of the last update that saw this region
+}
+
+impl Region {
+    fn matches(&self) -> bool {
+        self.content.as_ref().is_some_and(|c| c.inputs == self.wanted)
+    }
+}
+
+pub struct RegionCache {
+    regions: HashMap<Handle, Region>,
+    epoch: u64, // of the atlas the cached glyphs refer to
+    pass: u64,
+}
+
+impl RegionCache {
+    pub fn new() -> RegionCache {
+        RegionCache { regions: HashMap::with_capacity(2 * MAX_REGIONS), epoch: 0, pass: 0 }
+    }
+
+    pub fn clear(&mut self, mut retire: impl FnMut(RegionLayout)) {
+        for (_, region) in self.regions.drain() {
+            if let Some(content) = region.content {
+                retire(content);
+            }
+        }
+    }
+
+    pub fn content(&self, handle: Handle) -> Option<&RegionLayout> {
+        self.regions.get(&handle)?.content.as_ref()
+    }
+
+    /// Take over the regions of a new scaffold solve. `placed` must belong to `scene`.
+    pub fn update(&mut self, scene: &SceneVersion, placed: &[Placed], scale: f32, mut retire: impl FnMut(RegionLayout)) {
+        self.pass += 1;
+        let pass = self.pass;
+        for at in placed.iter().filter(|p| p.region) {
+            let (Some(handle), Some(rev)) = (scene.handle(at.id), scene.revision(at.id)) else { continue };
+            let wanted = Inputs { rev, w: at.rect.w, h: at.rect.h, scale };
+            let region = self.regions.entry(handle).or_insert(Region {
+                wanted,
+                visible: at.visible,
+                requested: false,
+                content: None,
+                pass,
+            });
+            if region.wanted != wanted {
+                region.wanted = wanted;
+                region.requested = region.matches();
+            } else if region.visible != at.visible && !region.matches() {
+                region.requested = false; // post again, with the new priority
+            }
+            region.visible = at.visible;
+            region.pass = pass;
+        }
+        self.regions.retain(|_, region| {
+            let keep = region.pass == pass;
+            if !keep {
+                if let Some(content) = region.content.take() {
+                    retire(content);
+                }
+            }
+            keep
+        });
+    }
+
+    /// Call `post(region, inputs, visible)` for every region that needs a job, in paint order.
+    pub fn requests(&mut self, scene: &SceneVersion, placed: &[Placed], mut post: impl FnMut(Handle, Inputs, bool)) {
+        for at in placed.iter().filter(|p| p.region) {
+            let Some(handle) = scene.handle(at.id) else { continue };
+            let Some(region) = self.regions.get_mut(&handle) else { continue };
+            if !region.requested {
+                region.requested = true;
+                post(handle, region.wanted, region.visible);
+            }
+        }
+    }
+
+    /// Take a finished layout. Results must arrive in the order the worker made them.
+    pub fn accept(&mut self, layout: RegionLayout, mut retire: impl FnMut(RegionLayout)) {
+        if layout.epoch != self.epoch {
+            // the atlas was cleared: all older glyphs are gone
+            self.epoch = layout.epoch;
+            for region in self.regions.values_mut() {
+                if let Some(content) = region.content.take() {
+                    retire(content);
+                }
+                region.requested = false;
+            }
+        }
+        let Some(region) = self.regions.get_mut(&layout.handle) else { return retire(layout) };
+        // a late result never replaces content that matches
+        if region.matches() && layout.inputs != region.wanted {
+            return retire(layout);
+        }
+        region.requested |= layout.inputs == region.wanted;
+        if let Some(old) = region.content.replace(layout) {
+            retire(old);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::Scaffold;
+    use crate::text::GlyphList;
+    use proto::{program::NO_NODE, scene::{Commit, Patch, WireNode, LAYOUT_ROW}};
+
+    fn requests(cache: &mut RegionCache, scene: &SceneVersion, solver: &Scaffold) -> Vec<(Handle, Inputs)> {
+        let mut out = Vec::new();
+        cache.requests(scene, solver.placed(), |h, inputs, _| out.push((h, inputs)));
+        out
+    }
+
+    fn layout((handle, inputs): (Handle, Inputs), epoch: u64) -> RegionLayout {
+        RegionLayout { handle, inputs, epoch, rects: Vec::new(), glyphs: GlyphList::default() }
+    }
+
+    #[test]
+    fn regions_are_requested_once_per_change() {
+        let mut root = WireNode::new(1, NO_NODE);
+        root.layout = LAYOUT_ROW;
+        let patches = [root, WireNode::new(2, 1), WireNode::new(3, 1)]
+            .map(|node| Patch::Insert { node, before: None, text: None });
+        let scene = SceneVersion::default().apply(&Commit { seq: 1, ack_seq: 0, patches: patches.to_vec() }).unwrap();
+        let (mut solver, mut cache) = (Scaffold::new(), RegionCache::new());
+        let mut resize = |cache: &mut RegionCache, width| {
+            solver.solve(&scene, (width, 50.0), 1.0);
+            cache.update(&scene, solver.placed(), 1.0, |_| {});
+            requests(cache, &scene, &solver)
+        };
+
+        let small = resize(&mut cache, 200.0);
+        assert_eq!(small.len(), 2);
+        assert!(resize(&mut cache, 200.0).is_empty());
+        cache.accept(layout(small[0], 0), |_| {});
+
+        let big = resize(&mut cache, 300.0);
+        assert_eq!(big.len(), 2);
+        // back again: the first region's content matches, the second still has none
+        assert_eq!(resize(&mut cache, 200.0), [small[1]]);
+        let first = small[0].0;
+        cache.accept(layout(big[0], 0), |_| {}); // late, for a box that is gone
+        assert_eq!(cache.content(first).unwrap().inputs, small[0].1);
+
+        // a cleared atlas drops the other regions' content
+        cache.accept(layout(small[1], 1), |_| {});
+        assert!(cache.content(first).is_none() && cache.content(small[1].0).is_some());
+        assert_eq!(resize(&mut cache, 200.0), [small[0]]);
+    }
+}

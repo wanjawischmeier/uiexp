@@ -63,10 +63,9 @@ pub(crate) struct App {
     rx: Receiver<IpcEvent>,
     session: Option<Session>,
     layout_worker: worker::LayoutWorker,
-    layout_version: u64, // of the newest submitted job
-    shown_version: u64,  // only results newer than this may go on screen
-    scaffold: Scaffold,  // boxes of the current scene version
-    layout: Option<worker::LayoutResult>, // newest region contents
+    generation: u64,           // bumped when the client's content is dropped
+    scaffold: Scaffold,        // boxes of the current scene version
+    cache: frame::RegionCache, // newest region contents
     draw: frame::DrawList,
     needs_solve: bool,  // the scene or the window changed
     needs_submit: bool, // regions need a job
@@ -92,10 +91,9 @@ impl App {
             rx,
             session: None,
             layout_worker: worker::LayoutWorker::new(),
-            layout_version: 0,
-            shown_version: 0,
+            generation: 0,
             scaffold: Scaffold::new(),
-            layout: None,
+            cache: frame::RegionCache::new(),
             draw: frame::DrawList::new(),
             needs_solve: false,
             needs_submit: false,
@@ -120,12 +118,14 @@ impl App {
         self.needs_solve = false;
         self.needs_submit = false;
         self.needs_compose = false;
-        self.shown_version = self.layout_version;
+        self.generation += 1;
         self.scaffold.clear();
         self.draw.clear();
-        if let Some(old) = self.layout.take() {
-            self.layout_worker.retire(old);
+        // if the mailbox is busy, the jobs run and their results are dropped
+        if let Some(mut post) = self.layout_worker.post() {
+            post.clear();
         }
+        self.cache.clear(|old| self.layout_worker.retire(worker::Retired::Layout(old)));
         if let Some(g) = self.gfx.as_mut() {
             g.upload_client(&self.draw.rects, &self.draw.glyphs);
         }
@@ -206,51 +206,54 @@ impl App {
         let Some(gfx) = self.gfx.as_mut() else { return };
 
         // 3. layout results (never blocks)
-        while let Some(result) = self.layout_worker.try_result() {
-            if result.version <= self.shown_version {
-                debug!("discarding stale layout result (version {})", result.version);
-                self.layout_worker.retire(result);
+        let mut atlas = None;
+        while let Some(worker::RegionResult { generation, layout, atlas: used }) = self.layout_worker.try_result() {
+            if generation != self.generation {
+                self.layout_worker.retire(worker::Retired::Layout(layout));
+                self.layout_worker.retire(worker::Retired::Atlas(used));
                 continue;
             }
-            self.shown_version = result.version;
-            // the atlas is uploaded exactly when the layout that refers to it goes on screen
-            if result.atlas.rev != self.atlas_rev && !result.atlas.pixels.is_empty() {
-                gfx.upload_atlas(&result.atlas.pixels);
-                self.atlas_rev = result.atlas.rev;
+            self.cache.accept(layout, |old| self.layout_worker.retire(worker::Retired::Layout(old)));
+            // a later atlas contains everything an earlier result refers to
+            if let Some(old) = atlas.replace(used) {
+                self.layout_worker.retire(worker::Retired::Atlas(old));
             }
-            if let Some(old) = self.layout.replace(result) {
-                self.layout_worker.retire(old);
-            }
+            self.needs_submit = true; // a cleared atlas drops content
             self.needs_compose = true;
+        }
+        if let Some(atlas) = atlas {
+            if atlas.rev != self.atlas_rev && !atlas.pixels.is_empty() {
+                gfx.upload_atlas(&atlas.pixels);
+                self.atlas_rev = atlas.rev;
+            }
+            self.layout_worker.retire(worker::Retired::Atlas(atlas));
         }
 
         if let Some(scene) = self.session.as_ref().and_then(|s| s.inbox.current_arc()) {
             // 4. scaffold
             if self.needs_solve {
                 self.scaffold.solve(&scene, gfx.logical_size(), gfx.scale());
+                self.cache.update(&scene, self.scaffold.placed(), gfx.scale(), |old| {
+                    self.layout_worker.retire(worker::Retired::Layout(old))
+                });
                 self.needs_solve = false;
                 self.needs_submit = true;
                 self.needs_compose = true;
             }
             // 5. compose: the boxes of this scene version, with the newest content there is
             if self.needs_compose {
-                let regions = self.layout.as_ref().map_or(&[][..], |l| l.regions.as_slice());
-                frame::compose(&scene, self.scaffold.placed(), regions, &mut self.draw);
+                frame::compose(&scene, self.scaffold.placed(), &self.cache, &mut self.draw);
                 gfx.upload_client(&self.draw.rects, &self.draw.glyphs);
                 self.client_rects = self.draw.rects.len() as u32;
                 self.needs_compose = false;
             }
             // a busy mailbox is retried next frame
             if self.needs_submit {
-                let regions = self
-                    .scaffold
-                    .placed()
-                    .iter()
-                    .filter(|p| p.region)
-                    .filter_map(|p| Some(worker::RegionBox { handle: scene.handle(p.id)?, w: p.rect.w, h: p.rect.h }))
-                    .collect();
-                if self.layout_worker.submit(self.layout_version + 1, scene.clone(), regions, gfx.scale()) {
-                    self.layout_version += 1;
+                if let Some(mut post) = self.layout_worker.post() {
+                    let generation = self.generation;
+                    self.cache.requests(&scene, self.scaffold.placed(), |region, inputs, visible| {
+                        post.add(worker::Job { generation, region, inputs, visible, scene: scene.clone() });
+                    });
                     self.needs_submit = false;
                 }
             }

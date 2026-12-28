@@ -1,90 +1,182 @@
-//! Latest-wins background layout of regions. The render thread hands jobs over through a
-//! single-slot mailbox (no queue growth, never blocks) and receives complete results. For now
-//! one job covers every region.
+//! Background layout of regions, one job per region. The render thread posts jobs into a
+//! mailbox that keeps only the latest job of each region, without ever blocking, and receives
+//! one result per finished job.
 
 use crate::gfx::{Rect, NO_CLIP};
 use crate::layout::layout_region;
 use crate::scene::{FlatScene, Handle, SceneVersion};
 use crate::text::{self, AtlasImage, GlyphList, Shaped, TextEngine};
 use log::warn;
+use proto::{caps::MAX_REGIONS, program::NodeId};
 use std::{
-    sync::{mpsc::{self, Receiver}, Arc, Condvar, Mutex},
+    sync::{mpsc::{self, Receiver}, Arc, Condvar, Mutex, MutexGuard},
     thread,
     time::Duration,
 };
 
-/// A region and the size the scaffold gave it.
-pub struct RegionBox {
-    pub handle: Handle,
-    pub w: f32,
+/// What a region's content depends on, apart from the atlas.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Inputs {
+    pub rev: u64, // content revision
+    pub w: f32,   // the box the scaffold gave the region
     pub h: f32,
+    pub scale: f32,
+}
+
+pub struct Job {
+    pub generation: u64, // of the session; results of older ones are dropped
+    pub region: Handle,
+    pub inputs: Inputs,
+    pub visible: bool, // visible regions go first
+    pub scene: Arc<SceneVersion>,
 }
 
 /// One region's content, relative to the region's top-left corner.
 pub struct RegionLayout {
     pub handle: Handle,
+    pub inputs: Inputs,
+    pub epoch: u64,        // of the atlas the glyph UVs refer to
     pub rects: Vec<Rect>,  // [0] is the region node itself (hidden nodes have alpha 0)
     pub glyphs: GlyphList, // batches index into `rects`
 }
 
-pub struct LayoutResult {
-    pub version: u64,
-    pub regions: Vec<RegionLayout>,
-    pub atlas: Arc<AtlasImage>, // the atlas the glyph UVs refer to
+pub struct RegionResult {
+    pub generation: u64,
+    pub layout: RegionLayout,
+    pub atlas: Arc<AtlasImage>, // holds everything this and all earlier results refer to
 }
 
-struct Job {
-    version: u64,
-    scene: Arc<SceneVersion>,
-    regions: Vec<RegionBox>,
-    scale: f32,
+/// Something the render thread is done with, to be freed on the worker.
+#[allow(dead_code)] // the fields only exist to be dropped
+pub enum Retired {
+    Layout(RegionLayout),
+    Atlas(Arc<AtlasImage>),
+}
+
+#[derive(Default)]
+struct Slot {
+    jobs: Vec<Job>, // at most one per region, oldest first
+    replaced: Vec<Arc<SceneVersion>>, // scenes of replaced jobs, for the worker to drop
+}
+
+impl Slot {
+    fn put(&mut self, job: Job) {
+        match self.jobs.iter_mut().find(|j| j.region == job.region) {
+            // the newer job keeps the older one's place in the queue
+            Some(pending) => {
+                let old = std::mem::replace(pending, job);
+                self.discard(old.scene);
+            }
+            None => self.jobs.push(job),
+        }
+    }
+
+    fn discard(&mut self, scene: Arc<SceneVersion>) {
+        // if it is already listed, dropping this reference frees nothing
+        if !self.replaced.last().is_some_and(|last| Arc::ptr_eq(last, &scene)) {
+            self.replaced.push(scene);
+        }
+    }
+
+    fn take(&mut self) -> Option<Job> {
+        if self.jobs.is_empty() {
+            return None;
+        }
+        let next = self.jobs.iter().position(|j| j.visible).unwrap_or(0);
+        Some(self.jobs.remove(next))
+    }
 }
 
 struct Mailbox {
-    slot: Mutex<Option<Job>>,
+    slot: Mutex<Slot>,
     wake: Condvar,
+}
+
+/// Access to the mailbox. Dropping it wakes the worker.
+pub struct Post<'a> {
+    slot: MutexGuard<'a, Slot>,
+    wake: &'a Condvar,
+}
+
+impl Post<'_> {
+    pub fn add(&mut self, job: Job) {
+        self.slot.put(job);
+    }
+
+    /// Cancel all pending jobs.
+    pub fn clear(&mut self) {
+        while let Some(job) = self.slot.jobs.pop() {
+            self.slot.discard(job.scene);
+        }
+    }
+}
+
+impl Drop for Post<'_> {
+    fn drop(&mut self) {
+        self.wake.notify_one();
+    }
 }
 
 pub struct LayoutWorker {
     mailbox: Arc<Mailbox>,
-    rx: Receiver<LayoutResult>,
-    retired: mpsc::Sender<LayoutResult>,
+    rx: Receiver<RegionResult>,
+    retired: mpsc::Sender<Retired>,
 }
 
-fn build(job: Job, engine: &mut Option<TextEngine>) -> LayoutResult {
-    let Job { version, scene, regions, scale } = job;
-    let flats: Vec<(&RegionBox, FlatScene)> = regions
-        .iter()
-        .filter(|r| scene.resolve(r.handle).is_some())
-        .map(|r| (r, scene.flatten_from(r.handle.id)))
-        .collect();
-    let mut shaped = Vec::new();
-    if let Some(e) = engine.as_mut() {
-        e.retain_regions(|h| scene.resolve(h).is_some() && scene.is_region(h.id));
-        // An atlas reset invalidates what was shaped before it: go through the regions again.
-        for _ in 0..2 {
-            let epoch = e.epoch();
-            shaped = flats.iter().map(|(r, f)| e.shape_texts(r.handle, &f.texts, scale)).collect::<Vec<_>>();
-            if e.epoch() == epoch {
-                break;
-            }
+/// Artificial layout time, for testing: `RENDERD_LAYOUT_DELAY_MS`, optionally only for the
+/// region node ids in `RENDERD_LAYOUT_DELAY_REGIONS` (comma separated).
+struct Delay {
+    time: Duration,
+    only: Option<Vec<NodeId>>,
+}
+
+impl Delay {
+    fn from_env() -> Delay {
+        let var = |name| std::env::var(name).ok();
+        let ms = var("RENDERD_LAYOUT_DELAY_MS").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let only = var("RENDERD_LAYOUT_DELAY_REGIONS")
+            .map(|v| v.split(',').filter_map(|id| id.trim().parse().ok()).collect());
+        Delay { time: Duration::from_millis(ms), only }
+    }
+
+    fn of(&self, region: NodeId) -> Duration {
+        if self.only.as_ref().map_or(true, |ids| ids.contains(&region)) {
+            self.time
+        } else {
+            Duration::ZERO
         }
     }
-    shaped.resize_with(flats.len(), Vec::new);
+}
+
+fn build(job: Job, engine: &mut Option<TextEngine>) -> Option<RegionResult> {
+    let Job { generation, region, inputs, scene, .. } = job;
+    scene.resolve(region)?;
+    let flat = scene.flatten_from(region.id);
+    let shaped = match engine.as_mut() {
+        Some(e) => {
+            e.retain_regions(|h| scene.resolve(h).is_some() && scene.is_region(h.id));
+            e.shape_texts(region, &flat.texts, inputs.scale)
+        }
+        None => Vec::new(),
+    };
     let atlas = engine.as_ref().map_or_else(|| Arc::new(AtlasImage::empty()), |e| e.atlas());
-
-    let mut out = Vec::with_capacity(flats.len());
-    for ((region, flat), texts) in flats.iter().zip(&shaped) {
-        match build_region(region, flat, texts) {
-            Ok(r) => out.push(r),
-            Err(e) => warn!("layout of region {} failed: {e}", region.handle.id),
+    match build_region(region, inputs, atlas.epoch, &flat, &shaped) {
+        Ok(layout) => Some(RegionResult { generation, layout, atlas }),
+        Err(e) => {
+            warn!("layout of region {} failed: {e}", region.id);
+            None
         }
     }
-    LayoutResult { version, regions: out, atlas }
 }
 
-fn build_region(region: &RegionBox, flat: &FlatScene, texts: &[Option<Arc<Shaped>>]) -> Result<RegionLayout, String> {
-    let solved = layout_region(flat, (region.w, region.h), texts).map_err(|e| format!("{e:?}"))?;
+fn build_region(
+    handle: Handle,
+    inputs: Inputs,
+    epoch: u64,
+    flat: &FlatScene,
+    texts: &[Option<Arc<Shaped>>],
+) -> Result<RegionLayout, String> {
+    let solved = layout_region(flat, (inputs.w, inputs.h), texts).map_err(|e| format!("{e:?}"))?;
     let n = flat.nodes.len();
     let mut hidden: Vec<bool> = Vec::with_capacity(n);
     let mut rects: Vec<Rect> = Vec::with_capacity(n);
@@ -114,36 +206,42 @@ fn build_region(region: &RegionBox, flat: &FlatScene, texts: &[Option<Arc<Shaped
 
     let mut glyphs = GlyphList::default();
     text::emit_glyphs(&solved.texts, &hidden, &rects, &mut glyphs);
-    Ok(RegionLayout { handle: region.handle, rects, glyphs })
+    Ok(RegionLayout { handle, inputs, epoch, rects, glyphs })
 }
 
 impl LayoutWorker {
     pub fn new() -> Self {
-        let mailbox = Arc::new(Mailbox { slot: Mutex::new(None), wake: Condvar::new() });
+        let slot = Slot { jobs: Vec::with_capacity(MAX_REGIONS), replaced: Vec::with_capacity(MAX_REGIONS) };
+        let mailbox = Arc::new(Mailbox { slot: Mutex::new(slot), wake: Condvar::new() });
         let (done, rx) = mpsc::channel();
-        let (retired, retired_rx) = mpsc::channel::<LayoutResult>();
+        let (retired, retired_rx) = mpsc::channel::<Retired>();
         let mb = mailbox.clone();
         thread::Builder::new()
             .name("layout-worker".into())
             .spawn(move || {
-                let delay = std::env::var("RENDERD_LAYOUT_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                let delay = Delay::from_env();
                 let mut engine = TextEngine::load();
+                let mut garbage = Vec::with_capacity(MAX_REGIONS);
                 loop {
                     let job = {
                         let mut slot = mb.slot.lock().unwrap();
                         loop {
-                            if let Some(j) = slot.take() {
-                                break j;
+                            if let Some(job) = slot.take() {
+                                std::mem::swap(&mut slot.replaced, &mut garbage);
+                                break job;
                             }
                             slot = mb.wake.wait(slot).unwrap();
                         }
                     };
-                    while let Ok(old) = retired_rx.try_recv() { drop(old); }
-                    if delay != 0 {
-                        thread::sleep(Duration::from_millis(delay));
+                    garbage.clear(); // outside the lock
+                    while let Ok(old) = retired_rx.try_recv() {
+                        drop(old);
                     }
-                    if done.send(build(job, &mut engine)).is_err() {
-                        break;
+                    thread::sleep(delay.of(job.region.id));
+                    if let Some(result) = build(job, &mut engine) {
+                        if done.send(result).is_err() {
+                            break;
+                        }
                     }
                 }
             })
@@ -151,27 +249,17 @@ impl LayoutWorker {
         Self { mailbox, rx, retired }
     }
 
-    /// Never blocks. Returns false if the mailbox was busy; the caller retries next frame.
-    pub fn submit(&mut self, version: u64, scene: Arc<SceneVersion>, regions: Vec<RegionBox>, scale: f32) -> bool {
-        let job = Job { version, scene, regions, scale };
-        match self.mailbox.slot.try_lock() {
-            Ok(mut slot) => {
-                let old = slot.replace(job);
-                drop(slot);
-                drop(old);
-                self.mailbox.wake.notify_one();
-                true
-            }
-            Err(_) => false,
-        }
+    /// Never blocks. None if the mailbox is busy; the caller retries next frame.
+    pub fn post(&self) -> Option<Post<'_>> {
+        let slot = self.mailbox.slot.try_lock().ok()?;
+        Some(Post { slot, wake: &self.mailbox.wake })
     }
 
-    pub fn try_result(&self) -> Option<LayoutResult> {
+    pub fn try_result(&self) -> Option<RegionResult> {
         self.rx.try_recv().ok()
     }
 
-    /// Release a replaced result on the layout worker.
-    pub fn retire(&mut self, old: LayoutResult) {
+    pub fn retire(&self, old: Retired) {
         let _ = self.retired.send(old);
     }
 }
@@ -180,6 +268,27 @@ impl LayoutWorker {
 mod tests {
     use super::*;
     use proto::{program::NO_NODE, scene::{Commit, Len, Patch, WireNode, LAYOUT_ROW}};
+
+    fn job(region: u64, visible: bool, w: f32) -> Job {
+        Job {
+            generation: 1,
+            region: Handle { id: region as NodeId, generation: region },
+            inputs: Inputs { rev: 1, w, h: 1.0, scale: 1.0 },
+            visible,
+            scene: Arc::new(SceneVersion::default()),
+        }
+    }
+
+    #[test]
+    fn mailbox_keeps_the_latest_job_and_prefers_visible_regions() {
+        let mut slot = Slot::default();
+        for j in [job(1, false, 1.0), job(2, true, 2.0), job(1, false, 3.0)] {
+            slot.put(j);
+        }
+        assert_eq!(slot.replaced.len(), 1);
+        let order: Vec<_> = std::iter::from_fn(|| slot.take()).map(|j| j.inputs.w).collect();
+        assert_eq!(order, [2.0, 3.0]);
+    }
 
     #[test]
     fn regions_are_laid_out_in_their_own_box() {
@@ -192,15 +301,11 @@ mod tests {
         let patches = [root, region, child].map(|node| Patch::Insert { node, before: None, text: None });
         let scene = SceneVersion::default().apply(&Commit { seq: 1, ack_seq: 0, patches: patches.to_vec() }).unwrap();
 
-        let job = Job {
-            version: 7,
-            regions: vec![RegionBox { handle: scene.handle(2).unwrap(), w: 300.0, h: 200.0 }],
-            scene: Arc::new(scene),
-            scale: 1.0,
-        };
-        let out = build(job, &mut None);
-        assert_eq!((out.version, out.regions.len()), (7, 1));
-        let rects: Vec<_> = out.regions[0].rects.iter().map(|r| (r.x, r.y, r.w, r.h)).collect();
+        let inputs = Inputs { rev: 1, w: 300.0, h: 200.0, scale: 1.0 };
+        let job = Job { generation: 7, region: scene.handle(2).unwrap(), inputs, visible: true, scene: Arc::new(scene) };
+        let out = build(job, &mut None).unwrap();
+        assert_eq!((out.generation, out.layout.inputs), (7, inputs));
+        let rects: Vec<_> = out.layout.rects.iter().map(|r| (r.x, r.y, r.w, r.h)).collect();
         assert_eq!(rects, [(0.0, 0.0, 300.0, 200.0), (10.0, 10.0, 50.0, 20.0)]);
     }
 }

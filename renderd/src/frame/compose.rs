@@ -1,6 +1,7 @@
 //! Builds the draw list: scaffold boxes, with each region's content moved into its box and
 //! clipped to it. Cost is bounded by MAX_NODES rects and MAX_GLYPHS quads.
 
+use super::RegionCache;
 use crate::gfx::{Rect, MAX_RECTS};
 use crate::layout::{intersect, Placed};
 use crate::scene::SceneVersion;
@@ -32,9 +33,9 @@ impl DrawList {
     }
 }
 
-/// `placed` must be the scaffold solve of `scene`. `regions` may be from an older version: a
-/// region without content shows only its own box.
-pub fn compose(scene: &SceneVersion, placed: &[Placed], regions: &[RegionLayout], out: &mut DrawList) {
+/// `placed` must be the scaffold solve of `scene`. Cached content may be from an older
+/// version: a region without content shows only its own box.
+pub fn compose(scene: &SceneVersion, placed: &[Placed], cache: &RegionCache, out: &mut DrawList) {
     out.clear();
     for at in placed {
         if !at.visible {
@@ -55,8 +56,7 @@ pub fn compose(scene: &SceneVersion, placed: &[Placed], regions: &[RegionLayout]
         if !at.region {
             continue;
         }
-        let handle = scene.handle(at.id);
-        if let Some(content) = regions.iter().find(|r| Some(r.handle) == handle) {
+        if let Some(content) = scene.handle(at.id).and_then(|h| cache.content(h)) {
             append(content, at, out);
         }
     }
@@ -94,6 +94,7 @@ fn append(content: &RegionLayout, at: &Placed, out: &mut DrawList) {
 mod tests {
     use super::*;
     use crate::layout::Scaffold;
+    use crate::worker::Inputs;
     use proto::{program::NO_NODE, scene::{Commit, Patch, WireNode, LAYOUT_ROW}};
 
     #[test]
@@ -112,6 +113,8 @@ mod tests {
         let rect = |x, y| Rect { x, y, w: 80.0, h: 20.0, ..Rect::default() };
         let content = RegionLayout {
             handle: scene.handle(3).unwrap(),
+            inputs: Inputs { rev: 1, w: 100.0, h: 50.0, scale: 1.0 },
+            epoch: 0,
             rects: vec![rect(0.0, 0.0), rect(10.0, 10.0)],
             glyphs: GlyphList {
                 quads: vec![GlyphInst { rect: [12.0, 12.0, 5.0, 5.0], ..Default::default() }],
@@ -119,7 +122,10 @@ mod tests {
             },
         };
         let mut out = DrawList::new();
-        compose(&scene, solver.placed(), &[content], &mut out);
+        let mut cache = RegionCache::new();
+        cache.update(&scene, solver.placed(), 1.0, |_| {});
+        cache.accept(content, |_| {});
+        compose(&scene, solver.placed(), &cache, &mut out);
         assert_eq!(out.rects.len(), 4); // root, left, right, right's child
         assert_eq!((out.rects[3].x, out.rects[3].y), (110.0, 10.0));
         assert_eq!(out.rects[3].clip, [100.0, 0.0, 150.0, 50.0]);
