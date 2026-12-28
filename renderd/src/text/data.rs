@@ -75,12 +75,13 @@ pub struct GlyphList {
 
 #[derive(Clone)]
 pub struct AtlasImage {
-    pub gen: u64,        // 0 = nothing to upload
+    pub epoch: u64,      // bumped when the atlas is cleared: earlier UVs are invalid
+    pub rev: u64,        // bumped on every change; 0 = nothing to upload
     pub pixels: Vec<u8>, // ATLAS_SIZE^2, R8; empty when there is no font
 }
 impl AtlasImage {
     pub fn empty() -> AtlasImage {
-        AtlasImage { gen: 0, pixels: Vec::new() }
+        AtlasImage { epoch: 0, rev: 0, pixels: Vec::new() }
     }
 }
 

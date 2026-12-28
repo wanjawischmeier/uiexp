@@ -7,7 +7,6 @@ use crate::layout::layout_region;
 use crate::scene::{FlatScene, Handle, SceneVersion};
 use crate::text::{self, AtlasImage, GlyphList, Shaped, TextEngine};
 use log::warn;
-use proto::scene::WireText;
 use std::{
     sync::{mpsc::{self, Receiver}, Arc, Condvar, Mutex},
     thread,
@@ -59,19 +58,23 @@ fn build(job: Job, engine: &mut Option<TextEngine>) -> LayoutResult {
         .filter(|r| scene.resolve(r.handle).is_some())
         .map(|r| (r, scene.flatten_from(r.handle.id)))
         .collect();
-    // all texts in one pass: the engine only keeps the runs of its latest call
-    let texts: Vec<Option<&WireText>> = flats.iter().flat_map(|(_, f)| f.texts.iter().copied()).collect();
-    let shaped = match engine {
-        Some(e) => e.shape_texts(&texts, scale),
-        None => vec![None; texts.len()],
-    };
+    let mut shaped = Vec::new();
+    if let Some(e) = engine.as_mut() {
+        e.retain_regions(|h| scene.resolve(h).is_some() && scene.is_region(h.id));
+        // An atlas reset invalidates what was shaped before it: go through the regions again.
+        for _ in 0..2 {
+            let epoch = e.epoch();
+            shaped = flats.iter().map(|(r, f)| e.shape_texts(r.handle, &f.texts, scale)).collect::<Vec<_>>();
+            if e.epoch() == epoch {
+                break;
+            }
+        }
+    }
+    shaped.resize_with(flats.len(), Vec::new);
     let atlas = engine.as_ref().map_or_else(|| Arc::new(AtlasImage::empty()), |e| e.atlas());
 
-    let mut rest = shaped.as_slice();
     let mut out = Vec::with_capacity(flats.len());
-    for (region, flat) in &flats {
-        let (texts, tail) = rest.split_at(flat.nodes.len());
-        rest = tail;
+    for ((region, flat), texts) in flats.iter().zip(&shaped) {
         match build_region(region, flat, texts) {
             Ok(r) => out.push(r),
             Err(e) => warn!("layout of region {} failed: {e}", region.handle.id),

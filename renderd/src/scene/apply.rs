@@ -28,6 +28,8 @@ impl SceneVersion {
         }
         if commit.patches.len() > MAX_PATCHES { return Err(ApplyError::Capacity); }
         let mut next = self.clone();
+        // (node, only fields changed that don't matter to a region rooted at it)
+        let mut dirty: Vec<(NodeId, bool)> = Vec::new();
         for patch in &commit.patches {
             match *patch {
                 Patch::Insert { node, before, text } => {
@@ -42,14 +44,16 @@ impl SceneVersion {
                     next.generation = next.generation.checked_add(1).ok_or(ApplyError::GenerationExhausted)?;
                     next.allocate(Entry {
                         handle: Handle { id: node.id, generation: next.generation },
-                        node, text, children: Arc::new(Vec::new()),
+                        node, text, children: Arc::new(Vec::new()), rev: 0,
                     });
                     next.attach(node.id, node.parent, before)?;
+                    dirty.push((node.id, false));
                     if node.parent == NO_NODE { next.root = Some(node.id); }
                 }
                 Patch::Remove { node } => {
                     let parent = next.entry(node).ok_or(ApplyError::Missing(node))?.node.parent;
                     next.detach(node, parent)?;
+                    dirty.push((parent, false));
                     if next.root == Some(node) { next.root = None; }
                     let mut pending = vec![node];
                     while let Some(id) = pending.pop() {
@@ -74,14 +78,32 @@ impl SceneVersion {
                     next.detach(node, old_parent)?;
                     next.entry_mut(node).ok_or(ApplyError::Missing(node))?.node.parent = parent;
                     next.attach(node, parent, before)?;
+                    dirty.extend([(old_parent, false), (parent, false)]);
+                    // a region that only changes its place in the scaffold keeps its content
+                    let in_scaffold = |id| next.node(id).is_some_and(|n| n.is_scaffold());
+                    if !(in_scaffold(old_parent) && in_scaffold(parent)) {
+                        dirty.push((node, false));
+                    }
                 }
                 Patch::SetNode { node } => {
                     let entry = next.entry_mut(node.id).ok_or(ApplyError::Missing(node.id))?;
-                    if entry.node.parent != node.parent { return Err(ApplyError::Structure); }
+                    let old = entry.node;
+                    if old.parent != node.parent { return Err(ApplyError::Structure); }
                     entry.node = node;
+                    if old != node {
+                        dirty.push((node.id, same_as_region_root(&old, &node)));
+                        // the children may start or stop being regions
+                        if old.layout != node.layout {
+                            dirty.extend(entry.children.iter().map(|&c| (c, false)));
+                        }
+                    }
                 }
                 Patch::SetText { node, text } => {
-                    next.entry_mut(node).ok_or(ApplyError::Missing(node))?.text = text;
+                    let entry = next.entry_mut(node).ok_or(ApplyError::Missing(node))?;
+                    if entry.text != text {
+                        entry.text = text;
+                        dirty.push((node, false));
+                    }
                 }
                 Patch::SetVar(var) => {
                     if !next.vars.contains_key(&var.id) && next.vars.len() >= MAX_VARS {
@@ -117,9 +139,32 @@ impl SceneVersion {
             }
         }
         if texts > MAX_TEXTS || regions > MAX_REGIONS { return Err(ApplyError::Capacity); }
+        // after validation: ownership is only well defined in the final tree
+        for (id, root_unaffected) in dirty {
+            next.stamp(id, root_unaffected, commit.seq);
+        }
         next.seq = commit.seq;
         next.ack_seq = commit.ack_seq;
         Ok(next)
+    }
+
+    /// Give the region containing `id` a new content revision. `id` may be gone by now, or
+    /// be outside every region.
+    fn stamp(&mut self, id: NodeId, root_unaffected: bool, rev: u64) {
+        let mut cur = id;
+        for _ in 0..=MAX_DEPTH {
+            if self.is_region(cur) {
+                // a region's own paint is drawn by the render thread from the newest scene
+                if !(root_unaffected && cur == id) {
+                    if let Some(entry) = self.entry_mut(cur) { entry.rev = rev; }
+                }
+                return;
+            }
+            match self.node(cur) {
+                Some(n) if !n.is_scaffold() => cur = n.parent,
+                _ => return,
+            }
+        }
     }
 
     fn check_parent(&self, parent: NodeId, before: Option<NodeId>) -> Result<(), ApplyError> {
@@ -153,6 +198,15 @@ impl SceneVersion {
         children.remove(pos);
         Ok(())
     }
+}
+
+/// Whether a region lays out its content the same way with either of these as its root.
+/// Everything else is paint, or placement by the parent scaffold.
+fn same_as_region_root(a: &WireNode, b: &WireNode) -> bool {
+    (a.kind, a.layout, a.direction, a.wrap, a.align_items, a.justify)
+        == (b.kind, b.layout, b.direction, b.wrap, b.align_items, b.justify)
+        && a.gap == b.gap
+        && a.padding == b.padding
 }
 
 /// `in_scaffold`: the node is the root or a child of a scaffold container. The ranges also
@@ -202,6 +256,31 @@ mod tests {
         ])).unwrap();
         assert!(second.resolve(old_handle).is_none());
         assert!(first.resolve(old_handle).is_some());
+    }
+
+    #[test]
+    fn only_content_changes_bump_a_region_revision() {
+        let mut root = WireNode::new(1, NO_NODE);
+        root.layout = LAYOUT_ROW;
+        let (a, b, child) = (WireNode::new(2, 1), WireNode::new(3, 1), WireNode::new(4, 2));
+        let patches = [root, a, b, child].map(|node| Patch::Insert { node, before: None, text: None });
+        let first = SceneVersion::default().apply(&commit(1, patches.to_vec())).unwrap();
+        let revs = |s: &SceneVersion| [2, 3].map(|id| s.revision(id).unwrap());
+        assert_eq!(revs(&first), [1, 1]);
+
+        let after = |patch| revs(&first.apply(&commit(2, vec![patch])).unwrap());
+        let mut paint = a;
+        paint.color = [1.0; 4];
+        assert_eq!(after(Patch::SetNode { node: paint }), [1, 1]);
+        let mut padded = a;
+        padded.padding = [4.0; 4];
+        assert_eq!(after(Patch::SetNode { node: padded }), [2, 1]);
+        let mut lit = child;
+        lit.color = [1.0; 4];
+        assert_eq!(after(Patch::SetNode { node: lit }), [2, 1]);
+        assert_eq!(after(Patch::SetNode { node: child }), [1, 1]); // unchanged
+        assert_eq!(after(Patch::Move { node: 4, parent: 3, before: None }), [2, 2]);
+        assert_eq!(after(Patch::Remove { node: 4 }), [2, 1]);
     }
 
     #[test]

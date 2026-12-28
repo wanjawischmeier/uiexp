@@ -1,10 +1,10 @@
-use proto::program::NodeId;
+use proto::program::{NodeId, NO_NODE};
 use proto::scene::{WireNode, WireText, WireVar};
 use std::{collections::HashMap, sync::Arc};
 
 pub(super) const CHUNK_SIZE: usize = 64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Handle {
     pub id: NodeId,
     pub generation: u64,
@@ -16,6 +16,7 @@ pub(super) struct Entry {
     pub node: WireNode,
     pub text: Option<WireText>,
     pub children: Arc<Vec<NodeId>>,
+    pub rev: u64, // of the content, kept up to date for regions only
 }
 
 /// Cloning shares storage until a patch changes it.
@@ -48,6 +49,16 @@ impl SceneVersion {
     }
     pub fn children(&self, id: NodeId) -> Option<&[NodeId]> {
         Some(self.entry(id)?.children.as_slice())
+    }
+    /// A flex or text node that gets its box from the scaffold (or is the root).
+    pub fn is_region(&self, id: NodeId) -> bool {
+        let Some(node) = self.node(id) else { return false };
+        !node.is_scaffold() && (node.parent == NO_NODE || self.node(node.parent).is_some_and(|p| p.is_scaffold()))
+    }
+    /// Changes whenever the content of this region does. Only meaningful for regions.
+    #[allow(dead_code)] // read by the per-region jobs of the next chunk
+    pub fn revision(&self, id: NodeId) -> Option<u64> {
+        Some(self.entry(id)?.rev)
     }
     pub(super) fn entry(&self, id: NodeId) -> Option<&Entry> {
         let slot = *self.index.get(&id)?;

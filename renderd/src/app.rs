@@ -71,7 +71,7 @@ pub(crate) struct App {
     needs_solve: bool,  // the scene or the window changed
     needs_submit: bool, // regions need a job
     needs_compose: bool,
-    atlas_gen: u64,
+    atlas_rev: u64, // of the uploaded atlas
     client_rects: u32,
     stats: Stats,
     pub(crate) total_frames: u64,
@@ -100,7 +100,7 @@ impl App {
             needs_solve: false,
             needs_submit: false,
             needs_compose: false,
-            atlas_gen: 0,
+            atlas_rev: 0,
             client_rects: 0,
             stats: Stats::default(),
             total_frames: 0,
@@ -214,9 +214,9 @@ impl App {
             }
             self.shown_version = result.version;
             // the atlas is uploaded exactly when the layout that refers to it goes on screen
-            if result.atlas.gen != self.atlas_gen && !result.atlas.pixels.is_empty() {
+            if result.atlas.rev != self.atlas_rev && !result.atlas.pixels.is_empty() {
                 gfx.upload_atlas(&result.atlas.pixels);
-                self.atlas_gen = result.atlas.gen;
+                self.atlas_rev = result.atlas.rev;
             }
             if let Some(old) = self.layout.replace(result) {
                 self.layout_worker.retire(old);

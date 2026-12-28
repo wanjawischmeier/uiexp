@@ -1,4 +1,6 @@
 use super::*;
+use crate::scene::Handle;
+use std::collections::HashSet;
 
 // ---------------------------------------------------------------------------------------
 // Engine (layout worker only)
@@ -56,7 +58,8 @@ impl ShapeKey {
 pub struct TextEngine {
     fonts: Vec<FontEntry>, // [0] = primary (metrics), the rest are fallbacks in priority order
     cache: HashMap<(u8, u32, u32), Option<Slot>>, // (font, glyph, physical size * 4) -> slot
-    shapes: HashMap<ShapeKey, Arc<Shaped>>,       // runs used by the previous scene
+    shapes: HashMap<ShapeKey, Arc<Shaped>>,       // shared by all regions
+    used: HashMap<Handle, Vec<Arc<Shaped>>>,      // the runs of each region's latest call
     packer: Packer,
     atlas: Arc<AtlasImage>,
     scale: f32,
@@ -150,8 +153,9 @@ impl TextEngine {
             fonts,
             cache: HashMap::new(),
             shapes: HashMap::new(),
+            used: HashMap::new(),
             packer: Packer::default(),
-            atlas: Arc::new(AtlasImage { gen: 0, pixels: vec![0; (ATLAS_SIZE * ATLAS_SIZE) as usize] }),
+            atlas: Arc::new(AtlasImage { epoch: 0, rev: 0, pixels: vec![0; (ATLAS_SIZE * ATLAS_SIZE) as usize] }),
             scale: 1.0,
             full: false,
             touched: false,
@@ -162,61 +166,98 @@ impl TextEngine {
         self.atlas.clone()
     }
 
-    /// Shape all texts of one job at once; the result is parallel to `texts`. `scale` is the
-    /// window scale factor: glyphs are rasterized at `size * scale`. A scale change or a
-    /// full atlas clears the atlas (and the shape cache); a full atlas reshapes once more.
-    pub fn shape_texts(&mut self, texts: &[Option<&WireText>], scale: f32) -> Vec<Option<Arc<Shaped>>> {
+    /// Changes when the atlas is cleared: everything shaped before is then invalid.
+    pub fn epoch(&self) -> u64 {
+        self.atlas.epoch
+    }
+
+    /// Forget the runs of regions that no longer exist.
+    pub fn retain_regions(&mut self, live: impl Fn(Handle) -> bool) {
+        self.used.retain(|&region, _| live(region));
+        self.drop_unused_runs();
+    }
+
+    fn drop_unused_runs(&mut self) {
+        // one reference is the map's own
+        self.shapes.retain(|_, run| Arc::strong_count(run) > 1);
+    }
+
+    /// Shape the texts of one region; the result is parallel to `texts`. The runs stay cached
+    /// until the region's next call. `scale` is the window scale factor: glyphs are
+    /// rasterized at `size * scale`. A scale change or a full atlas clears the atlas.
+    pub fn shape_texts(&mut self, region: Handle, texts: &[Option<&WireText>], scale: f32) -> Vec<Option<Arc<Shaped>>> {
         let scale = if scale.is_finite() { scale.clamp(0.5, 4.0) } else { 1.0 };
         if (scale - self.scale).abs() > 1e-3 {
             self.scale = scale;
             self.reset_atlas();
         }
-        for attempt in 0..2 {
+        self.used.remove(&region);
+        self.touched = false;
+        let mut retried = false;
+        loop {
             self.full = false;
-            self.touched = false;
-            let mut next: HashMap<ShapeKey, Arc<Shaped>> = HashMap::new();
             let mut out: Vec<Option<Arc<Shaped>>> = vec![None; texts.len()];
-            for (i, wt) in texts.iter().enumerate() {
+            let mut runs = Vec::new();
+            for (slot, wt) in out.iter_mut().zip(texts) {
                 let Some(wt) = *wt else { continue };
                 let key = ShapeKey::of(wt);
-                let hit = self.shapes.get(&key).cloned();
-                let sh = match hit {
-                    Some(s) => s,
+                let run = match self.shapes.get(&key) {
+                    Some(run) => run.clone(),
                     None => {
                         let was_full = std::mem::replace(&mut self.full, false);
-                        let s = Arc::new(self.shape(wt));
-                        let incomplete = self.full; // some glyph did not fit the atlas
-                        self.full |= was_full;
-                        if incomplete {
-                            out[i] = Some(s); // used now, but never cached
-                            continue;
+                        let run = Arc::new(self.shape(wt));
+                        // a run with glyphs that did not fit is used now, but never cached
+                        if !self.full {
+                            self.shapes.insert(key, run.clone());
                         }
-                        s
+                        self.full |= was_full;
+                        run
                     }
                 };
-                out[i] = Some(sh.clone());
-                next.insert(key, sh); // only runs used by this scene survive
+                runs.push(run.clone());
+                *slot = Some(run);
             }
-            self.shapes = next;
-            if !self.full {
-                return out;
-            }
-            if attempt == 1 {
+            if self.full {
+                if !retried && self.worth_resetting(&runs) {
+                    self.reset_atlas();
+                    self.touched = false;
+                    retried = true;
+                    continue;
+                }
                 warn!("text: glyph atlas too small for this scene; some glyphs are not drawn");
-                return out;
             }
-            self.reset_atlas();
+            self.used.insert(region, runs);
+            self.drop_unused_runs();
+            return out;
         }
-        unreachable!()
+    }
+
+    /// True if over a quarter of the cached glyphs belong to no live run, so a reset frees
+    /// real space. Right after a reset this is false, so a scene that cannot fit never makes
+    /// regions invalidate each other forever.
+    fn worth_resetting(&self, current: &[Arc<Shaped>]) -> bool {
+        let live: HashSet<[u32; 4]> = self
+            .used
+            .values()
+            .flatten()
+            .chain(current)
+            .flat_map(|run| &run.glyphs)
+            .filter_map(|g| g.slot)
+            .map(|s| s.uv.map(f32::to_bits))
+            .collect();
+        let cached = self.cache.values().filter(|s| s.is_some()).count();
+        live.len() * 4 < cached * 3
     }
 
     fn reset_atlas(&mut self) {
         self.cache.clear();
         self.shapes.clear(); // cached runs refer to atlas slots
+        self.used.clear();
         self.packer = Packer::default();
         let img = Arc::make_mut(&mut self.atlas);
         img.pixels.fill(0);
-        img.gen += 1;
+        img.epoch += 1;
+        img.rev += 1;
     }
 
     /// Font for `ch`: stay in the current font if it covers the char, else the first font
@@ -349,7 +390,7 @@ impl TextEngine {
         let (ax, ay) = self.packer.alloc(w, h).ok_or(())?;
         if !self.touched {
             self.touched = true;
-            Arc::make_mut(&mut self.atlas).gen += 1;
+            Arc::make_mut(&mut self.atlas).rev += 1;
         }
         let img = Arc::make_mut(&mut self.atlas);
         og.draw(|x, y, c| {
@@ -369,3 +410,22 @@ impl TextEngine {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regions_keep_their_own_runs() {
+        let Some(mut engine) = TextEngine::load() else { return }; // needs a system font
+        let (a, b) = (WireText::new(1, "alpha", 14.0).0, WireText::new(2, "beta", 14.0).0);
+        let mut shape = |id, text: &WireText| {
+            engine.shape_texts(Handle { id, generation: 1 }, &[Some(text)], 1.0)[0].clone().unwrap()
+        };
+        let first = shape(1, &a);
+        shape(2, &b);
+        assert!(Arc::ptr_eq(&first, &shape(1, &a)));
+        drop(first);
+        engine.retain_regions(|region| region.id == 2);
+        assert_eq!(engine.shapes.len(), 1);
+    }
+}
