@@ -264,3 +264,16 @@ pub mod caps {  // rough guesses, to be tuned by experiment
 - Text input primitive, virtualization primitives, surfaces for embeds.
 - The window manager.
 - All cap values (rough guesses for now).
+
+## Scaffolds and regions (milestone 2)
+
+These replace anything above about leased islands and whole-tree relayout. The full design is in `renderd-handoff.md`.
+
+- **Scaffold containers** (row, column, uniform grid, stack) are solved on the render thread, in the frame a commit or resize arrives. They sit at the root or inside another scaffold container. Sizes only flow downwards.
+- **Regions** are flex nodes (or text nodes) directly inside a scaffold, and a flex root. The box is binding; the content is laid out by the worker and clipped to it. At most `MAX_REGIONS`.
+- **The root** always fills the window.
+- **Hidden nodes keep their space.** Hidden regions are still laid out, so showing one takes one frame. Swap pages by putting them in a stack and toggling visibility.
+- **Composing:** the render thread draws the scaffold boxes of the newest scene and moves the newest region content into them. Content may be older than the boxes; it is then clipped to the new box. This is the only fallback until the ladder of milestone 3.
+- **Clipping** is per instance: the vertex shaders shrink each quad to its clip bounds.
+- **One job covers all regions** until milestone 3.
+- **App-placed containers** are not on the wire before milestone 5.
