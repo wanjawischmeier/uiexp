@@ -25,7 +25,9 @@ impl SceneVersion {
             if let Some(p) = parent {
                 flat.children[p].push(i);
             }
-            pending.extend(entry.children.iter().rev().map(|&c| (c, Some(i))));
+            // skeletons are not content: the render thread draws them itself
+            let content = entry.children.iter().rev().filter(|&&c| !self.is_skeleton_root(c));
+            pending.extend(content.map(|&c| (c, Some(i))));
         }
         flat
     }

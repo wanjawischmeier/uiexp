@@ -179,6 +179,22 @@ impl NodeSpec {
         self.0.inset = [px; 4];
         self
     }
+    /// Mark as the skeleton of the parent region: scaffold containers and empty boxes only.
+    pub fn skeleton(mut self) -> Self {
+        self.0.flags |= proto::scene::FLAG_SKELETON;
+        self
+    }
+    /// For regions: after a box change, keep the old content (clipped) until the new one is
+    /// ready, even if there is a skeleton.
+    pub fn fallback_clip_old(mut self) -> Self {
+        self.0.fallback = proto::scene::FALLBACK_CLIP_OLD;
+        self
+    }
+    /// For regions: after a box change, show only the background until the content is ready.
+    pub fn fallback_blank(mut self) -> Self {
+        self.0.fallback = proto::scene::FALLBACK_BLANK;
+        self
+    }
     /// Make the node take part in hit-testing.
     pub fn hit(mut self) -> Self {
         self.0.flags |= proto::scene::FLAG_HIT;

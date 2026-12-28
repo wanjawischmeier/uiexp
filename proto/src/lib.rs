@@ -18,7 +18,7 @@ pub mod shm;
 pub mod socket;
 
 pub const MAGIC: u32 = 0x5244_3031; // "RD01"
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 
 pub use caps::EVENT_CAPACITY;
 pub use clock::now_ns;

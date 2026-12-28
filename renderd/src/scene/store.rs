@@ -1,5 +1,6 @@
 use proto::program::{NodeId, NO_NODE};
-use proto::scene::{WireNode, WireText, WireVar};
+use proto::caps::MAX_DEPTH;
+use proto::scene::{WireNode, WireText, WireVar, FLAG_SKELETON};
 use std::{collections::HashMap, sync::Arc};
 
 pub(super) const CHUNK_SIZE: usize = 64;
@@ -53,7 +54,28 @@ impl SceneVersion {
     /// A flex or text node that gets its box from the scaffold (or is the root).
     pub fn is_region(&self, id: NodeId) -> bool {
         let Some(node) = self.node(id) else { return false };
-        !node.is_scaffold() && (node.parent == NO_NODE || self.node(node.parent).is_some_and(|p| p.is_scaffold()))
+        !node.is_scaffold()
+            && (node.parent == NO_NODE || self.node(node.parent).is_some_and(|p| p.is_scaffold()))
+            && !self.in_skeleton(id)
+    }
+    pub fn is_skeleton_root(&self, id: NodeId) -> bool {
+        self.node(id).is_some_and(|n| n.flags & FLAG_SKELETON != 0)
+    }
+    /// Whether the node is a skeleton or part of one.
+    pub fn in_skeleton(&self, id: NodeId) -> bool {
+        let mut cur = id;
+        for _ in 0..=MAX_DEPTH {
+            let Some(node) = self.node(cur) else { return false };
+            if node.flags & FLAG_SKELETON != 0 {
+                return true;
+            }
+            cur = node.parent;
+        }
+        false
+    }
+    /// The skeleton of a region.
+    pub fn skeleton(&self, region: NodeId) -> Option<NodeId> {
+        self.children(region)?.iter().copied().find(|&c| self.is_skeleton_root(c))
     }
     /// Changes whenever the content of this region does. Only meaningful for regions.
     pub fn revision(&self, id: NodeId) -> Option<u64> {

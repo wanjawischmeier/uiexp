@@ -25,6 +25,15 @@ pub const NODE_KIND_TEXT: u8 = 1; // leaf; its content is the node's WireText
 // other kinds (input, surface) stay reserved: rejected
 pub const FLAG_HIT: u32 = 1; // node takes part in hit-testing
 
+// The node is its region's skeleton: a direct child, made of scaffold containers and empty
+// boxes, drawn instead of the content while there is none for the region's box.
+pub const FLAG_SKELETON: u32 = 2;
+
+// What a region shows when its box changed and no layout for it exists yet.
+pub const FALLBACK_AUTO: u8 = 0; // the skeleton if there is one, else the old content, clipped
+pub const FALLBACK_CLIP_OLD: u8 = 1;
+pub const FALLBACK_BLANK: u8 = 2;
+
 pub const DIR_ROW: u8 = 0;
 
 pub const DIR_COLUMN: u8 = 1;
@@ -51,7 +60,7 @@ pub struct WireNode {
     pub justify: u8,     // 0 start, 1 center, 2 end, 3 space-between
     pub visible: u8, // hidden nodes keep their space
     pub layout: u8,  // LAYOUT_*
-    pub _pad: [u8; 1],
+    pub fallback: u8, // FALLBACK_*, regions only
     pub width: Len,
     pub height: Len,
     pub min_width: Len,
@@ -93,7 +102,7 @@ impl WireNode {
             justify: 0,
             visible: 1,
             layout: LAYOUT_FLEX,
-            _pad: [0; 1],
+            fallback: FALLBACK_AUTO,
             width: Len::AUTO,
             height: Len::AUTO,
             min_width: Len::AUTO,

@@ -4,7 +4,7 @@ use proto::{
     caps::{MAX_DEPTH, MAX_NODES, MAX_PATCHES, MAX_REGIONS, MAX_SIZE, MAX_TEXTS, MAX_VARS, MAX_WEIGHT, MIN_WEIGHT},
     program::{NodeId, NO_NODE},
     scene::{Commit, Patch, WireNode, LAYOUT_COLUMN, LAYOUT_FLEX, LAYOUT_GRID, LAYOUT_ROW, LAYOUT_STACK,
-        NODE_KIND_BOX, NODE_KIND_TEXT},
+        NODE_KIND_BOX, NODE_KIND_TEXT, FALLBACK_AUTO, FALLBACK_BLANK, FLAG_SKELETON},
 };
 use std::sync::Arc;
 
@@ -17,6 +17,7 @@ pub enum ApplyError {
     Structure,
     Text(NodeId),
     Layout(NodeId),
+    Skeleton(NodeId),
     GenerationExhausted,
 }
 
@@ -92,6 +93,10 @@ impl SceneVersion {
                     entry.node = node;
                     if old != node {
                         dirty.push((node.id, same_as_region_root(&old, &node)));
+                        // joining or leaving the content of the parent region
+                        if (old.flags ^ node.flags) & FLAG_SKELETON != 0 {
+                            dirty.push((node.parent, false));
+                        }
                         // the children may start or stop being regions
                         if old.layout != node.layout {
                             dirty.extend(entry.children.iter().map(|&c| (c, false)));
@@ -124,12 +129,28 @@ impl SceneVersion {
                     && std::str::from_utf8(&t.bytes[..t.len as usize]).is_ok() => { texts += 1; }
                 _ => return Err(ApplyError::Text(id)),
             }
-            let in_scaffold = match entry.node.parent {
+            let skeleton_root = entry.node.flags & FLAG_SKELETON != 0;
+            let in_skeleton = next.in_skeleton(id);
+            if skeleton_root {
+                // one per region, as a direct child
+                let parent = entry.node.parent;
+                let only = next.children(parent).is_some_and(|c| c.iter().filter(|&&c| next.is_skeleton_root(c)).count() == 1);
+                if !next.is_region(parent) || !only { return Err(ApplyError::Skeleton(id)); }
+            }
+            let plain = entry.node.kind == NODE_KIND_BOX && (entry.node.is_scaffold() || entry.children.is_empty());
+            if in_skeleton && !plain { return Err(ApplyError::Skeleton(id)); }
+            // a skeleton is the one place where scaffolds may sit inside a region
+            let in_scaffold = skeleton_root || match entry.node.parent {
                 NO_NODE => true,
                 p => next.entry(p).ok_or(ApplyError::Missing(p))?.node.is_scaffold(),
             };
             if !valid_layout(&entry.node, in_scaffold) { return Err(ApplyError::Layout(id)); }
-            if in_scaffold && !entry.node.is_scaffold() { regions += 1; }
+            let region = in_scaffold && !in_skeleton && !entry.node.is_scaffold();
+            let fallback = entry.node.fallback;
+            if fallback > FALLBACK_BLANK || (fallback != FALLBACK_AUTO && !region) {
+                return Err(ApplyError::Layout(id));
+            }
+            if region { regions += 1; }
             let mut cur = id;
             let mut depth = 0;
             while cur != NO_NODE {
@@ -153,6 +174,8 @@ impl SceneVersion {
     fn stamp(&mut self, id: NodeId, root_unaffected: bool, rev: u64) {
         let mut cur = id;
         for _ in 0..=MAX_DEPTH {
+            // nothing in a skeleton is content
+            if self.is_skeleton_root(cur) { return; }
             if self.is_region(cur) {
                 // a region's own paint is drawn by the render thread from the newest scene
                 if !(root_unaffected && cur == id) {
@@ -362,6 +385,35 @@ mod validation_tests {
         assert_eq!(reject(many.clone()), None);
         many.push(insert(1000, 1));
         assert_eq!(reject(many), Some(ApplyError::Capacity));
+    }
+
+    #[test]
+    fn skeletons_are_restricted_and_are_not_content() {
+        let column = put(1, NO_NODE, |n| n.layout = LAYOUT_COLUMN);
+        let skeleton = |id, parent| {
+            let mut node = WireNode::new(id, parent);
+            (node.flags, node.layout) = (FLAG_SKELETON, LAYOUT_COLUMN);
+            Patch::Insert { node, before: None, text: None }
+        };
+        let good = vec![column, insert(2, 1), skeleton(3, 2), insert(4, 3)];
+        let scene = SceneVersion::default().apply(&Commit { seq: 1, ack_seq: 0, patches: good.clone() }).unwrap();
+        assert!(scene.is_region(2) && !scene.is_region(4));
+        assert_eq!(scene.skeleton(2), Some(3));
+        assert_eq!(scene.flatten_from(2).nodes.len(), 1);
+        let mut lit = WireNode::new(4, 3);
+        lit.color = [1.0; 4];
+        let next = scene.apply(&Commit { seq: 2, ack_seq: 0, patches: vec![Patch::SetNode { node: lit }] }).unwrap();
+        assert_eq!(next.revision(2), Some(1));
+
+        let with = |extra| reject(good.iter().copied().chain([extra]).collect());
+        assert_eq!(with(skeleton(5, 2)).map(|e| matches!(e, ApplyError::Skeleton(_))), Some(true));
+        assert_eq!(with(skeleton(5, 1)), Some(ApplyError::Skeleton(5)));
+        assert_eq!(with(insert(5, 4)), Some(ApplyError::Skeleton(4)));
+        let text = WireText::new(5, "no", 14.0).0;
+        assert_eq!(with(text_node(5, 3, Some(text))), Some(ApplyError::Skeleton(5)));
+        assert_eq!(reject(vec![put(1, NO_NODE, |n| n.flags = FLAG_SKELETON)]), Some(ApplyError::Skeleton(1)));
+        let odd = put(1, NO_NODE, |n| (n.layout, n.fallback) = (LAYOUT_COLUMN, FALLBACK_BLANK));
+        assert_eq!(reject(vec![odd]), Some(ApplyError::Layout(1)));
     }
 
     #[test]

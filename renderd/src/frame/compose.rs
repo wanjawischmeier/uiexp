@@ -1,23 +1,25 @@
 //! Builds the draw list: scaffold boxes, with each region's content moved into its box and
-//! clipped to it. Cost is bounded by MAX_NODES rects and MAX_GLYPHS quads.
+//! clipped to it, or the region's fallback. Cost is bounded by MAX_NODES rects and MAX_GLYPHS quads.
 
-use super::RegionCache;
+use super::{ladder::Rung, RegionCache};
 use crate::gfx::{Rect, MAX_RECTS};
-use crate::layout::{intersect, Placed};
+use crate::layout::{intersect, Placed, Scaffold};
 use crate::scene::SceneVersion;
 use crate::text::{Batch, GlyphInst, GlyphList, MAX_GLYPHS};
 use crate::worker::RegionLayout;
-use proto::caps::MAX_TEXTS;
+use proto::{caps::MAX_TEXTS, scene::WireNode};
 
 /// What gets uploaded. Reused, so composing does not allocate.
 pub struct DrawList {
     pub rects: Vec<Rect>,
     pub glyphs: GlyphList,
+    skeleton: Scaffold, // scratch for solving skeletons
 }
 
 impl DrawList {
     pub fn new() -> DrawList {
         DrawList {
+            skeleton: Scaffold::new(),
             rects: Vec::with_capacity(MAX_RECTS),
             glyphs: GlyphList {
                 quads: Vec::with_capacity(MAX_GLYPHS),
@@ -33,9 +35,19 @@ impl DrawList {
     }
 }
 
-/// `placed` must be the scaffold solve of `scene`. Cached content may be from an older
-/// version: a region without content shows only its own box.
-pub fn compose(scene: &SceneVersion, placed: &[Placed], cache: &RegionCache, out: &mut DrawList) {
+fn paint(node: &WireNode, at: &Placed) -> Rect {
+    Rect {
+        x: at.rect.x, y: at.rect.y, w: at.rect.w, h: at.rect.h,
+        color: node.color,
+        radius: node.radius,
+        border_width: node.border_width,
+        border_color: node.border_color,
+        clip: at.clip,
+    }
+}
+
+/// `placed` must be the scaffold solve of `scene`.
+pub fn compose(scene: &SceneVersion, placed: &[Placed], cache: &mut RegionCache, scale: f32, out: &mut DrawList) {
     out.clear();
     for at in placed {
         if !at.visible {
@@ -45,19 +57,27 @@ pub fn compose(scene: &SceneVersion, placed: &[Placed], cache: &RegionCache, out
         if out.rects.len() >= MAX_RECTS {
             break;
         }
-        out.rects.push(Rect {
-            x: at.rect.x, y: at.rect.y, w: at.rect.w, h: at.rect.h,
-            color: node.color,
-            radius: node.radius,
-            border_width: node.border_width,
-            border_color: node.border_color,
-            clip: at.clip,
-        });
+        out.rects.push(paint(node, at));
         if !at.region {
             continue;
         }
-        if let Some(content) = scene.handle(at.id).and_then(|h| cache.content(h)) {
-            append(content, at, out);
+        let Some(handle) = scene.handle(at.id) else { continue };
+        let skeleton = scene.skeleton(at.id);
+        match cache.choose(handle, node.fallback, skeleton.is_some()) {
+            (_, Some(content)) => append(content, at, out),
+            (Rung::Skeleton, None) => {
+                let Some(id) = skeleton else { continue };
+                out.skeleton.solve_skeleton(scene, at, id, scale);
+                for boxed in out.skeleton.placed().iter().filter(|p| p.visible) {
+                    if out.rects.len() >= MAX_RECTS {
+                        break;
+                    }
+                    if let Some(node) = scene.node(boxed.id) {
+                        out.rects.push(paint(node, boxed));
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -98,6 +118,26 @@ mod tests {
     use proto::{program::NO_NODE, scene::{Commit, Patch, WireNode, LAYOUT_ROW}};
 
     #[test]
+    fn a_region_without_content_shows_its_skeleton() {
+        let mut root = WireNode::new(1, NO_NODE);
+        root.layout = LAYOUT_ROW;
+        let region = WireNode::new(2, 1);
+        let mut skeleton = WireNode::new(3, 2);
+        (skeleton.flags, skeleton.layout) = (proto::scene::FLAG_SKELETON, proto::scene::LAYOUT_COLUMN);
+        let mut bar = WireNode::new(4, 3);
+        (bar.weight, bar.min_size, bar.max_size) = (0.0, 24.0, 24.0);
+        let patches = [root, region, skeleton, bar].map(|node| Patch::Insert { node, before: None, text: None });
+        let scene = SceneVersion::default().apply(&Commit { seq: 1, ack_seq: 0, patches: patches.to_vec() }).unwrap();
+        let mut solver = Scaffold::new();
+        solver.solve(&scene, (150.0, 50.0), 1.0);
+        let (mut cache, mut out) = (RegionCache::new(), DrawList::new());
+        cache.update(&scene, solver.placed(), 1.0, |_| {});
+        compose(&scene, solver.placed(), &mut cache, 1.0, &mut out);
+        assert_eq!(out.rects.len(), 4); // root, region, skeleton, bar
+        assert_eq!((out.rects[3].w, out.rects[3].h), (150.0, 24.0));
+    }
+
+    #[test]
     fn region_content_moves_into_its_box_and_is_clipped() {
         let mut root = WireNode::new(1, NO_NODE);
         root.layout = LAYOUT_ROW;
@@ -125,7 +165,7 @@ mod tests {
         let mut cache = RegionCache::new();
         cache.update(&scene, solver.placed(), 1.0, |_| {});
         cache.accept(content, |_| {});
-        compose(&scene, solver.placed(), &cache, &mut out);
+        compose(&scene, solver.placed(), &mut cache, 1.0, &mut out);
         assert_eq!(out.rects.len(), 4); // root, left, right, right's child
         assert_eq!((out.rects[3].x, out.rects[3].y), (110.0, 10.0));
         assert_eq!(out.rects[3].clip, [100.0, 0.0, 150.0, 50.0]);

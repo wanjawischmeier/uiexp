@@ -99,6 +99,24 @@ impl Scaffold {
             visible: root.visible != 0,
             region: !root.is_scaffold(),
         });
+        self.run(scene, scale);
+    }
+
+    /// Solve the skeleton `id` inside the box of its region, within the region's padding.
+    pub fn solve_skeleton(&mut self, scene: &SceneVersion, region: &Placed, id: NodeId, scale: f32) {
+        self.clear();
+        let (Some(parent), Some(node)) = (scene.node(region.id), scene.node(id)) else { return };
+        self.pending.push(Placed {
+            id,
+            rect: snap(shrink(region.rect, parent.padding), scale),
+            clip: intersect(region.clip, region.rect),
+            visible: region.visible && node.visible != 0,
+            region: false,
+        });
+        self.run(scene, scale);
+    }
+
+    fn run(&mut self, scene: &SceneVersion, scale: f32) {
         while let Some(next) = self.pending.pop() {
             if self.placed.len() >= MAX_NODES {
                 break;

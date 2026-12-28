@@ -242,7 +242,7 @@ impl App {
             }
             // 5. compose: the boxes of this scene version, with the newest content there is
             if self.needs_compose {
-                frame::compose(&scene, self.scaffold.placed(), &self.cache, &mut self.draw);
+                frame::compose(&scene, self.scaffold.placed(), &mut self.cache, gfx.scale(), &mut self.draw);
                 gfx.upload_client(&self.draw.rects, &self.draw.glyphs);
                 self.client_rects = self.draw.rects.len() as u32;
                 self.needs_compose = false;

@@ -1,5 +1,6 @@
 //! The newest content of each region, and which regions need a job. Render thread only.
 
+use super::ladder::{self, Rung};
 use crate::layout::Placed;
 use crate::scene::{Handle, SceneVersion};
 use crate::worker::{Inputs, RegionLayout};
@@ -11,6 +12,8 @@ struct Region {
     visible: bool,
     requested: bool, // nothing to submit: a job is under way or the content matches
     content: Option<RegionLayout>,
+    #[allow(dead_code)] // for the stats of the next chunk, and later hit-testing
+    rung: Rung, // shown at the last compose
     pass: u64, // of the last update that saw this region
 }
 
@@ -39,7 +42,20 @@ impl RegionCache {
         }
     }
 
-    pub fn content(&self, handle: Handle) -> Option<&RegionLayout> {
+    /// Pick and record the region's rung. The content is what to draw on it, if any.
+    pub fn choose(&mut self, handle: Handle, fallback: u8, has_skeleton: bool) -> (Rung, Option<&RegionLayout>) {
+        let Some(region) = self.regions.get_mut(&handle) else { return (Rung::Blank, None) };
+        let fit = region.content.as_ref().map(|c| ladder::fit(c.inputs, region.wanted));
+        region.rung = ladder::select(fit, fallback, has_skeleton);
+        let content = match region.rung {
+            Rung::Final | Rung::Previous | Rung::ClipOld => region.content.as_ref(),
+            Rung::Skeleton | Rung::Blank => None,
+        };
+        (region.rung, content)
+    }
+
+    #[cfg(test)]
+    fn content(&self, handle: Handle) -> Option<&RegionLayout> {
         self.regions.get(&handle)?.content.as_ref()
     }
 
@@ -55,6 +71,7 @@ impl RegionCache {
                 visible: at.visible,
                 requested: false,
                 content: None,
+                rung: Rung::Blank,
                 pass,
             });
             if region.wanted != wanted {
@@ -102,8 +119,9 @@ impl RegionCache {
             }
         }
         let Some(region) = self.regions.get_mut(&layout.handle) else { return retire(layout) };
-        // a late result never replaces content that matches
-        if region.matches() && layout.inputs != region.wanted {
+        // a late result never replaces content that fits better
+        let wanted = region.wanted;
+        if region.content.as_ref().is_some_and(|c| ladder::fit(c.inputs, wanted) > ladder::fit(layout.inputs, wanted)) {
             return retire(layout);
         }
         region.requested |= layout.inputs == region.wanted;
