@@ -8,6 +8,7 @@ struct VsIn {
     @location(0) rect: vec4<f32>,
     @location(1) uv: vec4<f32>,
     @location(2) color: vec4<f32>,
+    @location(3) clip: vec4<f32>, // min x, min y, max x, max y
 }
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -22,10 +23,10 @@ fn vs(v: VsIn) -> VsOut {
         vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
     );
     let c = corners[v.vi];
-    let p = v.rect.xy + c * v.rect.zw;
+    let p = clamp(v.rect.xy + c * v.rect.zw, v.clip.xy, v.clip.zw);
     var o: VsOut;
     o.pos = vec4<f32>(p.x / g.res.x * 2.0 - 1.0, 1.0 - p.y / g.res.y * 2.0, 0.0, 1.0);
-    o.uv = mix(v.uv.xy, v.uv.zw, c);
+    o.uv = mix(v.uv.xy, v.uv.zw, (p - v.rect.xy) / max(v.rect.zw, vec2<f32>(1e-6)));
     o.color = v.color;
     return o;
 }

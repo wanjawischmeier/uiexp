@@ -1,4 +1,5 @@
 mod app;
+mod frame;
 mod gfx;
 mod ipc;
 mod layout;

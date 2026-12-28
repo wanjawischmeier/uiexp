@@ -9,8 +9,8 @@ use taffy::prelude::*;
 use taffy::tree::NodeId as TNode;
 
 mod flex;
-#[allow(dead_code)] // wired up in chunk 2.2
 mod scaffold;
 mod style;
 
 pub use flex::*;
+pub use scaffold::{intersect, Placed, Scaffold};

@@ -1,7 +1,7 @@
 use super::SceneVersion;
-use proto::{program::{NodeId, NO_NODE}, scene::{WireNode, WireText}};
+use proto::{program::NodeId, scene::{WireNode, WireText}};
 
-/// A scene version in preorder, for one layout pass: the root is index 0, parents precede
+/// A subtree in preorder, for one layout pass: its root is index 0, parents precede
 /// children and siblings keep their order. All vectors are parallel.
 pub struct FlatScene<'a> {
     pub nodes: Vec<&'a WireNode>,
@@ -11,17 +11,10 @@ pub struct FlatScene<'a> {
 }
 
 impl SceneVersion {
-    /// O(nodes). Call off the render thread.
-    pub fn flatten(&self) -> FlatScene<'_> {
-        let n = self.index.len();
-        let mut flat = FlatScene {
-            nodes: Vec::with_capacity(n),
-            texts: Vec::with_capacity(n),
-            parent: Vec::with_capacity(n),
-            children: Vec::with_capacity(n),
-        };
-        let root = self.index.keys().copied().find(|&id| self.node(id).is_some_and(|n| n.parent == NO_NODE));
-        let mut pending: Vec<(NodeId, Option<usize>)> = root.into_iter().map(|id| (id, None)).collect();
+    /// The subtree at `root`. O(subtree). Call off the render thread.
+    pub fn flatten_from(&self, root: NodeId) -> FlatScene<'_> {
+        let mut flat = FlatScene { nodes: Vec::new(), texts: Vec::new(), parent: Vec::new(), children: Vec::new() };
+        let mut pending: Vec<(NodeId, Option<usize>)> = vec![(root, None)];
         while let Some((id, parent)) = pending.pop() {
             let Some(entry) = self.entry(id) else { continue };
             let i = flat.nodes.len();
@@ -41,17 +34,20 @@ impl SceneVersion {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proto::scene::{Commit, Patch};
+    use proto::{program::NO_NODE, scene::{Commit, Patch}};
 
     #[test]
     fn preorder_keeps_sibling_order() {
         let insert = |id, parent| Patch::Insert { node: WireNode::new(id, parent), before: None, text: None };
         let patches = vec![insert(1, NO_NODE), insert(2, 1), insert(3, 1), insert(4, 2)];
         let scene = SceneVersion::default().apply(&Commit { seq: 1, ack_seq: 0, patches }).unwrap();
-        let flat = scene.flatten();
+        let flat = scene.flatten_from(1);
         assert_eq!(flat.nodes.iter().map(|n| n.id).collect::<Vec<_>>(), [1, 2, 4, 3]);
         assert_eq!(flat.parent, [None, Some(0), Some(1), Some(0)]);
         assert_eq!(flat.children[0], [1, 3]);
-        assert!(SceneVersion::default().flatten().nodes.is_empty());
+        let sub = scene.flatten_from(2);
+        assert_eq!(sub.nodes.iter().map(|n| n.id).collect::<Vec<_>>(), [2, 4]);
+        assert_eq!(sub.parent, [None, Some(0)]);
+        assert!(scene.flatten_from(99).nodes.is_empty());
     }
 }

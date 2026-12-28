@@ -5,8 +5,8 @@
 //! - `TextEngine` lives on the layout worker. It splits every text node into runs
 //!   (bidi level x font), shapes each run, makes sure each glyph is in the atlas, and hands
 //!   out `Arc<Shaped>`. Unchanged runs come from a cache.
-//! - The render thread only runs `break_lines` / `measure` / `place` / `emit_glyphs` over
-//!   those cached runs. Cost is bounded by MAX_TEXTS * MAX_RUN_GLYPHS.
+//!   It also breaks lines and emits region-local glyph quads; the render thread only moves
+//!   and clips those quads.
 //!
 //! Units: advances, metrics and slots are in logical px. Bitmaps are rasterized at
 //! `size * scale` (physical px) and glyph origins are snapped to the physical pixel grid.
@@ -19,8 +19,7 @@ use ab_glyph::{point, Font, FontRef, GlyphId, PxScale};
 use bytemuck::{Pod, Zeroable};
 use log::{info, warn};
 use proto::scene::{WireText, MAX_TEXTS, MAX_TEXT_BYTES, TEXT_ALIGN_MASK, TEXT_ALIGN_SHIFT, TEXT_WRAP};
-use crate::gfx::Rect;
-use crate::scene::FlatScene;
+use crate::gfx::{Rect, NO_CLIP};
 use std::{collections::HashMap, ops::Range, sync::Arc};
 use unicode_bidi::BidiInfo;
 

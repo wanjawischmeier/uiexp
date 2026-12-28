@@ -51,18 +51,18 @@ fn definite(w: f32, h: f32) -> Size<AvailableSpace> {
     Size { width: AvailableSpace::Definite(w), height: AvailableSpace::Definite(h) }
 }
 
-/// Lay out the whole scene. The root fills `root_size` unless it declares a size. `texts`
-/// is parallel to the nodes (shorter or empty = no text).
-pub fn full_layout_text(
+/// Lay out one region. `size` is the box of the root and is binding. `texts` is parallel to
+/// the nodes (shorter or empty = no text).
+pub fn layout_region(
     scene: &FlatScene,
-    root_size: (f32, f32),
+    size: (f32, f32),
     texts: &[Option<Arc<Shaped>>],
 ) -> Result<Solved, LayoutError> {
     let n = scene.nodes.len();
     if n == 0 {
         return Ok(Solved::default());
     }
-    let (rw, rh) = (sane(root_size.0), sane(root_size.1));
+    let (rw, rh) = (sane(size.0), sane(size.1));
     let mut tree: Tree = TaffyTree::new();
     tree.disable_rounding();
 
@@ -71,12 +71,9 @@ pub fn full_layout_text(
         let nd = scene.nodes[i];
         let mut style = base_style(nd);
         if i == 0 {
-            if nd.width.kind == 0 {
-                style.size.width = Dimension::length(rw);
-            }
-            if nd.height.kind == 0 {
-                style.size.height = Dimension::length(rh);
-            }
+            style.size = Size { width: Dimension::length(rw), height: Dimension::length(rh) };
+            style.min_size = Size { width: LengthPercentageAuto::auto(), height: LengthPercentageAuto::auto() };
+            style.max_size = Size { width: LengthPercentageAuto::auto(), height: LengthPercentageAuto::auto() };
         }
         tn[i] = Some(match texts.get(i).and_then(|t| t.clone()) {
             Some(sh) if scene.children[i].is_empty() => tree.new_leaf_with_context(style, sh).map_err(te)?,
@@ -141,8 +138,8 @@ mod tests {
     #[test]
     fn full_layout_of_the_divider_scene() {
         let scene = divider_scene(false);
-        let flat = scene.flatten();
-        let s = full_layout_text(&flat, (800.0, 600.0), &[]).unwrap();
+        let flat = scene.flatten_from(1);
+        let s = layout_region(&flat, (800.0, 600.0), &[]).unwrap();
         let r = |id: NodeId| s.rects[flat.nodes.iter().position(|n| n.id == id).unwrap()];
         assert_eq!((r(3).x, r(3).w, r(3).h), (0.0, 300.0, 600.0));
         assert_eq!((r(4).x, r(4).w), (300.0, 8.0));
@@ -153,7 +150,7 @@ mod tests {
     #[test]
     fn layout_survives_hostile_values() {
         let scene = divider_scene(true);
-        let s = full_layout_text(&scene.flatten(), (800.0, 600.0), &[]).unwrap();
+        let s = layout_region(&scene.flatten_from(1), (800.0, 600.0), &[]).unwrap();
         assert!(s.rects.iter().all(|r| r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite()));
     }
 }

@@ -7,7 +7,7 @@
 use log::{debug, error, info, warn};
 mod rect;
 
-pub use rect::{Rect, MAX_RECTS};
+pub use rect::{Rect, MAX_RECTS, NO_CLIP};
 use std::{sync::Arc, time::Duration, time::Instant};
 use winit::window::Window;
 
@@ -158,7 +158,7 @@ impl Gfx {
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: RECT_BYTES,
                     step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x2, 3 => Float32x4],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x2, 3 => Float32x4, 4 => Float32x4],
                 }],
             },
             fragment: Some(wgpu::FragmentState {
@@ -256,7 +256,7 @@ impl Gfx {
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: GLYPH_BYTES,
                     step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4],
                 }],
             },
             fragment: Some(wgpu::FragmentState {

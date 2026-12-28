@@ -10,6 +10,7 @@ struct VsIn {
     @location(1) color: vec4<f32>,
     @location(2) shape: vec2<f32>,
     @location(3) border_color: vec4<f32>,
+    @location(4) clip: vec4<f32>, // min x, min y, max x, max y
 }
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -27,11 +28,12 @@ fn vs(v: VsIn) -> VsOut {
         vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
     );
     let c = corners[v.vi];
-    let p = v.rect.xy + c * v.rect.zw;
+    // clipping shrinks the quad; `local` still refers to the whole rect
+    let p = clamp(v.rect.xy + c * v.rect.zw, v.clip.xy, v.clip.zw);
     var o: VsOut;
     o.pos = vec4<f32>(p.x / g.res.x * 2.0 - 1.0, 1.0 - p.y / g.res.y * 2.0, 0.0, 1.0);
     o.color = v.color;
-    o.local = c;
+    o.local = (p - v.rect.xy) / max(v.rect.zw, vec2<f32>(1e-6));
     o.size = v.rect.zw;
     o.shape = v.shape;
     o.border_color = v.border_color;

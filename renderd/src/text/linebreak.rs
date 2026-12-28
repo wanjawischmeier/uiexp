@@ -172,7 +172,7 @@ pub fn emit_glyphs(texts: &[Option<Arc<Shaped>>], hidden: &[bool], rects: &[Rect
         let start = out.quads.len();
         place(sh, r.w, |gx, gy, slot| {
             if out.quads.len() < MAX_GLYPHS {
-                out.quads.push(GlyphInst { rect: [r.x + gx, r.y + gy, slot.w, slot.h], uv: slot.uv, color: sh.color });
+                out.quads.push(GlyphInst { rect: [r.x + gx, r.y + gy, slot.w, slot.h], uv: slot.uv, color: sh.color, clip: NO_CLIP });
             }
         });
         if out.quads.len() > start {

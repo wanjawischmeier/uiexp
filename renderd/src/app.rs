@@ -1,4 +1,4 @@
-use crate::{gfx, ipc, worker};
+use crate::{frame, gfx, ipc, layout::Scaffold, worker};
 use gfx::{Gfx, Rect};
 use ipc::IpcEvent;
 use log::{debug, info, warn};
@@ -65,7 +65,12 @@ pub(crate) struct App {
     layout_worker: worker::LayoutWorker,
     layout_version: u64, // of the newest submitted job
     shown_version: u64,  // only results newer than this may go on screen
-    needs_layout: bool,
+    scaffold: Scaffold,  // boxes of the current scene version
+    layout: Option<worker::LayoutResult>, // newest region contents
+    draw: frame::DrawList,
+    needs_solve: bool,  // the scene or the window changed
+    needs_submit: bool, // regions need a job
+    needs_compose: bool,
     atlas_gen: u64,
     client_rects: u32,
     stats: Stats,
@@ -89,7 +94,12 @@ impl App {
             layout_worker: worker::LayoutWorker::new(),
             layout_version: 0,
             shown_version: 0,
-            needs_layout: false,
+            scaffold: Scaffold::new(),
+            layout: None,
+            draw: frame::DrawList::new(),
+            needs_solve: false,
+            needs_submit: false,
+            needs_compose: false,
             atlas_gen: 0,
             client_rects: 0,
             stats: Stats::default(),
@@ -107,10 +117,17 @@ impl App {
     /// Take the client's content off screen and reject jobs that are still in flight.
     fn clear_client(&mut self) {
         self.client_rects = 0;
-        self.needs_layout = false;
+        self.needs_solve = false;
+        self.needs_submit = false;
+        self.needs_compose = false;
         self.shown_version = self.layout_version;
+        self.scaffold.clear();
+        self.draw.clear();
+        if let Some(old) = self.layout.take() {
+            self.layout_worker.retire(old);
+        }
         if let Some(g) = self.gfx.as_mut() {
-            g.upload_client(&[], &Default::default());
+            g.upload_client(&self.draw.rects, &self.draw.glyphs);
         }
     }
 
@@ -180,7 +197,7 @@ impl App {
             if s.inbox.poll() {
                 s.seq = s.inbox.current().map_or(0, |v| v.seq());
                 s.last_update = Some(now);
-                self.needs_layout = true;
+                self.needs_solve = true;
                 self.stats.updates += 1;
                 debug!("retained scene published: session {} seq {}", s.id, s.seq);
             }
@@ -188,38 +205,58 @@ impl App {
 
         let Some(gfx) = self.gfx.as_mut() else { return };
 
-        // 3. layout jobs and results (never blocks; a busy mailbox is retried next frame)
-        if self.needs_layout {
-            match self.session.as_ref().and_then(|s| s.inbox.current_arc()) {
-                Some(scene) => {
-                    self.layout_version += 1;
-                    self.needs_layout = !self.layout_worker.submit_scene(self.layout_version, scene, gfx.logical_size(), gfx.scale());
-                }
-                None => self.needs_layout = false,
-            }
-        }
+        // 3. layout results (never blocks)
         while let Some(result) = self.layout_worker.try_result() {
-            match result {
-                Ok(d) => {
-                    if d.version > self.shown_version {
-                        self.shown_version = d.version;
-                        gfx.upload_client(&d.rects, &d.glyphs);
-                        // the atlas is uploaded exactly when the layout that refers to it goes on screen
-                        if d.atlas.gen != self.atlas_gen && !d.atlas.pixels.is_empty() {
-                            gfx.upload_atlas(&d.atlas.pixels);
-                            self.atlas_gen = d.atlas.gen;
-                        }
-                        self.client_rects = d.rects.len() as u32;
-                    } else {
-                        debug!("discarding stale layout result (version {})", d.version);
-                    }
-                    self.layout_worker.retire(d);
+            if result.version <= self.shown_version {
+                debug!("discarding stale layout result (version {})", result.version);
+                self.layout_worker.retire(result);
+                continue;
+            }
+            self.shown_version = result.version;
+            // the atlas is uploaded exactly when the layout that refers to it goes on screen
+            if result.atlas.gen != self.atlas_gen && !result.atlas.pixels.is_empty() {
+                gfx.upload_atlas(&result.atlas.pixels);
+                self.atlas_gen = result.atlas.gen;
+            }
+            if let Some(old) = self.layout.replace(result) {
+                self.layout_worker.retire(old);
+            }
+            self.needs_compose = true;
+        }
+
+        if let Some(scene) = self.session.as_ref().and_then(|s| s.inbox.current_arc()) {
+            // 4. scaffold
+            if self.needs_solve {
+                self.scaffold.solve(&scene, gfx.logical_size(), gfx.scale());
+                self.needs_solve = false;
+                self.needs_submit = true;
+                self.needs_compose = true;
+            }
+            // 5. compose: the boxes of this scene version, with the newest content there is
+            if self.needs_compose {
+                let regions = self.layout.as_ref().map_or(&[][..], |l| l.regions.as_slice());
+                frame::compose(&scene, self.scaffold.placed(), regions, &mut self.draw);
+                gfx.upload_client(&self.draw.rects, &self.draw.glyphs);
+                self.client_rects = self.draw.rects.len() as u32;
+                self.needs_compose = false;
+            }
+            // a busy mailbox is retried next frame
+            if self.needs_submit {
+                let regions = self
+                    .scaffold
+                    .placed()
+                    .iter()
+                    .filter(|p| p.region)
+                    .filter_map(|p| Some(worker::RegionBox { handle: scene.handle(p.id)?, w: p.rect.w, h: p.rect.h }))
+                    .collect();
+                if self.layout_worker.submit(self.layout_version + 1, scene.clone(), regions, gfx.scale()) {
+                    self.layout_version += 1;
+                    self.needs_submit = false;
                 }
-                Err(e) => warn!("layout worker: {e}"),
             }
         }
 
-        // 4. renderd -> client state
+        // 6. renderd -> client state
         let (lw, lh) = gfx.logical_size();
         if let Some(s) = &self.session {
             s.shm.set_window(lw as u32, lh as u32);
@@ -228,7 +265,7 @@ impl App {
             s.shm.header().dropped_frames.store(self.dropped_frames.min(u32::MAX as u64) as u32, Ordering::Relaxed);
         }
 
-        // 5. renderd-local overlay: proves the daemon keeps animating independent of the app
+        // 7. renderd-local overlay: proves the daemon keeps animating independent of the app
         let link_color = match &self.session {
             None => RED,
             Some(s) => match s.last_update {
@@ -247,7 +284,7 @@ impl App {
             Rect { x: lw - 24.0, y: 8.0, w: 16.0, h: 16.0, color: link_color, ..Rect::default() },
         ];
 
-        // 6. draw
+        // 8. draw
         if let Some(timing) = gfx.render(self.client_rects, &overlay, (lw, lh)) {
             self.total_frames += 1;
             self.stats.frames += 1;
@@ -344,11 +381,11 @@ impl ApplicationHandler for App {
                 if let Some(g) = self.gfx.as_mut() {
                     g.resize(s.width, s.height);
                 }
-                self.needs_layout = true;
+                self.needs_solve = true;
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 info!("scale factor changed to {scale_factor}");
-                self.needs_layout = true; // reshape at the new physical size
+                self.needs_solve = true; // reshape at the new physical size
             }
             WindowEvent::Occluded(o) => info!("occluded: {o}"),
             WindowEvent::Focused(f) => debug!("focused: {f}"),

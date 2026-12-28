@@ -54,6 +54,7 @@ pub struct GlyphInst {
     pub rect: [f32; 4], // x y w h, logical px
     pub uv: [f32; 4],
     pub color: [f32; 4],
+    pub clip: [f32; 4], // min x, min y, max x, max y
 }
 
 /// Paint-order interleaving: draw rect instances `[previous rects_end, rects_end)`, then the
