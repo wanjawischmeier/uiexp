@@ -1,8 +1,8 @@
-use crate::{frame, gfx, ipc, layout::Scaffold, worker};
+use crate::{frame, gfx, ipc, layout::Scaffold, scene::SceneVersion, text::AtlasImage, worker};
 use gfx::{Gfx, Rect};
 use ipc::IpcEvent;
 use log::{debug, info, warn};
-use proto::Shm;
+use proto::{program::NodeId, Shm};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -34,6 +34,8 @@ const GREEN: [f32; 4] = [0.2, 0.9, 0.3, 1.0];
 const YELLOW: [f32; 4] = [0.95, 0.8, 0.1, 1.0];
 const RED: [f32; 4] = [0.95, 0.2, 0.2, 1.0];
 
+const RUNGS: [&str; 5] = ["final", "previous", "skeleton", "clip_old", "blank"]; // as `frame::Rung`
+
 /// Per-second statistics, reset after each report.
 #[derive(Default)]
 struct Stats {
@@ -46,6 +48,11 @@ struct Stats {
     acquire_max_us: u64,
     present_max_us: u64,
     updates: u32,
+    missed_deadlines: u32,
+    jobs: u32,
+    latency_sum_us: u64,
+    latency_max_us: u64,
+    rungs: Vec<(NodeId, [u32; RUNGS.len()])>, // frames shown on each rung, per region
 }
 
 struct Session {
@@ -67,6 +74,7 @@ pub(crate) struct App {
     scaffold: Scaffold,        // boxes of the current scene version
     cache: frame::RegionCache, // newest region contents
     draw: frame::DrawList,
+    deadline: frame::Deadline,
     needs_solve: bool,  // the scene or the window changed
     needs_submit: bool, // regions need a job
     needs_compose: bool,
@@ -95,6 +103,7 @@ impl App {
             scaffold: Scaffold::new(),
             cache: frame::RegionCache::new(),
             draw: frame::DrawList::new(),
+            deadline: frame::Deadline::new(),
             needs_solve: false,
             needs_submit: false,
             needs_compose: false,
@@ -184,43 +193,62 @@ impl App {
         let interval_us = interval.as_micros() as u64;
         self.stats.interval_sum_us += interval_us;
         self.stats.interval_max_us = self.stats.interval_max_us.max(interval_us);
-        if interval > Duration::from_millis(20) {
-            self.stats.slow_frames += 1;
-            self.dropped_frames += ((interval.as_secs_f64() * 60.0).floor() as u64).saturating_sub(1).max(1);
-        }
+        let missed = self.deadline.missed(interval);
+        self.stats.slow_frames += u32::from(missed > 0);
+        self.dropped_frames += missed;
 
-        // 1. attach/detach events
+        // attach/detach events
         self.poll_ipc();
 
-        // 2. newest retained scene, published by ingest
+        let Some(mut gfx) = self.gfx.take() else { return };
+        self.frame(&mut gfx);
+        gfx.window.request_redraw(); // client commits are not the render clock
+        self.gfx = Some(gfx);
+        self.maybe_report();
+    }
+
+    /// Acquire, bring the scene up to date, wait for layout until the deadline, draw.
+    fn frame(&mut self, gfx: &mut Gfx) {
+        // Acquiring first: if it blocks, everything below still sees the newest state.
+        let Some(surface) = gfx.acquire() else { return };
+        let start = Instant::now();
+
+        // 1. newest retained scene, published by ingest
         if let Some(s) = self.session.as_mut() {
             if s.inbox.poll() {
                 s.seq = s.inbox.current().map_or(0, |v| v.seq());
-                s.last_update = Some(now);
+                s.last_update = Some(start);
                 self.needs_solve = true;
                 self.stats.updates += 1;
                 debug!("retained scene published: session {} seq {}", s.id, s.seq);
             }
         }
 
-        let Some(gfx) = self.gfx.as_mut() else { return };
-
-        // 3. layout results (never blocks)
+        // 2. layout results that are already there
         let mut atlas = None;
-        while let Some(worker::RegionResult { generation, layout, atlas: used }) = self.layout_worker.try_result() {
-            if generation != self.generation {
-                self.layout_worker.retire(worker::Retired::Layout(layout));
-                self.layout_worker.retire(worker::Retired::Atlas(used));
-                continue;
-            }
-            self.cache.accept(layout, |old| self.layout_worker.retire(worker::Retired::Layout(old)));
-            // a later atlas contains everything an earlier result refers to
-            if let Some(old) = atlas.replace(used) {
-                self.layout_worker.retire(worker::Retired::Atlas(old));
-            }
-            self.needs_submit = true; // a cleared atlas drops content
-            self.needs_compose = true;
+        while let Some(result) = self.layout_worker.try_result() {
+            self.take_result(result, &mut atlas);
         }
+
+        let scene = self.session.as_ref().and_then(|s| s.inbox.current_arc());
+        if let Some(scene) = &scene {
+            // 3. scaffold
+            if self.needs_solve {
+                self.scaffold.solve(scene, gfx.logical_size(), gfx.scale());
+                self.cache.update(scene, self.scaffold.placed(), gfx.scale(), |old| {
+                    self.layout_worker.retire(worker::Retired::Layout(old))
+                });
+                self.needs_solve = false;
+                self.needs_submit = true;
+                self.needs_compose = true;
+            }
+            // 4. jobs, then 5. wait for them
+            self.post_jobs(scene);
+            self.wait_for_layout(scene, start + self.deadline.budget(), &mut atlas);
+        }
+
+        // 6. compose: the boxes of this scene version, with the best content there is
+        let drawing = Instant::now();
         if let Some(atlas) = atlas {
             if atlas.rev != self.atlas_rev && !atlas.pixels.is_empty() {
                 gfx.upload_atlas(&atlas.pixels);
@@ -228,38 +256,24 @@ impl App {
             }
             self.layout_worker.retire(worker::Retired::Atlas(atlas));
         }
-
-        if let Some(scene) = self.session.as_ref().and_then(|s| s.inbox.current_arc()) {
-            // 4. scaffold
-            if self.needs_solve {
-                self.scaffold.solve(&scene, gfx.logical_size(), gfx.scale());
-                self.cache.update(&scene, self.scaffold.placed(), gfx.scale(), |old| {
-                    self.layout_worker.retire(worker::Retired::Layout(old))
-                });
-                self.needs_solve = false;
-                self.needs_submit = true;
-                self.needs_compose = true;
-            }
-            // 5. compose: the boxes of this scene version, with the newest content there is
+        if let Some(scene) = &scene {
             if self.needs_compose {
-                frame::compose(&scene, self.scaffold.placed(), &mut self.cache, gfx.scale(), &mut self.draw);
+                frame::compose(scene, self.scaffold.placed(), &mut self.cache, gfx.scale(), &mut self.draw);
                 gfx.upload_client(&self.draw.rects, &self.draw.glyphs);
                 self.client_rects = self.draw.rects.len() as u32;
                 self.needs_compose = false;
             }
-            // a busy mailbox is retried next frame
-            if self.needs_submit {
-                if let Some(mut post) = self.layout_worker.post() {
-                    let generation = self.generation;
-                    self.cache.requests(&scene, self.scaffold.placed(), |region, inputs, visible| {
-                        post.add(worker::Job { generation, region, inputs, visible, scene: scene.clone() });
-                    });
-                    self.needs_submit = false;
-                }
-            }
+        }
+        for (id, rung) in self.cache.shown() {
+            let rungs = &mut self.stats.rungs;
+            let i = rungs.iter().position(|r| r.0 == id).unwrap_or_else(|| {
+                rungs.push((id, [0; RUNGS.len()]));
+                rungs.len() - 1
+            });
+            rungs[i].1[rung as usize] += 1;
         }
 
-        // 6. renderd -> client state
+        // 7. renderd -> client state
         let (lw, lh) = gfx.logical_size();
         if let Some(s) = &self.session {
             s.shm.set_window(lw as u32, lh as u32);
@@ -268,7 +282,7 @@ impl App {
             s.shm.header().dropped_frames.store(self.dropped_frames.min(u32::MAX as u64) as u32, Ordering::Relaxed);
         }
 
-        // 7. renderd-local overlay: proves the daemon keeps animating independent of the app
+        // 8. renderd-local overlay: proves the daemon keeps animating independent of the app
         let link_color = match &self.session {
             None => RED,
             Some(s) => match s.last_update {
@@ -287,20 +301,71 @@ impl App {
             Rect { x: lw - 24.0, y: 8.0, w: 16.0, h: 16.0, color: link_color, ..Rect::default() },
         ];
 
-        // 8. draw
-        if let Some(timing) = gfx.render(self.client_rects, &overlay, (lw, lh)) {
-            self.total_frames += 1;
-            self.stats.frames += 1;
-            self.stats.work_sum_us += timing.work_us;
-            self.stats.work_max_us = self.stats.work_max_us.max(timing.work_us);
-            self.stats.acquire_max_us = self.stats.acquire_max_us.max(timing.acquire_us);
-            self.stats.present_max_us = self.stats.present_max_us.max(timing.present_us);
-        }
+        // 9. draw
+        let timing = gfx.draw(surface, self.client_rects, &overlay, (lw, lh));
+        self.deadline.observe_draw(drawing.elapsed());
+        self.total_frames += 1;
+        self.stats.frames += 1;
+        self.stats.work_sum_us += timing.work_us;
+        self.stats.work_max_us = self.stats.work_max_us.max(timing.work_us);
+        self.stats.acquire_max_us = self.stats.acquire_max_us.max(timing.acquire_us);
+        self.stats.present_max_us = self.stats.present_max_us.max(timing.present_us);
+    }
 
-        self.maybe_report();
-        // Keep polling the non-blocking layout worker and present its result as soon as it
-        // finishes; client commits are not the render clock.
-        if let Some(gfx) = &self.gfx { gfx.window.request_redraw(); }
+    fn take_result(&mut self, result: worker::RegionResult, atlas: &mut Option<Arc<AtlasImage>>) {
+        let worker::RegionResult { generation, layout, atlas: used, latency } = result;
+        if generation != self.generation {
+            self.layout_worker.retire(worker::Retired::Layout(layout));
+            self.layout_worker.retire(worker::Retired::Atlas(used));
+            return;
+        }
+        let latency_us = latency.as_micros() as u64;
+        self.stats.jobs += 1;
+        self.stats.latency_sum_us += latency_us;
+        self.stats.latency_max_us = self.stats.latency_max_us.max(latency_us);
+        self.cache.accept(layout, |old| self.layout_worker.retire(worker::Retired::Layout(old)));
+        // a later atlas contains everything an earlier result refers to
+        if let Some(old) = atlas.replace(used) {
+            self.layout_worker.retire(worker::Retired::Atlas(old));
+        }
+        self.needs_submit = true; // a cleared atlas drops content
+        self.needs_compose = true;
+    }
+
+    /// A busy mailbox is retried next time.
+    fn post_jobs(&mut self, scene: &Arc<SceneVersion>) {
+        if !self.needs_submit {
+            return;
+        }
+        if let Some(mut post) = self.layout_worker.post() {
+            let generation = self.generation;
+            self.cache.requests(scene, self.scaffold.placed(), |region, inputs, visible| {
+                let posted = Instant::now();
+                post.add(worker::Job { generation, region, inputs, visible, scene: scene.clone(), posted });
+            });
+            self.needs_submit = false;
+        }
+    }
+
+    /// Block while visible regions have jobs under way, but never past `until`.
+    fn wait_for_layout(&mut self, scene: &Arc<SceneVersion>, until: Instant, atlas: &mut Option<Arc<AtlasImage>>) {
+        while self.cache.pending() {
+            let left = until.saturating_duration_since(Instant::now());
+            let result = if left.is_zero() { None } else { self.layout_worker.result_within(left) };
+            let Some(result) = result else {
+                self.stats.missed_deadlines += 1;
+                return;
+            };
+            self.take_result(result, atlas);
+            self.post_jobs(scene);
+        }
+    }
+
+    fn update_refresh_rate(&mut self) {
+        if let Some(gfx) = &self.gfx {
+            let monitor = gfx.window.current_monitor();
+            self.deadline.set_refresh(monitor.and_then(|m| m.refresh_rate_millihertz()));
+        }
     }
 
     fn maybe_report(&mut self) {
@@ -319,7 +384,7 @@ impl App {
             None => (-1, 0, 0),
         };
         info!(
-            "stats: fps={:.1} frame_ms avg={:.2} max={:.2} slow(>20ms)={} | cpu_us work avg={} max={} | acquire_max={}us present_max={}us | client session={} pid={} seq={} rects={} updates={}",
+            "stats: fps={:.1} frame_ms avg={:.2} max={:.2} slow={} | cpu_us work avg={} max={} | acquire_max={}us present_max={}us | client session={} pid={} seq={} rects={} updates={}",
             fps,
             st.interval_sum_us as f64 / n as f64 / 1000.0,
             st.interval_max_us as f64 / 1000.0,
@@ -334,6 +399,29 @@ impl App {
             self.client_rects,
             st.updates,
         );
+        // regions that were not on their final layout in some frames
+        let degraded: Vec<String> = st
+            .rungs
+            .iter()
+            .filter_map(|(id, frames)| {
+                let parts: Vec<String> = (1..RUNGS.len())
+                    .filter(|&i| frames[i] > 0)
+                    .map(|i| format!("{}={}", RUNGS[i], frames[i]))
+                    .collect();
+                (!parts.is_empty()).then(|| format!("{id}:{}", parts.join(",")))
+            })
+            .collect();
+        info!(
+            "layout: refresh_ms={:.2} budget_ms={:.2} missed_deadlines={} jobs={} latency_us avg={} max={} degraded=[{}]",
+            self.deadline.period().as_secs_f64() * 1e3,
+            self.deadline.budget().as_secs_f64() * 1e3,
+            st.missed_deadlines,
+            st.jobs,
+            st.latency_sum_us / st.jobs.max(1) as u64,
+            st.latency_max_us,
+            degraded.join(" "),
+        );
+        self.update_refresh_rate();
         self.stats = Stats::default();
         self.last_report = Instant::now();
     }
@@ -370,6 +458,7 @@ impl ApplicationHandler for App {
 
         let window = Arc::new(window);
         self.gfx = Some(Gfx::new(window.clone()));
+        self.update_refresh_rate();
         window.request_redraw();
     }
 

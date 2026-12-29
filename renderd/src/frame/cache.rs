@@ -4,7 +4,7 @@ use super::ladder::{self, Rung};
 use crate::layout::Placed;
 use crate::scene::{Handle, SceneVersion};
 use crate::worker::{Inputs, RegionLayout};
-use proto::caps::MAX_REGIONS;
+use proto::{caps::MAX_REGIONS, program::NodeId};
 use std::collections::HashMap;
 
 struct Region {
@@ -12,7 +12,6 @@ struct Region {
     visible: bool,
     requested: bool, // nothing to submit: a job is under way or the content matches
     content: Option<RegionLayout>,
-    #[allow(dead_code)] // for the stats of the next chunk, and later hit-testing
     rung: Rung, // shown at the last compose
     pass: u64, // of the last update that saw this region
 }
@@ -40,6 +39,16 @@ impl RegionCache {
                 retire(content);
             }
         }
+    }
+
+    /// Whether a visible region is waiting for a job's result.
+    pub fn pending(&self) -> bool {
+        self.regions.values().any(|r| r.visible && r.requested && !r.matches())
+    }
+
+    /// The rung of every visible region, as of the last compose.
+    pub fn shown(&self) -> impl Iterator<Item = (NodeId, Rung)> + '_ {
+        self.regions.iter().filter(|(_, r)| r.visible).map(|(h, r)| (h.id, r.rung))
     }
 
     /// Pick and record the region's rung. The content is what to draw on it, if any.
@@ -164,6 +173,7 @@ mod tests {
 
         let small = resize(&mut cache, 200.0);
         assert_eq!(small.len(), 2);
+        assert!(cache.pending());
         assert!(resize(&mut cache, 200.0).is_empty());
         cache.accept(layout(small[0], 0), |_| {});
 
@@ -179,5 +189,7 @@ mod tests {
         cache.accept(layout(small[1], 1), |_| {});
         assert!(cache.content(first).is_none() && cache.content(small[1].0).is_some());
         assert_eq!(resize(&mut cache, 200.0), [small[0]]);
+        cache.accept(layout(small[0], 1), |_| {});
+        assert!(!cache.pending());
     }
 }

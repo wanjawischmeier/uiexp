@@ -28,6 +28,12 @@ pub struct FrameTiming {
     pub present_us: u64,
 }
 
+/// An acquired surface image, to be drawn into and presented.
+pub struct Frame {
+    surface: wgpu::SurfaceTexture,
+    acquire_us: u64,
+}
+
 pub struct Gfx {
     pub window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -108,6 +114,7 @@ impl Gfx {
             warn!("gfx: present mode {mode:?} unsupported, falling back to Fifo");
             wgpu::PresentMode::Fifo
         };
+        config.desired_maximum_frame_latency = 1;
         surface.configure(&device, &config);
         info!(
             "gfx: surface configured {}x{} format={:?} present_mode={:?} max_frame_latency={}",
@@ -350,10 +357,10 @@ impl Gfx {
         );
     }
 
-    pub fn render(&mut self, client_count: u32, overlay: &[Rect], logical: (f32, f32)) -> Option<FrameTiming> {
-        debug_assert!(overlay.len() <= MAX_OVERLAY);
+    /// May block until the previous frame is on its way to the screen.
+    pub fn acquire(&mut self) -> Option<Frame> {
         let t0 = Instant::now();
-        let frame = match self.surface.get_current_texture() {
+        let surface = match self.surface.get_current_texture() {
             Ok(f) => f,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 debug!("gfx: surface lost/outdated, reconfiguring");
@@ -372,6 +379,12 @@ impl Gfx {
                 return None;
             }
         };
+        Some(Frame { surface, acquire_us: t0.elapsed().as_micros() as u64 })
+    }
+
+    pub fn draw(&mut self, frame: Frame, client_count: u32, overlay: &[Rect], logical: (f32, f32)) -> FrameTiming {
+        debug_assert!(overlay.len() <= MAX_OVERLAY);
+        let Frame { surface: frame, acquire_us } = frame;
         let t1 = Instant::now();
 
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -435,11 +448,11 @@ impl Gfx {
         let t3 = Instant::now();
         self.window.request_redraw();
 
-        Some(FrameTiming {
-            acquire_us: (t1 - t0).as_micros() as u64,
+        FrameTiming {
+            acquire_us,
             work_us: (t2 - t1).as_micros() as u64,
             present_us: (t3 - t2).as_micros() as u64,
-        })
+        }
     }
 
     /// After a failed acquire, wait a bit before asking for the next frame so a persistent

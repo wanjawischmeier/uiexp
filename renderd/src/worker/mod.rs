@@ -11,7 +11,7 @@ use proto::{caps::MAX_REGIONS, program::NodeId};
 use std::{
     sync::{mpsc::{self, Receiver}, Arc, Condvar, Mutex, MutexGuard},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// What a region's content depends on, apart from the atlas.
@@ -29,6 +29,7 @@ pub struct Job {
     pub inputs: Inputs,
     pub visible: bool, // visible regions go first
     pub scene: Arc<SceneVersion>,
+    pub posted: Instant,
 }
 
 /// One region's content, relative to the region's top-left corner.
@@ -44,6 +45,7 @@ pub struct RegionResult {
     pub generation: u64,
     pub layout: RegionLayout,
     pub atlas: Arc<AtlasImage>, // holds everything this and all earlier results refer to
+    pub latency: Duration,      // from posting the job until it was done
 }
 
 /// Something the render thread is done with, to be freed on the worker.
@@ -149,7 +151,7 @@ impl Delay {
 }
 
 fn build(job: Job, engine: &mut Option<TextEngine>) -> Option<RegionResult> {
-    let Job { generation, region, inputs, scene, .. } = job;
+    let Job { generation, region, inputs, scene, posted, .. } = job;
     scene.resolve(region)?;
     let flat = scene.flatten_from(region.id);
     let shaped = match engine.as_mut() {
@@ -160,13 +162,13 @@ fn build(job: Job, engine: &mut Option<TextEngine>) -> Option<RegionResult> {
         None => Vec::new(),
     };
     let atlas = engine.as_ref().map_or_else(|| Arc::new(AtlasImage::empty()), |e| e.atlas());
-    match build_region(region, inputs, atlas.epoch, &flat, &shaped) {
-        Ok(layout) => Some(RegionResult { generation, layout, atlas }),
-        Err(e) => {
-            warn!("layout of region {} failed: {e}", region.id);
-            None
-        }
-    }
+    // a failure is answered with empty content, so nothing waits for it again
+    let layout = build_region(region, inputs, atlas.epoch, &flat, &shaped).unwrap_or_else(|e| {
+        warn!("layout of region {} failed: {e}", region.id);
+        let (rects, glyphs) = (Vec::new(), GlyphList::default());
+        RegionLayout { handle: region, inputs, epoch: atlas.epoch, rects, glyphs }
+    });
+    Some(RegionResult { generation, layout, atlas, latency: posted.elapsed() })
 }
 
 fn build_region(
@@ -259,6 +261,11 @@ impl LayoutWorker {
         self.rx.try_recv().ok()
     }
 
+    /// Block until the next result, for at most `timeout`.
+    pub fn result_within(&self, timeout: Duration) -> Option<RegionResult> {
+        self.rx.recv_timeout(timeout).ok()
+    }
+
     pub fn retire(&self, old: Retired) {
         let _ = self.retired.send(old);
     }
@@ -276,6 +283,7 @@ mod tests {
             inputs: Inputs { rev: 1, w, h: 1.0, scale: 1.0 },
             visible,
             scene: Arc::new(SceneVersion::default()),
+            posted: Instant::now(),
         }
     }
 
@@ -302,7 +310,7 @@ mod tests {
         let scene = SceneVersion::default().apply(&Commit { seq: 1, ack_seq: 0, patches: patches.to_vec() }).unwrap();
 
         let inputs = Inputs { rev: 1, w: 300.0, h: 200.0, scale: 1.0 };
-        let job = Job { generation: 7, region: scene.handle(2).unwrap(), inputs, visible: true, scene: Arc::new(scene) };
+        let job = Job { generation: 7, region: scene.handle(2).unwrap(), inputs, visible: true, scene: Arc::new(scene), posted: Instant::now() };
         let out = build(job, &mut None).unwrap();
         assert_eq!((out.generation, out.layout.inputs), (7, inputs));
         let rects: Vec<_> = out.layout.rects.iter().map(|r| (r.x, r.y, r.w, r.h)).collect();
