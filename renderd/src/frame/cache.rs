@@ -141,9 +141,19 @@ impl RegionCache {
         }
     }
 
-    /// Take a finished layout. Results must arrive in the order the worker made them.
+    /// Take a finished layout. The results of one region must arrive in the order they were
+    /// made; regions finish in any order.
     pub fn accept(&mut self, layout: RegionLayout, mut retire: impl FnMut(RegionLayout)) {
-        if layout.epoch != self.epoch {
+        if layout.epoch < self.epoch {
+            // shaped before the atlas was cleared: its glyphs are gone, so ask again
+            if let Some(region) = self.regions.get_mut(&layout.handle) {
+                if !region.matches() {
+                    region.requested = false;
+                }
+            }
+            return retire(layout);
+        }
+        if layout.epoch > self.epoch {
             // the atlas was cleared: all older glyphs are gone
             self.epoch = layout.epoch;
             for region in self.regions.values_mut() {
@@ -249,5 +259,11 @@ mod tests {
         assert_eq!(resize(&mut cache, 200.0), [small[0]]);
         cache.accept(layout(small[0], 1), |_| {});
         assert!(!cache.pending(true));
+
+        // a result from before the atlas was cleared is dropped and asked for again
+        let wide = resize(&mut cache, 400.0);
+        cache.accept(layout(wide[0], 0), |_| {});
+        assert_eq!(cache.content(first).unwrap().inputs, small[0].1);
+        assert_eq!(requests(&mut cache, &scene, &solver), [wide[0]]);
     }
 }

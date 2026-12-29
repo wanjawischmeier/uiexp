@@ -1,6 +1,11 @@
-//! Background layout of regions, one job per region. The render thread posts jobs into a
-//! mailbox that keeps only the latest job of each region, without ever blocking, and receives
-//! one result per finished job.
+//! Background layout of regions by a small pool, one job per region. The render thread posts
+//! jobs into a mailbox that keeps only the latest job of each region, without ever blocking,
+//! and receives one result per finished job.
+//!
+//! A region is never on two workers at once, so its results arrive in order; results of
+//! different regions arrive in any order. Regions whose last job overran the frame budget
+//! leave one worker free for the others. The workers share the text engine, and hold it for
+//! shaping only.
 
 use crate::gfx::{Rect, NO_CLIP};
 use crate::layout::layout_region;
@@ -9,7 +14,8 @@ use crate::text::{self, AtlasImage, GlyphList, Shaped, TextEngine};
 use log::warn;
 use proto::{caps::MAX_REGIONS, program::NodeId};
 use std::{
-    sync::{mpsc::{self, Receiver}, Arc, Condvar, Mutex, MutexGuard},
+    collections::HashSet,
+    sync::{mpsc::{self, Receiver}, Arc, Condvar, Mutex, MutexGuard, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -23,11 +29,15 @@ pub struct Inputs {
     pub scale: f32,
 }
 
+const WORKERS: usize = 3;
+const MAX_SLOW: usize = WORKERS - 1; // workers that slow regions may hold at once
+
 pub struct Job {
     pub generation: u64, // of the session; results of older ones are dropped
     pub region: Handle,
     pub inputs: Inputs,
     pub visible: bool, // visible regions go first
+    pub budget: Duration, // of a frame: a job that takes longer marks its region as slow
     pub scene: Arc<SceneVersion>,
     pub posted: Instant,
 }
@@ -68,6 +78,8 @@ pub enum Retired {
 #[derive(Default)]
 struct Slot {
     jobs: Vec<Job>, // at most one per region, oldest first
+    running: Vec<(Handle, bool)>, // regions on a worker, and whether they count as slow
+    slow: HashSet<Handle>,        // regions whose last job overran its budget
     replaced: Vec<Arc<SceneVersion>>, // scenes of replaced jobs, for the worker to drop
 }
 
@@ -90,12 +102,33 @@ impl Slot {
         }
     }
 
+    /// The next job a worker may start. Its region stays taken until `done`.
     fn take(&mut self) -> Option<Job> {
-        if self.jobs.is_empty() {
-            return None;
+        let slow_running = self.running.iter().filter(|r| r.1).count();
+        let free = |job: &Job| {
+            !self.running.iter().any(|r| r.0 == job.region)
+                && (slow_running < MAX_SLOW || !self.slow.contains(&job.region))
+        };
+        let next = self
+            .jobs
+            .iter()
+            .position(|j| j.visible && free(j))
+            .or_else(|| self.jobs.iter().position(free))?;
+        let job = self.jobs.remove(next);
+        self.running.push((job.region, self.slow.contains(&job.region)));
+        Some(job)
+    }
+
+    fn done(&mut self, region: Handle, slow: bool) {
+        self.running.retain(|r| r.0 != region);
+        if !slow {
+            self.slow.remove(&region);
+            return;
         }
-        let next = self.jobs.iter().position(|j| j.visible).unwrap_or(0);
-        Some(self.jobs.remove(next))
+        if self.slow.len() >= MAX_REGIONS {
+            self.slow.clear(); // mostly regions that are gone: start over
+        }
+        self.slow.insert(region);
     }
 }
 
@@ -104,7 +137,7 @@ struct Mailbox {
     wake: Condvar,
 }
 
-/// Access to the mailbox. Dropping it wakes the worker.
+/// Access to the mailbox. Dropping it wakes the workers.
 pub struct Post<'a> {
     slot: MutexGuard<'a, Slot>,
     wake: &'a Condvar,
@@ -120,12 +153,13 @@ impl Post<'_> {
         while let Some(job) = self.slot.jobs.pop() {
             self.slot.discard(job.scene);
         }
+        self.slot.slow.clear();
     }
 }
 
 impl Drop for Post<'_> {
     fn drop(&mut self) {
-        self.wake.notify_one();
+        self.wake.notify_all();
     }
 }
 
@@ -160,25 +194,87 @@ impl Delay {
     }
 }
 
-fn build(job: Job, engine: &mut Option<TextEngine>) -> Option<RegionResult> {
+/// The text engine as the workers share it.
+struct Text {
+    engine: TextEngine,
+    newest: (u64, u64), // (generation, seq) of the newest scene shaped from
+}
+
+/// The result, and how long the job waited for the text engine. None if the region is gone.
+fn build(job: Job, text: Option<&Mutex<Text>>) -> Option<(RegionResult, Duration)> {
     let Job { generation, region, inputs, scene, posted, .. } = job;
     scene.resolve(region)?;
     let flat = scene.flatten_from(region.id);
-    let shaped = match engine.as_mut() {
-        Some(e) => {
-            e.retain_regions(|h| scene.resolve(h).is_some() && scene.is_region(h.id));
-            e.shape_texts(region, &flat.texts, inputs.scale)
+    let mut waited = Duration::ZERO;
+    let (shaped, atlas) = match text {
+        Some(text) => {
+            let locking = Instant::now();
+            let mut text = text.lock().unwrap();
+            waited = locking.elapsed();
+            // an older scene than another worker's must not forget the newer one's regions
+            if (generation, scene.seq()) >= text.newest {
+                text.newest = (generation, scene.seq());
+                text.engine.retain_regions(|h| scene.resolve(h).is_some() && scene.is_region(h.id));
+            }
+            let shaped = text.engine.shape_texts(region, &flat.texts, inputs.scale);
+            (shaped, text.engine.atlas())
         }
-        None => Vec::new(),
+        None => (Vec::new(), Arc::new(AtlasImage::empty())),
     };
-    let atlas = engine.as_ref().map_or_else(|| Arc::new(AtlasImage::empty()), |e| e.atlas());
     // a failure is answered with empty content, so nothing waits for it again
     let layout = build_region(&scene, region, inputs, atlas.epoch, &flat, &shaped).unwrap_or_else(|e| {
         warn!("layout of region {} failed: {e}", region.id);
         let (nodes, rects, glyphs) = (Vec::new(), Vec::new(), GlyphList::default());
         RegionLayout { handle: region, inputs, epoch: atlas.epoch, nodes, rects, glyphs }
     });
-    Some(RegionResult { generation, layout, atlas, latency: posted.elapsed() })
+    Some((RegionResult { generation, layout, atlas, latency: posted.elapsed() }, waited))
+}
+
+fn run_worker(
+    mailbox: &Mailbox,
+    text: &OnceLock<Option<Mutex<Text>>>,
+    done: mpsc::Sender<RegionResult>,
+    retired: &Mutex<Receiver<Retired>>,
+) {
+    let delay = Delay::from_env();
+    // the first worker loads the fonts, the others wait for it
+    let text = text
+        .get_or_init(|| TextEngine::load().map(|engine| Mutex::new(Text { engine, newest: (0, 0) })))
+        .as_ref();
+    let mut garbage = Vec::with_capacity(MAX_REGIONS);
+    loop {
+        let job = {
+            let mut slot = mailbox.slot.lock().unwrap();
+            loop {
+                if let Some(job) = slot.take() {
+                    std::mem::swap(&mut slot.replaced, &mut garbage);
+                    break job;
+                }
+                slot = mailbox.wake.wait(slot).unwrap();
+            }
+        };
+        garbage.clear(); // outside the lock
+        if let Ok(retired) = retired.try_lock() {
+            while let Ok(old) = retired.try_recv() {
+                drop(old);
+            }
+        }
+        let (region, budget) = (job.region, job.budget);
+        let started = Instant::now();
+        thread::sleep(delay.of(region.id));
+        let mut waited = Duration::ZERO;
+        if let Some((result, lock_wait)) = build(job, text) {
+            waited = lock_wait;
+            // sent before the region is freed, so its results stay in order
+            if done.send(result).is_err() {
+                break;
+            }
+        }
+        // waiting for another region's shaping does not make this one slow
+        let slow = started.elapsed().saturating_sub(waited) > budget;
+        mailbox.slot.lock().unwrap().done(region, slow);
+        mailbox.wake.notify_all(); // a job may have become free to take
+    }
 }
 
 fn build_region(
@@ -221,41 +317,24 @@ fn build_region(
 
 impl LayoutWorker {
     pub fn new() -> Self {
-        let slot = Slot { jobs: Vec::with_capacity(MAX_REGIONS), replaced: Vec::with_capacity(MAX_REGIONS) };
+        let slot = Slot {
+            jobs: Vec::with_capacity(MAX_REGIONS),
+            running: Vec::with_capacity(WORKERS),
+            slow: HashSet::with_capacity(MAX_REGIONS),
+            replaced: Vec::with_capacity(MAX_REGIONS),
+        };
         let mailbox = Arc::new(Mailbox { slot: Mutex::new(slot), wake: Condvar::new() });
         let (done, rx) = mpsc::channel();
         let (retired, retired_rx) = mpsc::channel::<Retired>();
-        let mb = mailbox.clone();
-        thread::Builder::new()
-            .name("layout-worker".into())
-            .spawn(move || {
-                let delay = Delay::from_env();
-                let mut engine = TextEngine::load();
-                let mut garbage = Vec::with_capacity(MAX_REGIONS);
-                loop {
-                    let job = {
-                        let mut slot = mb.slot.lock().unwrap();
-                        loop {
-                            if let Some(job) = slot.take() {
-                                std::mem::swap(&mut slot.replaced, &mut garbage);
-                                break job;
-                            }
-                            slot = mb.wake.wait(slot).unwrap();
-                        }
-                    };
-                    garbage.clear(); // outside the lock
-                    while let Ok(old) = retired_rx.try_recv() {
-                        drop(old);
-                    }
-                    thread::sleep(delay.of(job.region.id));
-                    if let Some(result) = build(job, &mut engine) {
-                        if done.send(result).is_err() {
-                            break;
-                        }
-                    }
-                }
-            })
-            .expect("spawn layout worker");
+        let retired_rx = Arc::new(Mutex::new(retired_rx));
+        let text = Arc::new(OnceLock::new());
+        for i in 0..WORKERS {
+            let (mailbox, text, done, retired) = (mailbox.clone(), text.clone(), done.clone(), retired_rx.clone());
+            thread::Builder::new()
+                .name(format!("layout-worker-{i}"))
+                .spawn(move || run_worker(&mailbox, &text, done, &retired))
+                .expect("spawn layout worker");
+        }
         Self { mailbox, rx, retired }
     }
 
@@ -290,6 +369,7 @@ mod tests {
             region: Handle { id: region as NodeId, generation: region },
             inputs: Inputs { rev: 1, w, h: 1.0, scale: 1.0 },
             visible,
+            budget: Duration::ZERO,
             scene: Arc::new(SceneVersion::default()),
             posted: Instant::now(),
         }
@@ -307,6 +387,31 @@ mod tests {
     }
 
     #[test]
+    fn a_region_is_on_one_worker_and_slow_regions_leave_one_free() {
+        let mut slot = Slot::default();
+        let taken = |slot: &mut Slot| slot.take().map(|j| j.region.id);
+        slot.put(job(1, true, 1.0));
+        assert_eq!(taken(&mut slot), Some(1));
+        slot.put(job(1, true, 2.0));
+        assert_eq!(taken(&mut slot), None); // still on a worker
+        let first = job(1, true, 0.0).region;
+        slot.done(first, true);
+        assert_eq!(taken(&mut slot), Some(1));
+        slot.done(first, true);
+
+        for region in 2..4 {
+            slot.done(job(region, true, 0.0).region, true);
+        }
+        for region in 1..5 {
+            slot.put(job(region, true, 1.0));
+        }
+        let order: Vec<_> = std::iter::from_fn(|| taken(&mut slot)).collect();
+        assert_eq!(order, [1, 2, 4]); // 3 is slow too, and has to wait
+        slot.done(first, false);
+        assert_eq!(taken(&mut slot), Some(3));
+    }
+
+    #[test]
     fn regions_are_laid_out_in_their_own_box() {
         let mut root = WireNode::new(1, NO_NODE);
         root.layout = LAYOUT_ROW;
@@ -318,8 +423,8 @@ mod tests {
         let scene = SceneVersion::default().apply(&Commit { seq: 1, ack_seq: 0, patches: patches.to_vec() }).unwrap();
 
         let inputs = Inputs { rev: 1, w: 300.0, h: 200.0, scale: 1.0 };
-        let job = Job { generation: 7, region: scene.handle(2).unwrap(), inputs, visible: true, scene: Arc::new(scene), posted: Instant::now() };
-        let out = build(job, &mut None).unwrap();
+        let job = Job { generation: 7, region: scene.handle(2).unwrap(), inputs, visible: true, budget: Duration::ZERO, scene: Arc::new(scene), posted: Instant::now() };
+        let (out, _) = build(job, None).unwrap();
         assert_eq!((out.generation, out.layout.inputs), (7, inputs));
         let rects: Vec<_> = out.layout.rects.iter().map(|r| (r.x, r.y, r.w, r.h)).collect();
         assert_eq!(rects, [(0.0, 0.0, 300.0, 200.0), (10.0, 10.0, 50.0, 20.0)]);

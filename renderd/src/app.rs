@@ -257,7 +257,7 @@ impl App {
         // 6. compose: the boxes of this scene version, with the best content there is
         let drawing = Instant::now();
         if let Some(atlas) = atlas {
-            if atlas.rev != self.atlas_rev && !atlas.pixels.is_empty() {
+            if atlas.rev > self.atlas_rev && !atlas.pixels.is_empty() {
                 gfx.upload_atlas(&atlas.pixels);
                 self.atlas_rev = atlas.rev;
             }
@@ -335,9 +335,11 @@ impl App {
         self.stats.latency_sum_us += latency_us;
         self.stats.latency_max_us = self.stats.latency_max_us.max(latency_us);
         self.cache.accept(layout, |old| self.layout_worker.retire(worker::Retired::Layout(old)));
-        // a later atlas contains everything an earlier result refers to
-        if let Some(old) = atlas.replace(used) {
-            self.layout_worker.retire(worker::Retired::Atlas(old));
+        // results arrive in any order; a higher revision holds all that a lower one does
+        let outdated = atlas.as_ref().is_some_and(|kept| kept.rev >= used.rev);
+        let unused = if outdated { Some(used) } else { atlas.replace(used) };
+        if let Some(unused) = unused {
+            self.layout_worker.retire(worker::Retired::Atlas(unused));
         }
         self.needs_submit = true; // a cleared atlas drops content
         self.needs_compose = true;
@@ -349,10 +351,11 @@ impl App {
             return;
         }
         if let Some(mut post) = self.layout_worker.post() {
-            let generation = self.generation;
+            let (generation, budget) = (self.generation, self.deadline.budget());
             self.cache.requests(scene, self.scaffold.placed(), |region, inputs, visible| {
                 let posted = Instant::now();
-                post.add(worker::Job { generation, region, inputs, visible, scene: scene.clone(), posted });
+                let scene = scene.clone();
+                post.add(worker::Job { generation, region, inputs, visible, budget, scene, posted });
             });
             self.needs_submit = false;
         }

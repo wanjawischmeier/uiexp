@@ -3,7 +3,7 @@ use crate::scene::Handle;
 use std::collections::HashSet;
 
 // ---------------------------------------------------------------------------------------
-// Engine (layout worker only)
+// Engine (shared by the layout workers, one at a time)
 // ---------------------------------------------------------------------------------------
 
 #[derive(Default)]

@@ -2,7 +2,7 @@
 //! greedy line breaking, bidi reordering, measurement and glyph placement.
 //!
 //! Thread split:
-//! - `TextEngine` lives on the layout worker. It splits every text node into runs
+//! - `TextEngine` is shared by the layout workers, one at a time. It splits every text node into runs
 //!   (bidi level x font), shapes each run, makes sure each glyph is in the atlas, and hands
 //!   out `Arc<Shaped>`. Unchanged runs come from a cache.
 //!   It also breaks lines and emits region-local glyph quads; the render thread only moves

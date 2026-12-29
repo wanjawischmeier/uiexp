@@ -279,7 +279,7 @@ These replace anything above about leased islands and whole-tree relayout. The f
 
 ## Jobs, deadline and ladder (milestone 3)
 
-- **One job per region.** The mailbox keeps the latest job of each region, visible regions go first, and replaced jobs' scenes are dropped on the worker. There is still one worker.
+- **One job per region.** The mailbox keeps the latest job of each region, visible regions go first, and replaced jobs' scenes are dropped on the worker.
 - **Content revisions.** Ingest stamps a region when something in its subtree changes. Paint (fill, border, radius, visibility, text colour) and the region's placement by the scaffold don't count.
 - **Atlas.** `rev` changes with every new glyph, `epoch` only when the atlas is cleared, which invalidates all cached content. A full atlas is only cleared if over a quarter of its glyphs are unused, so a scene that cannot fit does not relayout forever.
 - **Deadline.** A frame acquires its surface first, then waits for visible regions until refresh period - recent draw cost - a quarter period. `RENDERD_FRAME_BUDGET_MS` overrides this. `desired_maximum_frame_latency` is 1.
@@ -295,3 +295,10 @@ These replace anything above about leased islands and whole-tree relayout. The f
 - **Paint and visibility** come from the newest scene at compose, for every node, so they show in the next frame even while the worker is busy. Held old content keeps its layout but follows paint.
 - **Draw list.** Every rect has a record (node handle, end of its subtree, whether it takes input). Hidden nodes are left out. Input reads the last composed frame.
 - **Clipped old content** takes no input and is covered by a tinted barrier. The tint is fixed for now.
+
+## Worker pool (milestone 4)
+
+- **Three workers** at normal priority. A region is never on two at once, so its results stay in order.
+- **Slow regions** (last job longer than the frame budget, not counting the wait for the text engine) hold at most two workers, so fast regions don't queue behind them. A region that has just turned slow can still do that once.
+- **Text engine** and glyph atlas are shared behind one mutex, held for shaping only. Layout and glyph placement run in parallel.
+- **Out-of-order results.** A result from before the last atlas clear is dropped and its region asked again. The newest atlas revision wins.
