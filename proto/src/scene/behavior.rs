@@ -1,39 +1,35 @@
 use crate::program::{NodeId, WireProgram};
 use bytemuck::{Pod, Zeroable};
 
-pub const END_KEEP: u8 = 0;
-
-pub const END_REVERT: u8 = 1;
-
-pub const KEY_NONE: u8 = 0;
-
-pub const KEY_ESCAPE: u8 = 1;
-
 pub const TRIGGER_DRAG: u8 = 0;
+pub const TRIGGER_CLICK: u8 = 1; // the move phase runs while the button is held
+pub const TRIGGER_KEY: u8 = 2;
+pub const TRIGGER_HOVER: u8 = 3; // active while the pointer is over the node
 
-pub const TRIGGER_CLICK: u8 = 1;
+/// The behaviour covers the node's children: the one under the pointer is `pressed`.
+pub const BEHAVIOR_DELEGATED: u8 = 1;
 
-pub const TRIGGER_PRESS: u8 = 2; // runs once on pointer-down, like a click with no wait for release
-
-/// Recorded by the SDK. Not part of commits until the new program model lands.
+/// Recorded by the SDK. Not part of commits yet.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct WireBehavior {
     pub id: u32,
-    pub trigger_node: NodeId, // pointer-down on this node starts the gesture
-    pub button: u8,           // 0 left, 1 right, 2 middle
-    pub on_end: u8,           // END_*
-    pub cancel_key: u8,       // KEY_*
-    pub trigger_kind: u8,     // TRIGGER_*
-    pub slop_px: f32,
+    pub node: NodeId, // where the behaviour listens
+    pub trigger: u8,  // TRIGGER_*
+    pub button: u8,   // 0 left, 1 right, 2 middle
+    pub flags: u8,    // BEHAVIOR_*
+    pub _pad: u8,
+    pub slop_px: f32, // pointer movement before a drag starts
+    pub key: u32,     // TRIGGER_KEY: the character
     pub program: WireProgram,
 }
 
 impl WireBehavior {
-    pub fn new(id: u32, trigger_node: NodeId, program: WireProgram) -> WireBehavior {
+    pub fn new(id: u32, node: NodeId, trigger: u8, program: WireProgram) -> WireBehavior {
         let mut b: WireBehavior = Zeroable::zeroed();
         b.id = id;
-        b.trigger_node = trigger_node;
+        b.node = node;
+        b.trigger = trigger;
         b.program = program;
         b
     }

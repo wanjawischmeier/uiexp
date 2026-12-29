@@ -1,82 +1,84 @@
-use super::{NodeId, Op, Prop, PropRef, RectField, WireProgram, INPUT_KINDS};
-use crate::caps::{MAX_OPS, MAX_OUTPUTS, MAX_READS, MAX_STARTS};
+use super::{InputKind, Op, Phase, RectField, Type, WireProgram, NO_GUARD, NO_REG};
+use crate::caps::{MAX_OPS, MAX_QUERIES, MAX_SLOTS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reject {
-    BadCounts,
+    TooLong,
+    TooManyQueries,
+    BadSlot,
+    SlotType,
+    // `pc` indexes the whole instruction array
     UnknownOp { pc: usize },
-    ForwardRef { pc: usize },
-    BadTable { pc: usize },
-    BadInput { pc: usize },
-    UnknownProp,
-    UnknownField,
-    BadOutputReg,
-    OutsideScope(NodeId),
-    UnknownVar(u32),
+    BadOperand { pc: usize },
+    Type { pc: usize },
+    BadGuard { pc: usize },
+    WrongPhase { pc: usize },
 }
 
-/// Check a program received from an untrusted app. `in_scope` answers whether a node may be
-/// touched by this behavior (inside the lease island, not frozen by a cut).
-pub fn validate(p: &WireProgram, in_scope: &dyn Fn(NodeId) -> bool) -> Result<(), Reject> {
-    validate_vars(p, in_scope, &|_| false)
-}
-
-/// Like `validate`, plus `has_var`: whether a variable id is declared in the snapshot.
-/// `Prop::Var` targets are checked against `has_var`, every other property against `in_scope`.
-pub fn validate_vars(
-    p: &WireProgram,
-    in_scope: &dyn Fn(NodeId) -> bool,
-    has_var: &dyn Fn(u32) -> bool,
-) -> Result<(), Reject> {
-    if p.n_instrs as usize > MAX_OPS
-        || p.n_starts as usize > MAX_STARTS
-        || p.n_reads as usize > MAX_READS
-        || p.n_outputs as usize > MAX_OUTPUTS
-        || p.n_outputs == 0
-    {
-        return Err(Reject::BadCounts);
+/// Check a program from an untrusted app. It needs no scene: nodes that don't exist when
+/// the program runs are simply none.
+pub fn validate(p: &WireProgram) -> Result<(), Reject> {
+    if p.phase_len.iter().map(|&n| n as usize).sum::<usize>() > MAX_OPS {
+        return Err(Reject::TooLong);
     }
-
-    let check_target = |t: &PropRef| -> Result<(), Reject> {
-        match Prop::from_u8(t.prop).ok_or(Reject::UnknownProp)? {
-            Prop::Var if !has_var(t.node) => Err(Reject::UnknownVar(t.node)),
-            Prop::Var => Ok(()),
-            _ if !in_scope(t.node) => Err(Reject::OutsideScope(t.node)),
-            _ => Ok(()),
-        }
-    };
-
-    for s in p.starts() {
-        check_target(s)?;
+    if p.n_slots as usize > MAX_SLOTS || p.slot_types().iter().any(|&t| Type::from_u8(t).is_none()) {
+        return Err(Reject::BadSlot);
     }
-    for r in p.reads() {
-        RectField::from_u8(r.field).ok_or(Reject::UnknownField)?;
-        if !in_scope(r.node) {
-            return Err(Reject::OutsideScope(r.node));
-        }
-    }
+    let slot = |i: u16| p.slot_types().get(i as usize).and_then(|&t| Type::from_u8(t));
 
-    for (pc, ins) in p.instrs().iter().enumerate() {
-        let op = Op::from_u8(ins.op).ok_or(Reject::UnknownOp { pc })?;
-        let regs = [ins.a, ins.b, ins.c];
-        for &r in regs.iter().take(op.reg_operands()) {
-            if r as usize >= pc {
-                return Err(Reject::ForwardRef { pc });
+    let (mut base, mut queries) = (0, 0);
+    for phase in Phase::ALL {
+        let code = p.phase(phase);
+        let mut types: [Option<Type>; MAX_OPS] = [None; MAX_OPS];
+        for (i, ins) in code.iter().enumerate() {
+            let pc = base + i;
+            let op = Op::from_u8(ins.op).ok_or(Reject::UnknownOp { pc })?;
+            if !op.allowed_in(phase) {
+                return Err(Reject::WrongPhase { pc });
             }
-        }
-        match op {
-            Op::Input if ins.a >= INPUT_KINDS => return Err(Reject::BadInput { pc }),
-            Op::Start if ins.a as usize >= p.n_starts as usize => return Err(Reject::BadTable { pc }),
-            Op::Read if ins.a as usize >= p.n_reads as usize => return Err(Reject::BadTable { pc }),
-            _ => {}
-        }
-    }
+            // the type of an operand, which must be an earlier result of this phase
+            let reg = |r: u16| -> Result<Type, Reject> {
+                if r as usize >= i {
+                    return Err(Reject::BadOperand { pc });
+                }
+                types[r as usize].ok_or(Reject::Type { pc })
+            };
+            let want = |r: u16, t: Type| -> Result<(), Reject> {
+                if reg(r)? == t { Ok(()) } else { Err(Reject::Type { pc }) }
+            };
 
-    for o in p.outputs() {
-        check_target(&o.target)?;
-        if o.src as usize >= p.n_instrs as usize {
-            return Err(Reject::BadOutputReg);
+            for (r, &t) in [ins.a, ins.b, ins.c].into_iter().zip(op.operands()) {
+                want(r, t)?;
+            }
+            let mut output = op.output();
+            match op {
+                Op::Input if InputKind::from_u16(ins.a).is_none() => return Err(Reject::BadOperand { pc }),
+                Op::Rect if ins.imm > RectField::H as u32 => return Err(Reject::BadOperand { pc }),
+                Op::Load => output = Some(slot(ins.a).ok_or(Reject::BadSlot)?),
+                Op::Store => want(ins.b, slot(ins.a).ok_or(Reject::BadSlot)?)?,
+                Op::Select => {
+                    want(ins.a, Type::Bool)?;
+                    let t = reg(ins.b)?;
+                    want(ins.c, t)?;
+                    output = Some(t);
+                }
+                Op::Emit => {
+                    for r in [ins.a, ins.b, ins.c].into_iter().filter(|&r| r != NO_REG) {
+                        reg(r)?;
+                    }
+                }
+                _ => {}
+            }
+            if ins.guard != NO_GUARD && (!op.is_effect() || want(ins.guard as u16, Type::Bool).is_err()) {
+                return Err(Reject::BadGuard { pc });
+            }
+            queries += usize::from(op.is_query());
+            if queries > MAX_QUERIES {
+                return Err(Reject::TooManyQueries);
+            }
+            types[i] = output;
         }
+        base += code.len();
     }
     Ok(())
 }

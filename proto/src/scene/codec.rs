@@ -1,4 +1,4 @@
-use super::{Commit, Patch, WireNode, WireText, WireVar};
+use super::{Commit, Patch, WireNode, WireText};
 use crate::{caps::{COMMIT_SLOT_BYTES, MAX_PATCHES}, program::NodeId};
 use bytemuck::Pod;
 
@@ -55,7 +55,6 @@ pub fn encode_commit(commit: &Commit, out: &mut Vec<u8>) -> Result<(), CodecErro
                 put(out, &node);
                 optional(out, text, |o, t| put(o, &t));
             }
-            Patch::SetVar(var) => { out.push(5); put(out, &var); }
         }
         if out.len() > COMMIT_SLOT_BYTES {
             out.clear();
@@ -101,7 +100,6 @@ pub fn decode_commit(bytes: &[u8]) -> Result<Commit, CodecError> {
             2 => Patch::Move { node: r.take()?, parent: r.take()?, before: r.optional()? },
             3 => Patch::SetNode { node: r.take()? },
             4 => Patch::SetText { node: r.take()?, text: r.optional()? },
-            5 => Patch::SetVar(r.take::<WireVar>()?),
             _ => return Err(CodecError::Tag),
         });
     }
@@ -124,14 +122,13 @@ mod tests {
                 Patch::SetNode { node },
                 Patch::Move { node: 2, parent: 1, before: Some(3) },
                 Patch::SetText { node: 2, text: Some(WireText::new(2, "hello", 14.0).0) },
-                Patch::SetVar(WireVar { id: 8, value: 2.5 }),
                 Patch::Remove { node: 2 },
             ],
         };
         let mut bytes = Vec::new();
         encode_commit(&commit, &mut bytes).unwrap();
         let decoded = decode_commit(&bytes).unwrap();
-        assert_eq!((decoded.seq, decoded.ack_seq, decoded.patches.len()), (12, 4, 6));
+        assert_eq!((decoded.seq, decoded.ack_seq, decoded.patches.len()), (12, 4, 5));
         let mut again = Vec::new();
         encode_commit(&decoded, &mut again).unwrap();
         assert_eq!(bytes, again);

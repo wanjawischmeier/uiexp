@@ -1,7 +1,7 @@
 use super::store::Entry;
 use super::{Handle, SceneVersion};
 use proto::{
-    caps::{MAX_DEPTH, MAX_NODES, MAX_PATCHES, MAX_REGIONS, MAX_SIZE, MAX_TEXTS, MAX_VARS, MAX_WEIGHT, MIN_WEIGHT},
+    caps::{MAX_DEPTH, MAX_NODES, MAX_PATCHES, MAX_REGIONS, MAX_SIZE, MAX_TEXTS, MAX_WEIGHT, MIN_WEIGHT},
     program::{NodeId, NO_NODE},
     scene::{Commit, Patch, WireNode, LAYOUT_COLUMN, LAYOUT_FLEX, LAYOUT_GRID, LAYOUT_ROW, LAYOUT_STACK,
         NODE_KIND_BOX, NODE_KIND_TEXT, FALLBACK_AUTO, FALLBACK_BLANK, FLAG_SKELETON, WireText},
@@ -114,12 +114,6 @@ impl SceneVersion {
                             dirty.push((node, false));
                         }
                     }
-                }
-                Patch::SetVar(var) => {
-                    if !next.vars.contains_key(&var.id) && next.vars.len() >= MAX_VARS {
-                        return Err(ApplyError::Capacity);
-                    }
-                    Arc::make_mut(&mut next.vars).insert(var.id, var);
                 }
             }
         }

@@ -7,7 +7,7 @@ mod node;
 mod patch;
 mod text;
 
-pub use crate::caps::{MAX_DEPTH, MAX_NODES, MAX_TEXTS, MAX_TEXT_BYTES, MAX_VARS};
+pub use crate::caps::{MAX_DEPTH, MAX_NODES, MAX_TEXTS, MAX_TEXT_BYTES};
 pub use behavior::*;
 pub use codec::{decode_commit, encode_commit, CodecError};
 pub use node::*;
@@ -22,8 +22,7 @@ mod tests {
     #[test]
     fn wire_sizes_are_pinned() {
         assert_eq!(size_of::<WireNode>(), 164);
-        assert_eq!(size_of::<WireBehavior>(), 1024);
+        assert_eq!(size_of::<WireBehavior>(), 1576);
         assert_eq!(size_of::<WireText>(), 152);
-        assert_eq!(size_of::<WireVar>(), 8);
     }
 }

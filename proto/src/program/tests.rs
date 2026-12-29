@@ -1,178 +1,195 @@
 use super::*;
 
-const LEFT: NodeId = 5;
+fn ins(op: Op, a: u16, b: u16, c: u16) -> Instr {
+    Instr::new(op, a, b, c, 0)
+}
 
-/// width = snap(clamp(start(LEFT.width) + pointer_dx, 120, 800), 8)
-fn divider_program() -> WireProgram {
-    let instrs = [
-        Instr::new(Op::Input, InputKind::PointerDx as u16, 0, 0, 0.0), // r0
-        Instr::new(Op::Start, 0, 0, 0, 0.0),                           // r1
-        Instr::new(Op::Add, 1, 0, 0, 0.0),                             // r2
-        Instr::new(Op::Const, 0, 0, 0, 120.0),                         // r3
-        Instr::new(Op::Const, 0, 0, 0, 800.0),                         // r4
-        Instr::new(Op::Clamp, 2, 3, 4, 0.0),                           // r5
-        Instr::new(Op::Const, 0, 0, 0, 8.0),                           // r6
-        Instr::new(Op::Snap, 5, 6, 0, 0.0),                            // r7
+fn konst(v: f32) -> Instr {
+    Instr::new(Op::Const, 0, 0, 0, v.to_bits())
+}
+
+fn node(id: NodeId) -> Instr {
+    Instr::new(Op::ConstNode, 0, 0, 0, id)
+}
+
+fn guarded(guard: u8, mut i: Instr) -> Instr {
+    i.guard = guard;
+    i
+}
+
+fn program(phases: [&[Instr]; 4], slots: &[Type]) -> WireProgram {
+    WireProgram::from_parts(phases, slots).unwrap()
+}
+
+fn on_move(code: &[Instr]) -> WireProgram {
+    program([&[], code, &[], &[]], &[])
+}
+
+/// Every node is 300 x 20 at the origin, and the pointer has moved by `dx`.
+struct Screen {
+    dx: f32,
+}
+
+impl Host for Screen {
+    fn input(&self, kind: InputKind) -> f32 {
+        if kind == InputKind::PointerDx { self.dx } else { f32::NAN }
+    }
+    fn pressed(&self) -> Option<NodeId> {
+        Some(9)
+    }
+    fn rect(&self, _: NodeId) -> Option<[f32; 4]> {
+        Some([0.0, 0.0, 300.0, 20.0])
+    }
+    fn visible(&self, _: NodeId) -> bool {
+        true
+    }
+    fn prev_sibling(&self, _: NodeId) -> Option<NodeId> {
+        None
+    }
+    fn child_at(&self, _: NodeId, _: f32, _: f32) -> Option<NodeId> {
+        None
+    }
+    fn container_at(&self, _: f32, _: f32, _: u32) -> Option<NodeId> {
+        None
+    }
+    fn over(&self, _: NodeId) -> bool {
+        false
+    }
+    fn side_of(&self, _: NodeId, _: NodeId) -> Side {
+        Side::After
+    }
+}
+
+fn effects(p: &WireProgram, phase: Phase, dx: f32, slots: &mut Slots) -> Vec<Effect> {
+    let mut out = Vec::new();
+    run(p, phase, &Screen { dx }, slots, |e| out.push(e));
+    out
+}
+
+/// size of node 3 = clamp(width at the start + pointer_dx, 120, 800), snapped to 8
+fn divider() -> WireProgram {
+    let start = [
+        node(3),
+        Instr::new(Op::Rect, 0, 0, 0, RectField::W as u32),
+        ins(Op::Store, 0, 1, 0),
     ];
-    WireProgram::from_parts(
-        &instrs,
-        &[PropRef::new(LEFT, Prop::Width)],
-        &[],
-        &[Output::new(PropRef::new(LEFT, Prop::Width), 7)],
-    )
-    .unwrap()
-}
-
-fn run(p: &WireProgram, dx: f32, start: f32) -> f32 {
-    let mut regs = [0.0f32; MAX_OPS];
-    let inp = EvalInputs { pointer_dx: dx, ..Default::default() };
-    eval(p, &inp, &[start], &[], &mut regs);
-    regs[p.outputs()[0].src as usize]
-}
-
-#[test]
-fn divider_clamps_and_snaps() {
-    let p = divider_program();
-    assert_eq!(run(&p, -500.0, 300.0), 120.0); // clamped to the minimum
-    assert_eq!(run(&p, 57.0, 300.0), 360.0); // 357 snaps to the nearest multiple of 8
-    assert_eq!(run(&p, 9000.0, 300.0), 800.0); // clamped to the maximum
-}
-
-#[test]
-fn divider_validates() {
-    let p = divider_program();
-    assert_eq!(validate(&p, &|n| n == LEFT), Ok(()));
-}
-
-#[test]
-fn rejects_node_outside_scope() {
-    let p = divider_program();
-    assert_eq!(validate(&p, &|_| false), Err(Reject::OutsideScope(LEFT)));
-}
-
-#[test]
-fn var_outputs_need_a_declared_var() {
-    let out = Output::new(PropRef::new(7, Prop::Var), 0);
-    let p = WireProgram::from_parts(&[Instr::new(Op::Const, 0, 0, 0, 1.0)], &[], &[], &[out]).unwrap();
-    assert_eq!(validate_vars(&p, &|_| false, &|_| false), Err(Reject::UnknownVar(7)));
-    assert_eq!(validate_vars(&p, &|_| false, &|id| id == 7), Ok(()));
-}
-
-#[test]
-fn rejects_forward_and_self_reference() {
-    let instrs = [Instr::new(Op::Add, 0, 0, 0, 0.0)]; // refers to itself
-    let p = WireProgram::from_parts(
-        &instrs,
-        &[],
-        &[],
-        &[Output::new(PropRef::new(LEFT, Prop::Width), 0)],
-    )
-    .unwrap();
-    assert_eq!(validate(&p, &|_| true), Err(Reject::ForwardRef { pc: 0 }));
-}
-
-#[test]
-fn rejects_unknown_op_bad_table_bad_input_bad_output() {
-    let out = [Output::new(PropRef::new(LEFT, Prop::Width), 0)];
-    let mk = |i: Instr| WireProgram::from_parts(&[i], &[], &[], &out).unwrap();
-
-    let mut bad_op = Instr::new(Op::Const, 0, 0, 0, 1.0);
-    bad_op.op = 200;
-    assert_eq!(validate(&mk(bad_op), &|_| true), Err(Reject::UnknownOp { pc: 0 }));
-    assert_eq!(
-        validate(&mk(Instr::new(Op::Start, 0, 0, 0, 0.0)), &|_| true),
-        Err(Reject::BadTable { pc: 0 })
-    );
-    assert_eq!(
-        validate(&mk(Instr::new(Op::Input, 99, 0, 0, 0.0)), &|_| true),
-        Err(Reject::BadInput { pc: 0 })
-    );
-
-    let p = WireProgram::from_parts(
-        &[Instr::new(Op::Const, 0, 0, 0, 1.0)],
-        &[],
-        &[],
-        &[Output::new(PropRef::new(LEFT, Prop::Width), 3)],
-    )
-    .unwrap();
-    assert_eq!(validate(&p, &|_| true), Err(Reject::BadOutputReg));
-}
-
-#[test]
-fn rejects_visual_props_and_empty_outputs() {
-    let mut out = Output::new(PropRef::new(LEFT, Prop::Width), 0);
-    out.target.prop = 200; // not a known property
-    let p = WireProgram::from_parts(&[Instr::new(Op::Const, 0, 0, 0, 1.0)], &[], &[], &[out]).unwrap();
-    assert_eq!(validate(&p, &|_| true), Err(Reject::UnknownProp));
-
-    let p = WireProgram::from_parts(&[Instr::new(Op::Const, 0, 0, 0, 1.0)], &[], &[], &[]).unwrap();
-    assert_eq!(validate(&p, &|_| true), Err(Reject::BadCounts));
-}
-
-#[test]
-fn rejects_oversized_programs() {
-    let too_many = vec![Instr::new(Op::Const, 0, 0, 0, 0.0); MAX_OPS + 1];
-    assert!(matches!(WireProgram::from_parts(&too_many, &[], &[], &[]), Err(Reject::BadCounts)));
-}
-
-#[test]
-fn eval_never_panics_or_goes_non_finite() {
-    let instrs = [
-        Instr::new(Op::Const, 0, 0, 0, 500.0),   // r0
-        Instr::new(Op::Const, 0, 0, 0, 100.0),   // r1
-        Instr::new(Op::Clamp, 0, 0, 1, 0.0),     // r2: lo=500 > hi=100 => 100, no panic
-        Instr::new(Op::Const, 0, 0, 0, 0.0),     // r3
-        Instr::new(Op::Div, 0, 3, 0, 0.0),       // r4: x / 0 => 0
-        Instr::new(Op::Input, 0, 0, 0, 0.0),     // r5: pointer_x = NaN, stored as 0
-        Instr::new(Op::Add, 5, 0, 0, 0.0),       // r6: 0 + 500 (proves r5 was sanitized)
-        Instr::new(Op::Input, 1, 0, 0, 0.0),     // r7: pointer_y = +inf, stored as 0
-        Instr::new(Op::Const, 0, 0, 0, 3e38),    // r8
-        Instr::new(Op::Mul, 8, 8, 0, 0.0),       // r9: overflows to inf, stored as 0
-        Instr::new(Op::Add, 9, 0, 0, 0.0),       // r10: 0 + 500
+    let moving = [
+        ins(Op::Load, 0, 0, 0),                             // r0
+        ins(Op::Input, InputKind::PointerDx as u16, 0, 0), // r1
+        ins(Op::Add, 0, 1, 0),                              // r2
+        konst(120.0),                                       // r3
+        konst(800.0),                                       // r4
+        ins(Op::Clamp, 2, 3, 4),                            // r5
+        konst(8.0),                                         // r6
+        ins(Op::Snap, 5, 6, 0),                             // r7
+        node(3),                                            // r8
+        ins(Op::SetSize, 8, 7, 0),
     ];
-    let p = WireProgram::from_parts(&instrs, &[], &[], &[]).unwrap();
-    let mut regs = [1.0f32; MAX_OPS];
-    let inp = EvalInputs { pointer_x: f32::NAN, pointer_y: f32::INFINITY, ..Default::default() };
-    eval(&p, &inp, &[], &[], &mut regs);
-    assert_eq!(regs[2], 100.0);
-    assert_eq!(regs[4], 0.0);
-    assert_eq!(regs[5], 0.0);
-    assert_eq!(regs[6], 500.0);
-    assert_eq!(regs[7], 0.0);
-    assert_eq!(regs[9], 0.0);
-    assert_eq!(regs[10], 500.0);
-    assert!(regs.iter().all(|v| v.is_finite()));
+    program([&start, &moving, &[], &[]], &[Type::Num])
 }
 
 #[test]
-fn snap_with_non_positive_step_is_identity() {
-    let instrs = [
-        Instr::new(Op::Const, 0, 0, 0, 13.7),
-        Instr::new(Op::Const, 0, 0, 0, 0.0),
-        Instr::new(Op::Snap, 0, 1, 0, 0.0),
+fn the_divider_keeps_its_start_width_in_a_slot() {
+    let p = divider();
+    assert_eq!(validate(&p), Ok(()));
+    let mut slots = Slots::new(&p);
+    assert_eq!(effects(&p, Phase::Start, 0.0, &mut slots), []);
+    for (dx, size) in [(-500.0, 120.0), (57.0, 360.0), (9000.0, 800.0)] {
+        assert_eq!(effects(&p, Phase::Move, dx, &mut slots), [Effect::SetSize { node: 3, size }]);
+    }
+}
+
+#[test]
+fn guards_skip_effects_and_only_the_first_emit_counts() {
+    let code = [
+        Instr::new(Op::ConstBool, 0, 0, 0, 0),        // r0: false
+        Instr::new(Op::ConstBool, 0, 0, 0, 1),        // r1: true
+        ins(Op::Pressed, 0, 0, 0),                    // r2
+        guarded(0, Instr::new(Op::Emit, NO_REG, NO_REG, NO_REG, 1)),
+        guarded(1, Instr::new(Op::Emit, 2, 1, NO_REG, 2)),
+        Instr::new(Op::Emit, NO_REG, NO_REG, NO_REG, 3),
     ];
-    let p = WireProgram::from_parts(&instrs, &[], &[], &[]).unwrap();
-    let mut regs = [0.0f32; MAX_OPS];
-    eval(&p, &EvalInputs::default(), &[], &[], &mut regs);
-    assert_eq!(regs[2], 13.7);
+    let p = program([&[], &[], &code, &[]], &[]);
+    assert_eq!(validate(&p), Ok(()));
+    let args = [Value::Node(Some(9)), Value::Bool(true), Value::None];
+    assert_eq!(effects(&p, Phase::Release, 0.0, &mut Slots::new(&p)), [Effect::Emit { tag: 2, args }]);
 }
 
 #[test]
-fn hit_key_input_is_readable() {
-    let p = WireProgram::from_parts(
-        &[Instr::new(Op::Input, InputKind::HitKey as u16, 0, 0, 0.0)],
-        &[],
-        &[],
-        &[],
-    )
-    .unwrap();
-    let mut regs = [0.0f32; MAX_OPS];
-    eval(&p, &EvalInputs { hit_key: 42.0, ..Default::default() }, &[], &[], &mut regs);
-    assert_eq!(regs[0], 42.0);
+fn effects_without_a_node_are_dropped() {
+    let code = [node(NO_NODE), ins(Op::Raise, 0, 0, 0), node(4), ins(Op::PreviewSwap, 2, 0, 0)];
+    let p = on_move(&code);
+    assert_eq!(validate(&p), Ok(()));
+    assert_eq!(effects(&p, Phase::Move, 0.0, &mut Slots::new(&p)), []);
+}
+
+#[test]
+fn numbers_stay_finite() {
+    let code = [
+        konst(f32::NAN),        // r0 -> 0
+        konst(3e38),            // r1
+        ins(Op::Mul, 1, 1, 0),  // r2: overflows -> 0
+        ins(Op::Div, 1, 0, 0),  // r3: x / 0 -> 0
+        konst(500.0),           // r4
+        konst(100.0),           // r5
+        ins(Op::Clamp, 0, 4, 5), // r6: inverted bounds -> 100
+        node(1),
+        ins(Op::Translate, 7, 2, 6),
+    ];
+    let p = on_move(&code);
+    let out = effects(&p, Phase::Move, 0.0, &mut Slots::new(&p));
+    assert_eq!(out, [Effect::Translate { node: 1, dx: 0.0, dy: 100.0 }]);
+}
+
+#[test]
+fn rejects_bad_operands_and_types() {
+    let bad = |code: &[Instr]| validate(&on_move(code)).unwrap_err();
+    assert_eq!(bad(&[ins(Op::Neg, 0, 0, 0)]), Reject::BadOperand { pc: 0 }); // itself
+    assert_eq!(bad(&[node(1), ins(Op::Neg, 0, 0, 0)]), Reject::Type { pc: 1 });
+    assert_eq!(bad(&[konst(1.0), ins(Op::Raise, 0, 0, 0)]), Reject::Type { pc: 1 });
+    assert_eq!(bad(&[node(1), ins(Op::Raise, 0, 0, 0), ins(Op::Exists, 1, 0, 0)]), Reject::Type { pc: 2 });
+    assert_eq!(bad(&[ins(Op::Input, 99, 0, 0)]), Reject::BadOperand { pc: 0 });
+    assert_eq!(bad(&[ins(Op::Load, 0, 0, 0)]), Reject::BadSlot);
+    let mut unknown = konst(1.0);
+    unknown.op = 200;
+    assert_eq!(bad(&[unknown]), Reject::UnknownOp { pc: 0 });
+}
+
+#[test]
+fn rejects_bad_guards_and_phases() {
+    let bad = |code: &[Instr]| validate(&on_move(code)).unwrap_err();
+    let truth = Instr::new(Op::ConstBool, 0, 0, 0, 1);
+    assert_eq!(bad(&[truth, guarded(0, konst(1.0))]), Reject::BadGuard { pc: 1 });
+    assert_eq!(bad(&[node(1), guarded(0, ins(Op::Raise, 0, 0, 0))]), Reject::BadGuard { pc: 1 });
+    let emit = Instr::new(Op::Emit, NO_REG, NO_REG, NO_REG, 1);
+    assert_eq!(bad(&[emit]), Reject::WrongPhase { pc: 0 });
+    let raise = [node(1), ins(Op::Raise, 0, 0, 0)];
+    let p = program([&[konst(0.0)], &[], &raise, &[]], &[]);
+    assert_eq!(validate(&p), Err(Reject::WrongPhase { pc: 2 }));
+}
+
+#[test]
+fn registers_do_not_cross_phases() {
+    let p = program([&[konst(1.0)], &[ins(Op::Neg, 0, 0, 0)], &[], &[]], &[]);
+    assert_eq!(validate(&p), Err(Reject::BadOperand { pc: 1 }));
+}
+
+#[test]
+fn queries_and_length_are_capped() {
+    let queries = vec![ins(Op::ContainerAt, 0, 0, 0); MAX_QUERIES + 1];
+    let code: Vec<Instr> = std::iter::once(konst(0.0)).chain(queries).collect();
+    assert_eq!(validate(&on_move(&code)), Err(Reject::TooManyQueries));
+
+    let long = vec![konst(0.0); MAX_OPS];
+    assert!(matches!(
+        WireProgram::from_parts([&long, &long[..1], &[], &[]], &[]),
+        Err(Reject::TooLong)
+    ));
 }
 
 #[test]
 fn wire_program_has_the_expected_size() {
-    // 4 counts + 64 instrs (12 B) + 8 starts (8 B) + 8 reads (8 B) + 8 outputs (12 B)
-    assert_eq!(std::mem::size_of::<WireProgram>(), 16 + 768 + 64 + 64 + 96);
+    assert_eq!(std::mem::size_of::<Instr>(), 12);
+    // phase lengths, slot count and types, instructions
+    assert_eq!(std::mem::size_of::<WireProgram>(), 8 + 4 + 8 + MAX_OPS * 12);
 }

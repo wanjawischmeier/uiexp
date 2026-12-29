@@ -1,7 +1,7 @@
 use super::NodeSpec;
 use crate::SdkError;
 use proto::program::NodeId;
-use proto::scene::{Patch, WireVar};
+use proto::scene::Patch;
 
 /// Changes to the retained scene, sent as one atomic commit by `Client::commit`.
 #[derive(Default)]
@@ -44,11 +44,6 @@ impl Patches {
     /// Move a node in front of `before`, or to the end of `parent`.
     pub fn move_to(&mut self, node: NodeId, parent: NodeId, before: Option<NodeId>) -> &mut Self {
         self.list.push(Patch::Move { node, parent, before });
-        self
-    }
-
-    pub fn var(&mut self, id: u32, value: f32) -> &mut Self {
-        self.list.push(Patch::SetVar(WireVar { id, value }));
         self
     }
 

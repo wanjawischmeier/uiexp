@@ -1,6 +1,6 @@
 use proto::program::{NodeId, NO_NODE};
 use proto::caps::MAX_DEPTH;
-use proto::scene::{WireNode, WireText, WireVar, FLAG_SKELETON};
+use proto::scene::{WireNode, WireText, FLAG_SKELETON};
 use std::{collections::HashMap, sync::Arc};
 
 pub(super) const CHUNK_SIZE: usize = 64;
@@ -31,7 +31,6 @@ pub struct SceneVersion {
     pub(super) free: Vec<usize>,
     pub(super) slots: usize,
     pub(super) root: Option<NodeId>,
-    pub(super) vars: Arc<HashMap<u32, WireVar>>,
 }
 
 impl SceneVersion {

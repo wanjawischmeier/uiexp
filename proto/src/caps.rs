@@ -6,10 +6,9 @@ pub const COMMIT_RING_SLOTS: usize = 8;
 pub const COMMIT_SLOT_BYTES: usize = 512 * 1024;
 
 // programs
-pub const MAX_OPS: usize = 64;
-pub const MAX_STARTS: usize = 8;
-pub const MAX_READS: usize = 8;
-pub const MAX_OUTPUTS: usize = 8;
+pub const MAX_OPS: usize = 128; // of all phases together
+pub const MAX_SLOTS: usize = 8;
+pub const MAX_QUERIES: usize = 8;
 
 // scene
 pub const MAX_NODES: usize = 1024;
@@ -17,7 +16,6 @@ pub const MAX_PATCHES: usize = 2048;
 pub const MAX_DEPTH: usize = 64;
 pub const MAX_TEXTS: usize = 64;
 pub const MAX_TEXT_BYTES: usize = 120;
-pub const MAX_VARS: usize = 64;
 pub const MAX_REGIONS: usize = 64;
 
 // scaffold

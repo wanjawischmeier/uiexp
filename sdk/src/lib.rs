@@ -1,7 +1,8 @@
-//! App-side SDK: attach to renderd, send patches, and record gesture programs.
+//! App-side SDK: attach to renderd, send patches, and record behaviours.
 //!
-//! `Gesture::record` runs your closure ONCE, immediately. Values inside it are placeholders
-//! (`Sym`); operators on them append instructions to a tape instead of computing anything.
+//! A phase closure of a behaviour runs ONCE, immediately. Values inside it are placeholders
+//! (`Num`, `Bool`, `Node`); operations on them append instructions to a tape instead of
+//! computing anything.
 
 mod behavior;
 mod client;
@@ -10,9 +11,9 @@ mod scene;
 
 pub use behavior::*;
 pub use client::{Client, ClientError};
-pub use record::{Gesture, Sym};
+pub use record::{Bool, Effects, EmitArgs, Gesture, Handle, Node, Num, Slot};
 pub use scene::*;
-pub use proto::program::{NodeId, Prop, Reject, RectField, NO_NODE};
+pub use proto::program::{NodeId, Reject, Side, NO_NODE};
 pub use proto::scene::Len;
 pub use proto::BehaviorEnded;
 

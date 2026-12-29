@@ -302,3 +302,16 @@ These replace anything above about leased islands and whole-tree relayout. The f
 - **Slow regions** (last job longer than the frame budget, not counting the wait for the text engine) hold at most two workers, so fast regions don't queue behind them. A region that has just turned slow can still do that once.
 - **Text engine** and glyph atlas are shared behind one mutex, held for shaping only. Layout and glyph placement run in parallel.
 - **Out-of-order results.** A result from before the last atlas clear is dropped and its region asked again. The newest atlas revision wins.
+
+## Programs (milestone 4)
+
+These replace the earlier op list, output table and state variables.
+
+- **Phases:** start, move, release, cancel. Each is straight-line code with its own registers. Values that must survive are kept in up to 8 typed slots.
+- **Instructions** are 12 bytes, at most 128 per program. Registers are numbers, booleans or nodes (which may be none). Effects can be guarded by a boolean register.
+- **Queries** (`child_at`, `container_at`, `over`, `side_of`, `prev_sibling`): at most 8 per program.
+- **Where effects are allowed:** translate and raise in move only; colours, visibility, size, previews and instantiate in move and release; emit in release and cancel, one event per phase. Start only stores.
+- **Effect lifetime:** translate and raise last one frame. Colour and visibility last one frame in move, and until acked from release. Size, previews and instances stay until replaced or cancelled, and from release until acked.
+- **No state variables.** The pending edits of renderd are the only state on top of the scene.
+- **Validation** needs no scene. A node that does not exist is none at run time.
+- **Triggers:** drag, click, key, hover, each optionally delegated to a container's children. Escape cancels an active drag.
