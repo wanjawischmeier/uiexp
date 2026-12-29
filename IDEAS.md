@@ -151,3 +151,7 @@ we can add more steps/variations to the ladder but this feels like a good start.
 Degradation ladder:
 Previous solve, same box: only order or content changed. Keep showing it until the new one arrives. This is not a degradation and does not trigger anti-flicker.
 - idk about that, wouldnt that look like a lag? though maybe not, as potential changes couldnt've been triggered by behaviour
+
+
+## Future ideas
+- only show barrier if region has interaction triggers/behaviours

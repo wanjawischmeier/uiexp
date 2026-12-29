@@ -1,7 +1,7 @@
 use bytemuck::{Pod, Zeroable};
 
-/// Instance capacity for client content: one rect per node.
-pub const MAX_RECTS: usize = proto::caps::MAX_NODES;
+/// Instance capacity for client content: one rect per node, and a barrier per region.
+pub const MAX_RECTS: usize = proto::caps::MAX_NODES + proto::caps::MAX_REGIONS;
 
 /// Clip bounds (min x, min y, max x, max y) that cut nothing off.
 pub const NO_CLIP: [f32; 4] = [-1.0e9, -1.0e9, 1.0e9, 1.0e9];

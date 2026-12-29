@@ -41,6 +41,9 @@ impl SceneVersion {
     pub fn node(&self, id: NodeId) -> Option<&WireNode> {
         Some(&self.entry(id)?.node)
     }
+    pub fn text(&self, id: NodeId) -> Option<&WireText> {
+        self.entry(id)?.text.as_ref()
+    }
     pub fn handle(&self, id: NodeId) -> Option<Handle> {
         Some(self.entry(id)?.handle)
     }

@@ -4,7 +4,7 @@ use proto::{
     caps::{MAX_DEPTH, MAX_NODES, MAX_PATCHES, MAX_REGIONS, MAX_SIZE, MAX_TEXTS, MAX_VARS, MAX_WEIGHT, MIN_WEIGHT},
     program::{NodeId, NO_NODE},
     scene::{Commit, Patch, WireNode, LAYOUT_COLUMN, LAYOUT_FLEX, LAYOUT_GRID, LAYOUT_ROW, LAYOUT_STACK,
-        NODE_KIND_BOX, NODE_KIND_TEXT, FALLBACK_AUTO, FALLBACK_BLANK, FLAG_SKELETON},
+        NODE_KIND_BOX, NODE_KIND_TEXT, FALLBACK_AUTO, FALLBACK_BLANK, FLAG_SKELETON, WireText},
 };
 use std::sync::Arc;
 
@@ -91,7 +91,8 @@ impl SceneVersion {
                     let old = entry.node;
                     if old.parent != node.parent { return Err(ApplyError::Structure); }
                     entry.node = node;
-                    if old != node {
+                    // compose takes paint from the newest scene: it needs no new layout
+                    if !same_apart_from_paint(&old, &node) {
                         dirty.push((node.id, same_as_region_root(&old, &node)));
                         // joining or leaving the content of the parent region
                         if (old.flags ^ node.flags) & FLAG_SKELETON != 0 {
@@ -106,8 +107,12 @@ impl SceneVersion {
                 Patch::SetText { node, text } => {
                     let entry = next.entry_mut(node).ok_or(ApplyError::Missing(node))?;
                     if entry.text != text {
+                        let recolored = matches!((entry.text, text),
+                            (Some(a), Some(b)) if a == WireText { color: a.color, ..b });
                         entry.text = text;
-                        dirty.push((node, false));
+                        if !recolored {
+                            dirty.push((node, false));
+                        }
                     }
                 }
                 Patch::SetVar(var) => {
@@ -223,6 +228,19 @@ impl SceneVersion {
     }
 }
 
+/// Whether two versions of a node differ in nothing but how it is drawn.
+fn same_apart_from_paint(a: &WireNode, b: &WireNode) -> bool {
+    let repainted = WireNode {
+        color: a.color,
+        radius: a.radius,
+        border_width: a.border_width,
+        border_color: a.border_color,
+        visible: a.visible,
+        ..*b
+    };
+    repainted == *a
+}
+
 /// Whether a region lays out its content the same way with either of these as its root.
 /// Everything else is paint, or placement by the parent scaffold.
 fn same_as_region_root(a: &WireNode, b: &WireNode) -> bool {
@@ -300,7 +318,10 @@ mod tests {
         assert_eq!(after(Patch::SetNode { node: padded }), [2, 1]);
         let mut lit = child;
         lit.color = [1.0; 4];
-        assert_eq!(after(Patch::SetNode { node: lit }), [2, 1]);
+        assert_eq!(after(Patch::SetNode { node: lit }), [1, 1]); // paint only
+        let mut wide = child;
+        wide.width = proto::scene::Len::px(20.0);
+        assert_eq!(after(Patch::SetNode { node: wide }), [2, 1]);
         assert_eq!(after(Patch::SetNode { node: child }), [1, 1]); // unchanged
         assert_eq!(after(Patch::Move { node: 4, parent: 3, before: None }), [2, 2]);
         assert_eq!(after(Patch::Remove { node: 4 }), [2, 1]);

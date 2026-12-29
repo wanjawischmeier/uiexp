@@ -32,12 +32,22 @@ pub struct Job {
     pub posted: Instant,
 }
 
-/// One region's content, relative to the region's top-left corner.
+/// Which scene node a rect of a `RegionLayout` belongs to.
+#[derive(Clone, Copy, Debug)]
+pub struct ContentNode {
+    pub handle: Handle,
+    pub parent: NodeId,
+    pub end: u32, // index after the node's subtree
+}
+
+/// One region's content, relative to the region's top-left corner. It holds every node,
+/// hidden or not, with its paint; compose decides what shows.
 pub struct RegionLayout {
     pub handle: Handle,
     pub inputs: Inputs,
     pub epoch: u64,        // of the atlas the glyph UVs refer to
-    pub rects: Vec<Rect>,  // [0] is the region node itself (hidden nodes have alpha 0)
+    pub nodes: Vec<ContentNode>, // preorder, [0] is the region node itself
+    pub rects: Vec<Rect>,        // parallel to `nodes`
     pub glyphs: GlyphList, // batches index into `rects`
 }
 
@@ -163,15 +173,16 @@ fn build(job: Job, engine: &mut Option<TextEngine>) -> Option<RegionResult> {
     };
     let atlas = engine.as_ref().map_or_else(|| Arc::new(AtlasImage::empty()), |e| e.atlas());
     // a failure is answered with empty content, so nothing waits for it again
-    let layout = build_region(region, inputs, atlas.epoch, &flat, &shaped).unwrap_or_else(|e| {
+    let layout = build_region(&scene, region, inputs, atlas.epoch, &flat, &shaped).unwrap_or_else(|e| {
         warn!("layout of region {} failed: {e}", region.id);
-        let (rects, glyphs) = (Vec::new(), GlyphList::default());
-        RegionLayout { handle: region, inputs, epoch: atlas.epoch, rects, glyphs }
+        let (nodes, rects, glyphs) = (Vec::new(), Vec::new(), GlyphList::default());
+        RegionLayout { handle: region, inputs, epoch: atlas.epoch, nodes, rects, glyphs }
     });
     Some(RegionResult { generation, layout, atlas, latency: posted.elapsed() })
 }
 
 fn build_region(
+    scene: &SceneVersion,
     handle: Handle,
     inputs: Inputs,
     epoch: u64,
@@ -180,35 +191,32 @@ fn build_region(
 ) -> Result<RegionLayout, String> {
     let solved = layout_region(flat, (inputs.w, inputs.h), texts).map_err(|e| format!("{e:?}"))?;
     let n = flat.nodes.len();
-    let mut hidden: Vec<bool> = Vec::with_capacity(n);
+    let mut ends = vec![0u32; n];
+    for i in (0..n).rev() {
+        // children come after their parent, so their entries already exist
+        ends[i] = flat.children[i].last().map_or(i as u32 + 1, |&c| ends[c]);
+    }
+    let mut nodes: Vec<ContentNode> = Vec::with_capacity(n);
     let mut rects: Vec<Rect> = Vec::with_capacity(n);
     for (i, node) in flat.nodes.iter().enumerate() {
+        let handle = scene.handle(node.id).ok_or_else(|| format!("node {} is gone", node.id))?;
+        nodes.push(ContentNode { handle, parent: node.parent, end: ends[i] });
         // parents precede children, so their entries already exist
-        let parent = flat.parent[i];
-        // The render thread decides whether the region itself shows, so hidden regions are
-        // still complete when they are revealed.
-        let hide = parent.is_some_and(|p| node.visible == 0 || hidden[p]);
-        hidden.push(hide);
+        let (px, py) = flat.parent[i].map_or((0.0, 0.0), |p| (rects[p].x, rects[p].y));
         let local = solved.rects[i];
-        let (px, py) = parent.map_or((0.0, 0.0), |p| (rects[p].x, rects[p].y));
-        let (mut color, mut border_color) = (node.color, node.border_color);
-        if hide {
-            color[3] = 0.0;
-            border_color[3] = 0.0;
-        }
         rects.push(Rect {
             x: px + local.x, y: py + local.y, w: local.w, h: local.h,
-            color,
+            color: node.color,
             radius: node.radius,
             border_width: node.border_width,
-            border_color,
+            border_color: node.border_color,
             clip: NO_CLIP,
         });
     }
 
     let mut glyphs = GlyphList::default();
-    text::emit_glyphs(&solved.texts, &hidden, &rects, &mut glyphs);
-    Ok(RegionLayout { handle, inputs, epoch, rects, glyphs })
+    text::emit_glyphs(&solved.texts, &rects, &mut glyphs);
+    Ok(RegionLayout { handle, inputs, epoch, nodes, rects, glyphs })
 }
 
 impl LayoutWorker {
@@ -315,5 +323,7 @@ mod tests {
         assert_eq!((out.generation, out.layout.inputs), (7, inputs));
         let rects: Vec<_> = out.layout.rects.iter().map(|r| (r.x, r.y, r.w, r.h)).collect();
         assert_eq!(rects, [(0.0, 0.0, 300.0, 200.0), (10.0, 10.0, 50.0, 20.0)]);
+        let nodes: Vec<_> = out.layout.nodes.iter().map(|n| (n.handle.id, n.parent, n.end)).collect();
+        assert_eq!(nodes, [(2, 1, 2), (3, 2, 2)]);
     }
 }

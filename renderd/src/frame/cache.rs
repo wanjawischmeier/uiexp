@@ -183,7 +183,7 @@ mod tests {
     }
 
     fn layout((handle, inputs): (Handle, Inputs), epoch: u64) -> RegionLayout {
-        RegionLayout { handle, inputs, epoch, rects: Vec::new(), glyphs: GlyphList::default() }
+        RegionLayout { handle, inputs, epoch, nodes: Vec::new(), rects: Vec::new(), glyphs: GlyphList::default() }
     }
 
     #[test]

@@ -280,7 +280,7 @@ These replace anything above about leased islands and whole-tree relayout. The f
 ## Jobs, deadline and ladder (milestone 3)
 
 - **One job per region.** The mailbox keeps the latest job of each region, visible regions go first, and replaced jobs' scenes are dropped on the worker. There is still one worker.
-- **Content revisions.** Ingest stamps a region when something in its subtree changes. The region node's own paint and its placement by the scaffold don't count.
+- **Content revisions.** Ingest stamps a region when something in its subtree changes. Paint (fill, border, radius, visibility, text colour) and the region's placement by the scaffold don't count.
 - **Atlas.** `rev` changes with every new glyph, `epoch` only when the atlas is cleared, which invalidates all cached content. A full atlas is only cleared if over a quarter of its glyphs are unused, so a scene that cannot fit does not relayout forever.
 - **Deadline.** A frame acquires its surface first, then waits for visible regions until refresh period - recent draw cost - a quarter period. `RENDERD_FRAME_BUDGET_MS` overrides this. `desired_maximum_frame_latency` is 1.
 - **Ladder.** Final; previous layout of the same box; then the fallback. The fallback is the region's skeleton if it has one and nothing else is chosen, otherwise the clipped old content. `fallback_clip_old` and `fallback_blank` choose explicitly. A region without any content shows the skeleton, else nothing.
@@ -289,3 +289,9 @@ These replace anything above about leased islands and whole-tree relayout. The f
 - **Anti-flicker.** A region on a fallback stays there until there is no gesture and no input for 3 frames. Window resizes count as input. Held old content does not change. Gestures are a hook until milestone 4.
 - **Testing:** `RENDERD_LAYOUT_DELAY_MS` slows layout jobs, `RENDERD_LAYOUT_DELAY_REGIONS` (node ids) limits which. demo3's heavy regions are 61 (skeleton) and 70 (clipped old).
 - **Later:** clicks must be disabled on a region whose rung is `ClipOld` (there is no hit-testing yet).
+
+## Composed frame (milestone 4)
+
+- **Paint and visibility** come from the newest scene at compose, for every node, so they show in the next frame even while the worker is busy. Held old content keeps its layout but follows paint.
+- **Draw list.** Every rect has a record (node handle, end of its subtree, whether it takes input). Hidden nodes are left out. Input reads the last composed frame.
+- **Clipped old content** takes no input and is covered by a tinted barrier. The tint is fixed for now.

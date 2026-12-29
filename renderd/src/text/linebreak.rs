@@ -160,14 +160,11 @@ pub fn place(s: &Shaped, width: f32, mut emit: impl FnMut(f32, f32, &Slot)) {
 
 /// Glyph quads for a whole scene, in node (= paint) order, plus the batches that interleave
 /// them with the rects. `rects` is the absolute draw list (parallel to nodes).
-pub fn emit_glyphs(texts: &[Option<Arc<Shaped>>], hidden: &[bool], rects: &[Rect], out: &mut GlyphList) {
+pub fn emit_glyphs(texts: &[Option<Arc<Shaped>>], rects: &[Rect], out: &mut GlyphList) {
     out.quads.clear();
     out.batches.clear();
     for (i, t) in texts.iter().enumerate() {
         let Some(sh) = t else { continue };
-        if hidden.get(i).copied().unwrap_or(true) {
-            continue;
-        }
         let Some(r) = rects.get(i) else { continue };
         let start = out.quads.len();
         place(sh, r.w, |gx, gy, slot| {

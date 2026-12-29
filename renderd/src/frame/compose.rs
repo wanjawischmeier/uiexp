@@ -1,26 +1,47 @@
 //! Builds the draw list: scaffold boxes, with each region's content moved into its box and
-//! clipped to it, or the region's fallback. Cost is bounded by MAX_NODES rects and MAX_GLYPHS quads.
+//! clipped to it, or the region's fallback. Paint and visibility come from the newest scene,
+//! so they don't wait for the worker. Cost is bounded by MAX_RECTS rects and MAX_GLYPHS quads.
 
 use super::{ladder::Rung, RegionCache};
 use crate::gfx::{Rect, MAX_RECTS};
 use crate::layout::{intersect, Placed, Scaffold};
-use crate::scene::SceneVersion;
+use crate::scene::{Handle, SceneVersion};
 use crate::text::{Batch, GlyphInst, GlyphList, MAX_GLYPHS};
 use crate::worker::RegionLayout;
-use proto::{caps::MAX_TEXTS, scene::WireNode};
+use proto::{
+    caps::{MAX_DEPTH, MAX_TEXTS},
+    program::NodeId,
+    scene::WireNode,
+};
+
+/// Drawn over old content that is clipped to a new box: it can't be interacted with.
+const BARRIER: [f32; 4] = [0.45, 0.5, 0.65, 0.3];
+
+/// What a rect of the draw list stands for. Hidden nodes are not in the list.
+#[allow(dead_code)] // read by hit-testing, translate and raise
+#[derive(Clone, Copy, Debug)]
+pub struct Shown {
+    pub handle: Handle,
+    pub end: u32,   // the node and its subtree are the rects from its own index up to here
+    pub live: bool, // false for old or placeholder content, which takes no input
+}
 
 /// What gets uploaded. Reused, so composing does not allocate.
 pub struct DrawList {
     pub rects: Vec<Rect>,
+    pub nodes: Vec<Shown>, // parallel to `rects`
     pub glyphs: GlyphList,
-    skeleton: Scaffold, // scratch for solving skeletons
+    open: Vec<(NodeId, usize)>, // ancestors of the next node, with their index
+    skeleton: Scaffold,         // scratch for solving skeletons
 }
 
 impl DrawList {
     pub fn new() -> DrawList {
         DrawList {
             skeleton: Scaffold::new(),
+            open: Vec::with_capacity(2 * MAX_DEPTH),
             rects: Vec::with_capacity(MAX_RECTS),
+            nodes: Vec::with_capacity(MAX_RECTS),
             glyphs: GlyphList {
                 quads: Vec::with_capacity(MAX_GLYPHS),
                 batches: Vec::with_capacity(MAX_TEXTS),
@@ -30,8 +51,32 @@ impl DrawList {
 
     pub fn clear(&mut self) {
         self.rects.clear();
+        self.nodes.clear();
+        self.open.clear();
         self.glyphs.quads.clear();
         self.glyphs.batches.clear();
+    }
+
+    /// Append a node in paint order (preorder). False if the list is full.
+    fn push(&mut self, handle: Handle, parent: NodeId, rect: Rect, live: bool) -> bool {
+        if self.rects.len() >= MAX_RECTS {
+            return false;
+        }
+        while self.open.last().is_some_and(|&(id, _)| id != parent) {
+            self.close(self.open.len() - 1);
+        }
+        self.open.push((handle.id, self.rects.len()));
+        self.rects.push(rect);
+        self.nodes.push(Shown { handle, end: 0, live });
+        true
+    }
+
+    /// End the subtrees of all open nodes above `depth`.
+    fn close(&mut self, depth: usize) {
+        let end = self.rects.len() as u32;
+        for (_, i) in self.open.drain(depth.min(self.open.len())..) {
+            self.nodes[i].end = end;
+        }
     }
 }
 
@@ -60,123 +105,246 @@ pub fn compose(
         if !at.visible {
             continue;
         }
-        let Some(node) = scene.node(at.id) else { continue };
-        if out.rects.len() >= MAX_RECTS {
+        let (Some(node), Some(handle)) = (scene.node(at.id), scene.handle(at.id)) else { continue };
+        if !out.push(handle, node.parent, paint(node, at), true) {
             break;
         }
-        out.rects.push(paint(node, at));
         if !at.region {
             continue;
         }
-        let Some(handle) = scene.handle(at.id) else { continue };
         let skeleton = scene.skeleton(at.id);
+        // what a region adds must not stay open: old content can name nodes that have moved
+        let depth = out.open.len();
         match cache.choose(handle, node.fallback, skeleton.is_some(), settled) {
-            (_, Some(content)) => append(content, at, out),
+            (rung, Some(content)) => {
+                let old = rung == Rung::ClipOld;
+                append(scene, content, at, !old, out);
+                if old {
+                    out.close(depth);
+                    // carries the region's handle: input on it goes to the region itself
+                    let barrier = Rect {
+                        color: BARRIER,
+                        border_width: 0.0,
+                        border_color: [0.0; 4],
+                        ..paint(node, at)
+                    };
+                    out.push(handle, at.id, barrier, true);
+                }
+            }
             (Rung::Skeleton, None) => {
                 let Some(id) = skeleton else { continue };
                 out.skeleton.solve_skeleton(scene, at, id, scale);
-                for boxed in out.skeleton.placed().iter().filter(|p| p.visible) {
-                    if out.rects.len() >= MAX_RECTS {
-                        break;
+                for i in 0..out.skeleton.placed().len() {
+                    let boxed = out.skeleton.placed()[i];
+                    if !boxed.visible {
+                        continue;
                     }
-                    if let Some(node) = scene.node(boxed.id) {
-                        out.rects.push(paint(node, boxed));
+                    let (Some(node), Some(handle)) = (scene.node(boxed.id), scene.handle(boxed.id)) else {
+                        continue;
+                    };
+                    if !out.push(handle, node.parent, paint(node, &boxed), false) {
+                        break;
                     }
                 }
             }
             _ => {}
         }
+        out.close(depth);
     }
+    out.close(0);
 }
 
-/// Add the content of the region whose own rect was pushed last.
-fn append(content: &RegionLayout, at: &Placed, out: &mut DrawList) {
+/// Add the content of the region whose own box was pushed last. It may be older than
+/// `scene`: nodes that are gone since keep the paint they were laid out with.
+fn append(scene: &SceneVersion, content: &RegionLayout, at: &Placed, live: bool, out: &mut DrawList) {
     let clip = intersect(at.clip, at.rect);
     let (x, y) = (at.rect.x, at.rect.y);
-    let base = out.rects.len() - 1;
-    let space = MAX_RECTS - out.rects.len();
-    out.rects.extend(
-        content.rects.iter().skip(1).take(space).map(|r| Rect { x: r.x + x, y: r.y + y, clip, ..*r }),
-    );
-    for batch in &content.glyphs.batches {
-        if out.glyphs.batches.len() >= MAX_TEXTS {
-            break;
+    let mut batches = content.glyphs.batches.iter().peekable();
+    let mut i = 0;
+    while i < content.nodes.len() {
+        let meta = content.nodes[i];
+        let current = scene.resolve(meta.handle);
+        // the region node itself is already there, with its scaffold box
+        if i > 0 {
+            if current.is_some_and(|n| n.visible == 0) {
+                i = meta.end as usize;
+                continue;
+            }
+            let mut rect = content.rects[i];
+            (rect.x, rect.y, rect.clip) = (rect.x + x, rect.y + y, clip);
+            if let Some(n) = current {
+                (rect.color, rect.border_color) = (n.color, n.border_color);
+                (rect.radius, rect.border_width) = (n.radius, n.border_width);
+            }
+            if !out.push(meta.handle, meta.parent, rect, live && current.is_some()) {
+                return;
+            }
         }
-        let start = out.glyphs.quads.len();
-        let quads = &content.glyphs.quads[batch.glyph_start as usize..batch.glyph_end as usize];
-        out.glyphs.quads.extend(quads.iter().take(MAX_GLYPHS - start).map(|q| GlyphInst {
-            rect: [q.rect[0] + x, q.rect[1] + y, q.rect[2], q.rect[3]],
-            clip,
-            ..*q
-        }));
-        out.glyphs.batches.push(Batch {
-            rects_end: (base + batch.rects_end as usize).min(out.rects.len()) as u32,
-            glyph_start: start as u32,
-            glyph_end: out.glyphs.quads.len() as u32,
-        });
+        // the node's text is painted right after its rect; skipped nodes drop theirs
+        while let Some(batch) = batches.next_if(|b| b.rects_end as usize <= i + 1) {
+            if (batch.rects_end as usize) < i + 1 || out.glyphs.batches.len() >= MAX_TEXTS {
+                continue;
+            }
+            let color = current
+                .and_then(|_| scene.text(meta.handle.id))
+                .map(|t| t.color.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }));
+            let start = out.glyphs.quads.len();
+            let quads = &content.glyphs.quads[batch.glyph_start as usize..batch.glyph_end as usize];
+            out.glyphs.quads.extend(quads.iter().take(MAX_GLYPHS - start).map(|q| GlyphInst {
+                rect: [q.rect[0] + x, q.rect[1] + y, q.rect[2], q.rect[3]],
+                color: color.unwrap_or(q.color),
+                clip,
+                ..*q
+            }));
+            out.glyphs.batches.push(Batch {
+                rects_end: out.rects.len() as u32,
+                glyph_start: start as u32,
+                glyph_end: out.glyphs.quads.len() as u32,
+            });
+        }
+        i += 1;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::Scaffold;
-    use crate::worker::Inputs;
-    use proto::{program::NO_NODE, scene::{Commit, Patch, WireNode, LAYOUT_ROW}};
+    use crate::worker::{ContentNode, Inputs};
+    use proto::{
+        program::NO_NODE,
+        scene::{Commit, Patch, WireText, LAYOUT_ROW, NODE_KIND_TEXT},
+    };
+
+    fn row_root() -> WireNode {
+        let mut root = WireNode::new(1, NO_NODE);
+        root.layout = LAYOUT_ROW;
+        root
+    }
+
+    fn scene_of(nodes: &[WireNode]) -> SceneVersion {
+        let patches = nodes.iter().map(|&node| Patch::Insert { node, before: None, text: None }).collect();
+        SceneVersion::default().apply(&Commit { seq: 1, ack_seq: 0, patches }).unwrap()
+    }
+
+    /// Content of the region `ids[0]`: one rect per id, `end` given per node.
+    fn content(scene: &SceneVersion, ids: &[(NodeId, u32)], w: f32) -> RegionLayout {
+        let region = ids[0].0;
+        RegionLayout {
+            handle: scene.handle(region).unwrap(),
+            inputs: Inputs { rev: scene.revision(region).unwrap(), w, h: 50.0, scale: 1.0 },
+            epoch: 0,
+            nodes: ids
+                .iter()
+                .map(|&(id, end)| ContentNode {
+                    handle: scene.handle(id).unwrap(),
+                    parent: scene.node(id).unwrap().parent,
+                    end,
+                })
+                .collect(),
+            rects: ids.iter().map(|_| Rect { w: 10.0, h: 10.0, ..Rect::default() }).collect(),
+            glyphs: GlyphList::default(),
+        }
+    }
+
+    fn text_of(out: &mut GlyphList, node: u32) {
+        let start = out.quads.len() as u32;
+        out.quads.push(GlyphInst { rect: [12.0, 12.0, 5.0, 5.0], ..Default::default() });
+        out.batches.push(Batch { rects_end: node + 1, glyph_start: start, glyph_end: start + 1 });
+    }
+
+    fn composed(scene: &SceneVersion, width: f32, contents: Vec<RegionLayout>) -> DrawList {
+        let mut solver = Scaffold::new();
+        solver.solve(scene, (width, 50.0), 1.0);
+        let (mut cache, mut out) = (RegionCache::new(), DrawList::new());
+        cache.update(scene, solver.placed(), 1.0, |_| {});
+        for c in contents {
+            cache.accept(c, |_| {});
+        }
+        compose(scene, solver.placed(), &mut cache, 1.0, true, &mut out);
+        out
+    }
 
     #[test]
     fn a_region_without_content_shows_its_skeleton() {
-        let mut root = WireNode::new(1, NO_NODE);
-        root.layout = LAYOUT_ROW;
         let region = WireNode::new(2, 1);
         let mut skeleton = WireNode::new(3, 2);
         (skeleton.flags, skeleton.layout) = (proto::scene::FLAG_SKELETON, proto::scene::LAYOUT_COLUMN);
         let mut bar = WireNode::new(4, 3);
         (bar.weight, bar.min_size, bar.max_size) = (0.0, 24.0, 24.0);
-        let patches = [root, region, skeleton, bar].map(|node| Patch::Insert { node, before: None, text: None });
-        let scene = SceneVersion::default().apply(&Commit { seq: 1, ack_seq: 0, patches: patches.to_vec() }).unwrap();
-        let mut solver = Scaffold::new();
-        solver.solve(&scene, (150.0, 50.0), 1.0);
-        let (mut cache, mut out) = (RegionCache::new(), DrawList::new());
-        cache.update(&scene, solver.placed(), 1.0, |_| {});
-        compose(&scene, solver.placed(), &mut cache, 1.0, true, &mut out);
+        let scene = scene_of(&[row_root(), region, skeleton, bar]);
+        let out = composed(&scene, 150.0, Vec::new());
         assert_eq!(out.rects.len(), 4); // root, region, skeleton, bar
         assert_eq!((out.rects[3].w, out.rects[3].h), (150.0, 24.0));
+        assert_eq!(out.nodes.iter().map(|n| n.live).collect::<Vec<_>>(), [true, true, false, false]);
+        assert_eq!(out.nodes.iter().map(|n| n.end).collect::<Vec<_>>(), [4, 4, 4, 4]);
     }
 
     #[test]
     fn region_content_moves_into_its_box_and_is_clipped() {
-        let mut root = WireNode::new(1, NO_NODE);
-        root.layout = LAYOUT_ROW;
         let mut left = WireNode::new(2, 1);
         (left.weight, left.min_size, left.max_size) = (0.0, 100.0, 100.0);
         let mut right = left;
         right.id = 3;
-        let patches = [root, left, right].map(|node| Patch::Insert { node, before: None, text: None });
-        let scene = SceneVersion::default().apply(&Commit { seq: 1, ack_seq: 0, patches: patches.to_vec() }).unwrap();
-        let mut solver = Scaffold::new();
-        solver.solve(&scene, (150.0, 50.0), 1.0);
+        let scene = scene_of(&[row_root(), left, right, WireNode::new(4, 3)]);
 
-        let rect = |x, y| Rect { x, y, w: 80.0, h: 20.0, ..Rect::default() };
-        let content = RegionLayout {
-            handle: scene.handle(3).unwrap(),
-            inputs: Inputs { rev: 1, w: 100.0, h: 50.0, scale: 1.0 },
-            epoch: 0,
-            rects: vec![rect(0.0, 0.0), rect(10.0, 10.0)],
-            glyphs: GlyphList {
-                quads: vec![GlyphInst { rect: [12.0, 12.0, 5.0, 5.0], ..Default::default() }],
-                batches: vec![Batch { rects_end: 2, glyph_start: 0, glyph_end: 1 }],
-            },
-        };
-        let mut out = DrawList::new();
-        let mut cache = RegionCache::new();
-        cache.update(&scene, solver.placed(), 1.0, |_| {});
-        cache.accept(content, |_| {});
-        compose(&scene, solver.placed(), &mut cache, 1.0, true, &mut out);
+        let mut inside = content(&scene, &[(3, 2), (4, 2)], 100.0);
+        (inside.rects[1].x, inside.rects[1].y) = (10.0, 10.0);
+        text_of(&mut inside.glyphs, 1);
+        let out = composed(&scene, 150.0, vec![inside]);
         assert_eq!(out.rects.len(), 4); // root, left, right, right's child
         assert_eq!((out.rects[3].x, out.rects[3].y), (110.0, 10.0));
         assert_eq!(out.rects[3].clip, [100.0, 0.0, 150.0, 50.0]);
         assert_eq!(out.glyphs.quads[0].rect, [112.0, 12.0, 5.0, 5.0]);
         assert_eq!(out.glyphs.batches, [Batch { rects_end: 4, glyph_start: 0, glyph_end: 1 }]);
+        assert_eq!(out.nodes.iter().map(|n| n.end).collect::<Vec<_>>(), [4, 2, 4, 4]);
+    }
+
+    #[test]
+    fn hidden_and_repainted_content_follows_the_newest_scene() {
+        let (region, card, label) = (WireNode::new(2, 1), WireNode::new(3, 2), WireNode::new(4, 3));
+        let mut text = WireNode::new(5, 2);
+        text.kind = NODE_KIND_TEXT;
+        let words = WireText::new(5, "hi", 14.0).0;
+        let mut patches: Vec<_> = [row_root(), region, card, label]
+            .map(|node| Patch::Insert { node, before: None, text: None })
+            .to_vec();
+        patches.push(Patch::Insert { node: text, before: None, text: Some(words) });
+        let first = SceneVersion::default().apply(&Commit { seq: 1, ack_seq: 0, patches }).unwrap();
+        let mut old = content(&first, &[(2, 4), (3, 3), (4, 3), (5, 4)], 150.0);
+        text_of(&mut old.glyphs, 2);
+        text_of(&mut old.glyphs, 3);
+
+        let mut hidden = card;
+        hidden.visible = 0;
+        let mut red = text;
+        red.color = [1.0, 0.0, 0.0, 1.0];
+        let mut lit = words;
+        lit.color = [0.0, 1.0, 0.0, 1.0];
+        let patches = vec![
+            Patch::SetNode { node: hidden },
+            Patch::SetNode { node: red },
+            Patch::SetText { node: 5, text: Some(lit) },
+        ];
+        let next = first.apply(&Commit { seq: 2, ack_seq: 0, patches }).unwrap();
+        assert_eq!(next.revision(2), first.revision(2)); // no new layout needed
+
+        let out = composed(&next, 150.0, vec![old]);
+        assert_eq!(out.nodes.iter().map(|n| n.handle.id).collect::<Vec<_>>(), [1, 2, 5]);
+        assert_eq!(out.rects[2].color, red.color);
+        assert_eq!(out.glyphs.quads.len(), 1); // the hidden label's text is gone too
+        assert_eq!(out.glyphs.quads[0].color, lit.color);
+        assert_eq!(out.glyphs.batches, [Batch { rects_end: 3, glyph_start: 0, glyph_end: 1 }]);
+    }
+
+    #[test]
+    fn clipped_old_content_is_covered_and_takes_no_input() {
+        let scene = scene_of(&[row_root(), WireNode::new(2, 1), WireNode::new(3, 2)]);
+        let old = content(&scene, &[(2, 2), (3, 2)], 80.0); // laid out for another width
+        let out = composed(&scene, 150.0, vec![old]);
+        assert_eq!(out.rects.len(), 4); // root, region, child, barrier
+        assert_eq!((out.rects[3].color, out.rects[3].w), (BARRIER, 150.0));
+        assert_eq!(out.nodes.iter().map(|n| n.live).collect::<Vec<_>>(), [true, true, false, true]);
+        assert_eq!(out.nodes[3].handle.id, 2);
+        assert_eq!(out.nodes[1].end, 4);
     }
 }
