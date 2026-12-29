@@ -15,6 +15,18 @@ const TILES: u32 = 9; // scaffold grid
 const PAGES: u32 = 10; // scaffold stack
 const PAGE: [u32; 2] = [11, 13]; // each page's text is the next id
 const LABEL_BASE: u32 = 20;
+// Two regions meant to be slowed down, with different fallbacks. Their lines follow their id.
+const HEAVY: u32 = 60; // scaffold row
+const HEAVY_SKELETON: u32 = 61;
+const SKELETON: u32 = 66; // its bars follow
+const HEAVY_CLIP: u32 = 70;
+
+const HEAVY_TEXT: [&str; 4] = [
+    "This region stands for one that is slow to lay out.",
+    "Its box follows the sidebar, so it needs a new layout whenever the sidebar changes.",
+    "Until then it shows its fallback, and the frame stays on time.",
+    "When only the text changes, the previous layout stays.",
+];
 
 const MIN_CARDS: usize = 6;
 const MAX_CARDS: usize = 12;
@@ -85,6 +97,27 @@ fn page(i: usize, shown: usize) -> NodeSpec {
         .visible(i == shown)
 }
 
+fn heavy_line(region: u32, i: usize, tick: u64) -> NodeSpec {
+    let text = format!("{} ({tick})", HEAVY_TEXT[i]);
+    NodeSpec::text(region + 1 + i as u32, region, &text, 13.0).text_color(TEXT).wrap_text()
+}
+
+fn heavy(p: &mut Patches) {
+    let region = |id| NodeSpec::new(id, HEAVY).column().gap(4.0).padding(8.0).radius(8.0).color(PANEL);
+    p.insert(NodeSpec::new(HEAVY, MAIN).fixed(150.0).scaffold_row().gap(8.0).padding(8.0));
+    p.insert(region(HEAVY_SKELETON));
+    p.insert(NodeSpec::new(SKELETON, HEAVY_SKELETON).skeleton().scaffold_column().gap(8.0));
+    for i in 1..=3 {
+        p.insert(NodeSpec::new(SKELETON + i, SKELETON).fixed(20.0).radius(4.0).color([0.25, 0.27, 0.36, 1.0]));
+    }
+    p.insert(region(HEAVY_CLIP).fallback_clip_old());
+    for id in [HEAVY_SKELETON, HEAVY_CLIP] {
+        for i in 0..HEAVY_TEXT.len() {
+            p.insert(heavy_line(id, i, 0));
+        }
+    }
+}
+
 fn tick_label(tick: u64) -> NodeSpec {
     NodeSpec::text(TICK, HEADER, &format!("tick {tick}"), 14.0).text_color(TEXT)
 }
@@ -132,6 +165,7 @@ impl View {
             p.insert(page(i, self.shown_page));
             p.insert(NodeSpec::text(PAGE[i] + 1, PAGE[i], PAGE_TEXT[i], 14.0).text_color(TEXT).wrap_text());
         }
+        heavy(p);
         for _ in 0..8 {
             self.add(p);
         }
@@ -139,6 +173,11 @@ impl View {
 
     pub fn step(&mut self, tick: u64, p: &mut Patches) {
         p.update(tick_label(tick));
+        // a content change in an unchanged box
+        if tick % 8 == 0 {
+            p.update(heavy_line(HEAVY_SKELETON, 0, tick));
+            p.update(heavy_line(HEAVY_CLIP, 0, tick));
+        }
 
         // a colour change on a scaffold-placed box: shows without waiting for the worker
         p.update(tile(self.lit_tile, false));

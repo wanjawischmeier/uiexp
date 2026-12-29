@@ -273,7 +273,19 @@ These replace anything above about leased islands and whole-tree relayout. The f
 - **Regions** are flex nodes (or text nodes) directly inside a scaffold, and a flex root. The box is binding; the content is laid out by the worker and clipped to it. At most `MAX_REGIONS`.
 - **The root** always fills the window.
 - **Hidden nodes keep their space.** Hidden regions are still laid out, so showing one takes one frame. Swap pages by putting them in a stack and toggling visibility.
-- **Composing:** the render thread draws the scaffold boxes of the newest scene and moves the newest region content into them. Content may be older than the boxes; it is then clipped to the new box. This is the only fallback until the ladder of milestone 3.
+- **Composing:** the render thread draws the scaffold boxes of the newest scene and moves the newest region content into them. Content may be older than the boxes; the ladder below says what is shown then.
 - **Clipping** is per instance: the vertex shaders shrink each quad to its clip bounds.
-- **One job covers all regions** until milestone 3.
 - **App-placed containers** are not on the wire before milestone 5.
+
+## Jobs, deadline and ladder (milestone 3)
+
+- **One job per region.** The mailbox keeps the latest job of each region, visible regions go first, and replaced jobs' scenes are dropped on the worker. There is still one worker.
+- **Content revisions.** Ingest stamps a region when something in its subtree changes. The region node's own paint and its placement by the scaffold don't count.
+- **Atlas.** `rev` changes with every new glyph, `epoch` only when the atlas is cleared, which invalidates all cached content. A full atlas is only cleared if over a quarter of its glyphs are unused, so a scene that cannot fit does not relayout forever.
+- **Deadline.** A frame acquires its surface first, then waits for visible regions until refresh period - recent draw cost - a quarter period. `RENDERD_FRAME_BUDGET_MS` overrides this. `desired_maximum_frame_latency` is 1.
+- **Ladder.** Final; previous layout of the same box; then the fallback. The fallback is the region's skeleton if it has one and nothing else is chosen, otherwise the clipped old content. `fallback_clip_old` and `fallback_blank` choose explicitly. A region without any content shows the skeleton, else nothing.
+- **Skeletons** are a direct child of a region, made of scaffold containers and empty boxes. They sit inside the region's padding, are solved by the render thread and are not regions.
+- **Late results** are used unless the cached content fits the current inputs better.
+- **Anti-flicker.** A region on a fallback stays there until there is no gesture and no input for 3 frames. Window resizes count as input. Held old content does not change. Gestures are a hook until milestone 4.
+- **Testing:** `RENDERD_LAYOUT_DELAY_MS` slows layout jobs, `RENDERD_LAYOUT_DELAY_REGIONS` (node ids) limits which. demo3's heavy regions are 61 (skeleton) and 70 (clipped old).
+- **Later:** clicks must be disabled on a region whose rung is `ClipOld` (there is no hit-testing yet).

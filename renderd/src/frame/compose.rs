@@ -47,7 +47,14 @@ fn paint(node: &WireNode, at: &Placed) -> Rect {
 }
 
 /// `placed` must be the scaffold solve of `scene`.
-pub fn compose(scene: &SceneVersion, placed: &[Placed], cache: &mut RegionCache, scale: f32, out: &mut DrawList) {
+pub fn compose(
+    scene: &SceneVersion,
+    placed: &[Placed],
+    cache: &mut RegionCache,
+    scale: f32,
+    settled: bool, // input has settled: regions may leave their fallback
+    out: &mut DrawList,
+) {
     out.clear();
     for at in placed {
         if !at.visible {
@@ -63,7 +70,7 @@ pub fn compose(scene: &SceneVersion, placed: &[Placed], cache: &mut RegionCache,
         }
         let Some(handle) = scene.handle(at.id) else { continue };
         let skeleton = scene.skeleton(at.id);
-        match cache.choose(handle, node.fallback, skeleton.is_some()) {
+        match cache.choose(handle, node.fallback, skeleton.is_some(), settled) {
             (_, Some(content)) => append(content, at, out),
             (Rung::Skeleton, None) => {
                 let Some(id) = skeleton else { continue };
@@ -132,7 +139,7 @@ mod tests {
         solver.solve(&scene, (150.0, 50.0), 1.0);
         let (mut cache, mut out) = (RegionCache::new(), DrawList::new());
         cache.update(&scene, solver.placed(), 1.0, |_| {});
-        compose(&scene, solver.placed(), &mut cache, 1.0, &mut out);
+        compose(&scene, solver.placed(), &mut cache, 1.0, true, &mut out);
         assert_eq!(out.rects.len(), 4); // root, region, skeleton, bar
         assert_eq!((out.rects[3].w, out.rects[3].h), (150.0, 24.0));
     }
@@ -165,7 +172,7 @@ mod tests {
         let mut cache = RegionCache::new();
         cache.update(&scene, solver.placed(), 1.0, |_| {});
         cache.accept(content, |_| {});
-        compose(&scene, solver.placed(), &mut cache, 1.0, &mut out);
+        compose(&scene, solver.placed(), &mut cache, 1.0, true, &mut out);
         assert_eq!(out.rects.len(), 4); // root, left, right, right's child
         assert_eq!((out.rects[3].x, out.rects[3].y), (110.0, 10.0));
         assert_eq!(out.rects[3].clip, [100.0, 0.0, 150.0, 50.0]);

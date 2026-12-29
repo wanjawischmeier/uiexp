@@ -12,13 +12,19 @@ struct Region {
     visible: bool,
     requested: bool, // nothing to submit: a job is under way or the content matches
     content: Option<RegionLayout>,
-    rung: Rung, // shown at the last compose
+    next: Option<RegionLayout>, // arrived while old content is held on screen
+    held: Option<Rung>,         // the fallback to stay on until input settles
+    rung: Rung,                 // shown at the last compose
     pass: u64, // of the last update that saw this region
 }
 
 impl Region {
+    fn newest(&self) -> Option<&RegionLayout> {
+        self.next.as_ref().or(self.content.as_ref())
+    }
+
     fn matches(&self) -> bool {
-        self.content.as_ref().is_some_and(|c| c.inputs == self.wanted)
+        self.newest().is_some_and(|c| c.inputs == self.wanted)
     }
 }
 
@@ -35,15 +41,32 @@ impl RegionCache {
 
     pub fn clear(&mut self, mut retire: impl FnMut(RegionLayout)) {
         for (_, region) in self.regions.drain() {
-            if let Some(content) = region.content {
+            for content in [region.content, region.next].into_iter().flatten() {
                 retire(content);
             }
         }
     }
 
-    /// Whether a visible region is waiting for a job's result.
-    pub fn pending(&self) -> bool {
-        self.regions.values().any(|r| r.visible && r.requested && !r.matches())
+    /// Whether a visible region is waiting for a result that it would show.
+    pub fn pending(&self, settled: bool) -> bool {
+        self.regions.values().any(|r| r.visible && r.requested && !r.matches() && (settled || r.held.is_none()))
+    }
+
+    /// Whether any region is being held on a fallback.
+    pub fn holding(&self) -> bool {
+        self.regions.values().any(|r| r.held.is_some())
+    }
+
+    /// Input has settled: end all holds and take over what arrived meanwhile.
+    pub fn release(&mut self, mut retire: impl FnMut(RegionLayout)) {
+        for region in self.regions.values_mut() {
+            region.held = None;
+            if let Some(next) = region.next.take() {
+                if let Some(old) = region.content.replace(next) {
+                    retire(old);
+                }
+            }
+        }
     }
 
     /// The rung of every visible region, as of the last compose.
@@ -52,10 +75,11 @@ impl RegionCache {
     }
 
     /// Pick and record the region's rung. The content is what to draw on it, if any.
-    pub fn choose(&mut self, handle: Handle, fallback: u8, has_skeleton: bool) -> (Rung, Option<&RegionLayout>) {
+    pub fn choose(&mut self, handle: Handle, fallback: u8, has_skeleton: bool, settled: bool) -> (Rung, Option<&RegionLayout>) {
         let Some(region) = self.regions.get_mut(&handle) else { return (Rung::Blank, None) };
         let fit = region.content.as_ref().map(|c| ladder::fit(c.inputs, region.wanted));
-        region.rung = ladder::select(fit, fallback, has_skeleton);
+        let selected = ladder::select(fit, fallback, has_skeleton);
+        (region.rung, region.held) = ladder::steady(selected, region.held, settled);
         let content = match region.rung {
             Rung::Final | Rung::Previous | Rung::ClipOld => region.content.as_ref(),
             Rung::Skeleton | Rung::Blank => None,
@@ -80,6 +104,8 @@ impl RegionCache {
                 visible: at.visible,
                 requested: false,
                 content: None,
+                next: None,
+                held: None,
                 rung: Rung::Blank,
                 pass,
             });
@@ -95,7 +121,7 @@ impl RegionCache {
         self.regions.retain(|_, region| {
             let keep = region.pass == pass;
             if !keep {
-                if let Some(content) = region.content.take() {
+                for content in [region.content.take(), region.next.take()].into_iter().flatten() {
                     retire(content);
                 }
             }
@@ -121,20 +147,23 @@ impl RegionCache {
             // the atlas was cleared: all older glyphs are gone
             self.epoch = layout.epoch;
             for region in self.regions.values_mut() {
-                if let Some(content) = region.content.take() {
+                for content in [region.content.take(), region.next.take()].into_iter().flatten() {
                     retire(content);
                 }
+                region.held = None;
                 region.requested = false;
             }
         }
         let Some(region) = self.regions.get_mut(&layout.handle) else { return retire(layout) };
         // a late result never replaces content that fits better
         let wanted = region.wanted;
-        if region.content.as_ref().is_some_and(|c| ladder::fit(c.inputs, wanted) > ladder::fit(layout.inputs, wanted)) {
+        if region.newest().is_some_and(|c| ladder::fit(c.inputs, wanted) > ladder::fit(layout.inputs, wanted)) {
             return retire(layout);
         }
         region.requested |= layout.inputs == region.wanted;
-        if let Some(old) = region.content.replace(layout) {
+        // held old content must not change under the user
+        let slot = if region.held == Some(Rung::ClipOld) { &mut region.next } else { &mut region.content };
+        if let Some(old) = slot.replace(layout) {
             retire(old);
         }
     }
@@ -158,6 +187,35 @@ mod tests {
     }
 
     #[test]
+    fn held_old_content_stays_until_release() {
+        let mut root = WireNode::new(1, NO_NODE);
+        root.layout = LAYOUT_ROW;
+        let patches = [root, WireNode::new(2, 1)].map(|node| Patch::Insert { node, before: None, text: None });
+        let scene = SceneVersion::default().apply(&Commit { seq: 1, ack_seq: 0, patches: patches.to_vec() }).unwrap();
+        let (mut solver, mut cache) = (Scaffold::new(), RegionCache::new());
+        let mut resize = |cache: &mut RegionCache, width| {
+            solver.solve(&scene, (width, 50.0), 1.0);
+            cache.update(&scene, solver.placed(), 1.0, |_| {});
+            requests(cache, &scene, &solver)[0]
+        };
+        let shown = |cache: &mut RegionCache, handle, settled| {
+            let (rung, content) = cache.choose(handle, 0, false, settled);
+            (rung, content.map(|c| c.inputs))
+        };
+
+        let old = resize(&mut cache, 200.0);
+        cache.accept(layout(old, 0), |_| {});
+        let new = resize(&mut cache, 300.0);
+        assert_eq!(shown(&mut cache, old.0, false), (Rung::ClipOld, Some(old.1)));
+        assert!(!cache.pending(false) && cache.pending(true));
+        cache.accept(layout(new, 0), |_| {});
+        assert!(!cache.pending(true));
+        assert_eq!(shown(&mut cache, old.0, false), (Rung::ClipOld, Some(old.1)));
+        cache.release(|_| {});
+        assert_eq!(shown(&mut cache, old.0, true), (Rung::Final, Some(new.1)));
+    }
+
+    #[test]
     fn regions_are_requested_once_per_change() {
         let mut root = WireNode::new(1, NO_NODE);
         root.layout = LAYOUT_ROW;
@@ -173,7 +231,7 @@ mod tests {
 
         let small = resize(&mut cache, 200.0);
         assert_eq!(small.len(), 2);
-        assert!(cache.pending());
+        assert!(cache.pending(true));
         assert!(resize(&mut cache, 200.0).is_empty());
         cache.accept(layout(small[0], 0), |_| {});
 
@@ -190,6 +248,6 @@ mod tests {
         assert!(cache.content(first).is_none() && cache.content(small[1].0).is_some());
         assert_eq!(resize(&mut cache, 200.0), [small[0]]);
         cache.accept(layout(small[0], 1), |_| {});
-        assert!(!cache.pending());
+        assert!(!cache.pending(true));
     }
 }

@@ -75,6 +75,7 @@ pub(crate) struct App {
     cache: frame::RegionCache, // newest region contents
     draw: frame::DrawList,
     deadline: frame::Deadline,
+    quiet: frame::Quiet,
     needs_solve: bool,  // the scene or the window changed
     needs_submit: bool, // regions need a job
     needs_compose: bool,
@@ -104,6 +105,7 @@ impl App {
             cache: frame::RegionCache::new(),
             draw: frame::DrawList::new(),
             deadline: frame::Deadline::new(),
+            quiet: frame::Quiet::new(),
             needs_solve: false,
             needs_submit: false,
             needs_compose: false,
@@ -212,6 +214,11 @@ impl App {
         // Acquiring first: if it blocks, everything below still sees the newest state.
         let Some(surface) = gfx.acquire() else { return };
         let start = Instant::now();
+        self.quiet.frame();
+        let settled = self.quiet.settled();
+        if settled && self.cache.holding() {
+            self.needs_compose = true;
+        }
 
         // 1. newest retained scene, published by ingest
         if let Some(s) = self.session.as_mut() {
@@ -244,7 +251,7 @@ impl App {
             }
             // 4. jobs, then 5. wait for them
             self.post_jobs(scene);
-            self.wait_for_layout(scene, start + self.deadline.budget(), &mut atlas);
+            self.wait_for_layout(scene, settled, start + self.deadline.budget(), &mut atlas);
         }
 
         // 6. compose: the boxes of this scene version, with the best content there is
@@ -258,7 +265,11 @@ impl App {
         }
         if let Some(scene) = &scene {
             if self.needs_compose {
-                frame::compose(scene, self.scaffold.placed(), &mut self.cache, gfx.scale(), &mut self.draw);
+                if settled {
+                    self.cache.release(|old| self.layout_worker.retire(worker::Retired::Layout(old)));
+                }
+                let placed = self.scaffold.placed();
+                frame::compose(scene, placed, &mut self.cache, gfx.scale(), settled, &mut self.draw);
                 gfx.upload_client(&self.draw.rects, &self.draw.glyphs);
                 self.client_rects = self.draw.rects.len() as u32;
                 self.needs_compose = false;
@@ -348,8 +359,14 @@ impl App {
     }
 
     /// Block while visible regions have jobs under way, but never past `until`.
-    fn wait_for_layout(&mut self, scene: &Arc<SceneVersion>, until: Instant, atlas: &mut Option<Arc<AtlasImage>>) {
-        while self.cache.pending() {
+    fn wait_for_layout(
+        &mut self,
+        scene: &Arc<SceneVersion>,
+        settled: bool,
+        until: Instant,
+        atlas: &mut Option<Arc<AtlasImage>>,
+    ) {
+        while self.cache.pending(settled) {
             let left = until.saturating_duration_since(Instant::now());
             let result = if left.is_zero() { None } else { self.layout_worker.result_within(left) };
             let Some(result) = result else {
@@ -474,10 +491,12 @@ impl ApplicationHandler for App {
                     g.resize(s.width, s.height);
                 }
                 self.needs_solve = true;
+                self.quiet.input();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 info!("scale factor changed to {scale_factor}");
                 self.needs_solve = true; // reshape at the new physical size
+                self.quiet.input();
             }
             WindowEvent::Occluded(o) => info!("occluded: {o}"),
             WindowEvent::Focused(f) => debug!("focused: {f}"),
