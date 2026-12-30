@@ -24,7 +24,7 @@ impl Instr {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct WireProgram {
     pub phase_len: [u16; 4], // the phases follow each other in `instrs`, in `Phase` order
     pub n_slots: u8,

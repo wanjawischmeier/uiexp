@@ -3,7 +3,7 @@
 mod commit;
 
 use proto::scene::CodecError;
-use proto::{RingError, Shm};
+use proto::{Event, RingError, Shm};
 use std::{
     io::{self, ErrorKind, Read},
     os::unix::net::UnixStream,
@@ -33,8 +33,12 @@ pub struct Client {
     shm: Shm,
     session: u64,
     next_seq: u64,
-    bytes: Vec<u8>, // encode buffer, reused
+    ack: u64,          // events up to this seq are dealt with
+    bytes: Vec<u8>,    // encode buffer, reused
+    rejected: Vec<u8>, // what renderd said before it closed the connection
 }
+
+const MAX_REASON: usize = 512;
 
 impl Client {
     pub fn connect() -> Result<Client, ClientError> {
@@ -50,7 +54,8 @@ impl Client {
         }
         let shm = Shm::from_fd(fd)?;
         stream.set_nonblocking(true)?;
-        Ok(Client { stream, shm, session: hello.session_id, next_seq: 1, bytes: Vec::new() })
+        let session = hello.session_id;
+        Ok(Client { stream, shm, session, next_seq: 1, ack: 0, bytes: Vec::new(), rejected: Vec::new() })
     }
 
     pub fn session(&self) -> u64 {
@@ -62,13 +67,39 @@ impl Client {
         self.shm.window()
     }
 
+    /// The behaviours that ended since the last call. Never blocks.
+    pub fn events(&mut self) -> Vec<Event> {
+        self.shm.take_events()
+    }
+
+    /// Like `events`, but waits up to `timeout` for one. It may return early with none.
+    pub fn wait_events(&mut self, timeout: Duration) -> Vec<Event> {
+        self.shm.wait_events(timeout);
+        self.shm.take_events()
+    }
+
+    /// The app's scene now reflects all events up to `seq`: with the next commit, its values
+    /// show again over what those behaviours changed.
+    pub fn ack(&mut self, seq: u64) {
+        self.ack = self.ack.max(seq);
+    }
+
+    /// Why renderd disconnected, if it refused a commit.
+    pub fn rejection(&mut self) -> Option<String> {
+        self.is_connected();
+        (!self.rejected.is_empty()).then(|| String::from_utf8_lossy(&self.rejected).into_owned())
+    }
+
     /// False once renderd has closed the socket. Never blocks.
     pub fn is_connected(&mut self) -> bool {
         let mut buf = [0u8; 64];
         loop {
             match self.stream.read(&mut buf) {
                 Ok(0) => return false,
-                Ok(_) => {}
+                Ok(n) => {
+                    let room = MAX_REASON.saturating_sub(self.rejected.len());
+                    self.rejected.extend_from_slice(&buf[..n.min(room)]);
+                }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return true,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(_) => return false,

@@ -88,7 +88,8 @@ fn accept_loop(listener: UnixListener, tx: Sender<IpcEvent>) {
 
         match handshake(&stream, session) {
             Ok(shm) => {
-                let (ingest, inbox) = match Ingest::spawn(shm.clone()) {
+                let started = stream.try_clone().and_then(|client| Ingest::spawn(shm.clone(), client));
+                let (ingest, inbox) = match started {
                     Ok(pair) => pair,
                     Err(e) => {
                         error!("ipc: session {session}: cannot start scene ingest: {e}");

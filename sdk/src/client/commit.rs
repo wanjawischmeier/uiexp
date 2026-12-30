@@ -9,8 +9,7 @@ impl Client {
         if let Some(e) = patches.error() {
             return Err(ClientError::Patch(e));
         }
-        // No events are consumed yet, so there is nothing to acknowledge.
-        let batch = Commit { seq: self.next_seq, ack_seq: 0, patches: patches.take() };
+        let batch = Commit { seq: self.next_seq, ack_seq: self.ack, patches: patches.take() };
         let pushed = match encode_commit(&batch, &mut self.bytes) {
             Ok(()) => {
                 // SAFETY: this client owns its mapping and `&mut self` makes it the only producer.

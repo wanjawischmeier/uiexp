@@ -55,6 +55,9 @@ fn main() {
                 if let Err(e) = run(&mut client, stall) {
                     warn!("session failed: {e:?}");
                 }
+                if let Some(why) = client.rejection() {
+                    warn!("renderd: {why}");
+                }
                 info!("session ended; re-attaching");
             }
             Err(e) => {

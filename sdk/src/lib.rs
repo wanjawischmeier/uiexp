@@ -13,9 +13,9 @@ pub use behavior::*;
 pub use client::{Client, ClientError};
 pub use record::{Bool, Effects, EmitArgs, Gesture, Handle, Node, Num, Slot};
 pub use scene::*;
-pub use proto::program::{NodeId, Reject, Side, NO_NODE};
+pub use proto::program::{NodeId, Reject, Side, Value, NO_NODE};
 pub use proto::scene::Len;
-pub use proto::BehaviorEnded;
+pub use proto::Event;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SdkError {

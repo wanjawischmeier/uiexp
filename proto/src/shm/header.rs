@@ -15,8 +15,9 @@ pub struct Header {
     pub fps_milli: AtomicU32,
     pub _pad0: u32,
     pub frames_presented: AtomicU64,
-    pub ended_seq: AtomicU64,
-    pub ended_id: AtomicU32,
+    pub event_head: AtomicU64,   // seq of the newest event, written by renderd
+    pub event_tail: AtomicU64,   // seq of the last event taken, written by the app
+    pub event_signal: AtomicU32, // futex word, changes with every event
     pub _pad1: u32,
 }
 
@@ -34,11 +35,12 @@ impl Header {
             fps_milli: AtomicU32::new(0),
             _pad0: 0,
             frames_presented: AtomicU64::new(0),
-            ended_seq: AtomicU64::new(0),
-            ended_id: AtomicU32::new(0),
+            event_head: AtomicU64::new(0),
+            event_tail: AtomicU64::new(0),
+            event_signal: AtomicU32::new(0),
             _pad1: 0,
         }
     }
 }
 
-const _: () = assert!(size_of::<Header>() == 64);
+const _: () = assert!(size_of::<Header>() == 72);

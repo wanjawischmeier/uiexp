@@ -1,5 +1,5 @@
 use super::NodeSpec;
-use crate::SdkError;
+use crate::{Behavior, SdkError};
 use proto::program::NodeId;
 use proto::scene::Patch;
 
@@ -44,6 +44,22 @@ impl Patches {
     /// Move a node in front of `before`, or to the end of `parent`.
     pub fn move_to(&mut self, node: NodeId, parent: NodeId, before: Option<NodeId>) -> &mut Self {
         self.list.push(Patch::Move { node, parent, before });
+        self
+    }
+
+    /// Add a behaviour, or replace the one with the same id. It goes when its node goes.
+    pub fn behavior(&mut self, behavior: Behavior) -> &mut Self {
+        match behavior.build() {
+            Ok(b) => self.list.push(Patch::SetBehavior(Box::new(b))),
+            Err(e) => {
+                self.err.get_or_insert(e);
+            }
+        }
+        self
+    }
+
+    pub fn remove_behavior(&mut self, id: u32) -> &mut Self {
+        self.list.push(Patch::RemoveBehavior { id });
         self
     }
 

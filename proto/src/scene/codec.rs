@@ -1,4 +1,4 @@
-use super::{Commit, Patch, WireNode, WireText};
+use super::{Commit, Patch, WireBehavior, WireNode, WireText};
 use crate::{caps::{COMMIT_SLOT_BYTES, MAX_PATCHES}, program::NodeId};
 use bytemuck::Pod;
 
@@ -55,6 +55,8 @@ pub fn encode_commit(commit: &Commit, out: &mut Vec<u8>) -> Result<(), CodecErro
                 put(out, &node);
                 optional(out, text, |o, t| put(o, &t));
             }
+            Patch::SetBehavior(ref behavior) => { out.push(5); put(out, &**behavior); }
+            Patch::RemoveBehavior { id } => { out.push(6); put(out, &id); }
         }
         if out.len() > COMMIT_SLOT_BYTES {
             out.clear();
@@ -100,6 +102,8 @@ pub fn decode_commit(bytes: &[u8]) -> Result<Commit, CodecError> {
             2 => Patch::Move { node: r.take()?, parent: r.take()?, before: r.optional()? },
             3 => Patch::SetNode { node: r.take()? },
             4 => Patch::SetText { node: r.take()?, text: r.optional()? },
+            5 => Patch::SetBehavior(Box::new(r.take::<WireBehavior>()?)),
+            6 => Patch::RemoveBehavior { id: r.take()? },
             _ => return Err(CodecError::Tag),
         });
     }
@@ -110,7 +114,7 @@ pub fn decode_commit(bytes: &[u8]) -> Result<Commit, CodecError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::program::NO_NODE;
+    use crate::program::{WireProgram, NO_NODE};
 
     #[test]
     fn round_trip_and_truncation() {
@@ -123,12 +127,14 @@ mod tests {
                 Patch::Move { node: 2, parent: 1, before: Some(3) },
                 Patch::SetText { node: 2, text: Some(WireText::new(2, "hello", 14.0).0) },
                 Patch::Remove { node: 2 },
+                Patch::SetBehavior(Box::new(WireBehavior::new(3, 1, 0, WireProgram::from_parts([&[], &[], &[], &[]], &[]).unwrap()))),
+                Patch::RemoveBehavior { id: 3 },
             ],
         };
         let mut bytes = Vec::new();
         encode_commit(&commit, &mut bytes).unwrap();
         let decoded = decode_commit(&bytes).unwrap();
-        assert_eq!((decoded.seq, decoded.ack_seq, decoded.patches.len()), (12, 4, 5));
+        assert_eq!((decoded.seq, decoded.ack_seq, decoded.patches.len()), (12, 4, 7));
         let mut again = Vec::new();
         encode_commit(&decoded, &mut again).unwrap();
         assert_eq!(bytes, again);

@@ -18,11 +18,11 @@ pub mod shm;
 pub mod socket;
 
 pub const MAGIC: u32 = 0x5244_3031; // "RD01"
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
 
 pub use caps::EVENT_CAPACITY;
 pub use clock::now_ns;
-pub use event::{BehaviorEnded, EndedValue};
+pub use event::{Event, EventWriter};
 pub use shm::{
     CommitConsumer, CommitProducer, Header, RingError, Shm, COMMIT_OFFSET, EVENT_OFFSET, HEADER_SIZE, REGION_SIZE,
 };

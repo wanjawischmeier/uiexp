@@ -1,7 +1,14 @@
 use super::{scene_exchange, SceneInbox, SceneVersion};
 use log::warn;
 use proto::{scene::decode_commit, Shm};
-use std::{io, sync::{atomic::{AtomicBool, Ordering}, Arc}, thread::{self, JoinHandle}, time::Duration};
+use std::{
+    io::{self, Write},
+    net::Shutdown,
+    os::unix::net::UnixStream,
+    sync::{atomic::{AtomicBool, Ordering}, Arc},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
 
 /// One ingest worker per session. Dropping the handle requests a stop.
 pub struct Ingest {
@@ -10,7 +17,8 @@ pub struct Ingest {
 }
 
 impl Ingest {
-    pub fn spawn(shm: Arc<Shm>) -> io::Result<(Self, SceneInbox)> {
+    /// `client` is told why, and disconnected, if one of its commits is not accepted.
+    pub fn spawn(shm: Arc<Shm>, client: UnixStream) -> io::Result<(Self, SceneInbox)> {
         let (mut publisher, inbox) = scene_exchange();
         let stop = Arc::new(AtomicBool::new(false));
         let running = stop.clone();
@@ -25,23 +33,30 @@ impl Ingest {
                     Ok(true) => {
                         let commit = match decode_commit(&bytes) {
                             Ok(c) => c,
-                            Err(e) => { warn!("commit decode failed: {e:?}"); break; }
+                            Err(e) => { reject(&client, format!("commit decode failed: {e:?}")); break; }
                         };
                         match scene.apply(&commit) {
                             Ok(next) => {
                                 scene = next;
                                 publisher.offer(scene.clone());
                             }
-                            Err(e) => { warn!("commit {} rejected: {e:?}", commit.seq); break; }
+                            Err(e) => { reject(&client, format!("commit {} rejected: {e:?}", commit.seq)); break; }
                         }
                     }
                     Ok(false) => thread::sleep(Duration::from_millis(1)),
-                    Err(e) => { warn!("commit ring stopped: {e:?}"); break; }
+                    Err(e) => { reject(&client, format!("commit ring stopped: {e:?}")); break; }
                 }
             }
         })?;
         Ok((Self { stop, _thread: worker }, inbox))
     }
+}
+
+fn reject(mut client: &UnixStream, why: String) {
+    warn!("{why}");
+    // best effort: the client may be gone already
+    let _ = client.write_all(why.as_bytes());
+    let _ = client.shutdown(Shutdown::Both);
 }
 
 impl Drop for Ingest {

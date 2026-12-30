@@ -1,10 +1,11 @@
 use super::store::Entry;
 use super::{Handle, SceneVersion};
 use proto::{
-    caps::{MAX_DEPTH, MAX_NODES, MAX_PATCHES, MAX_REGIONS, MAX_SIZE, MAX_TEXTS, MAX_WEIGHT, MIN_WEIGHT},
-    program::{NodeId, NO_NODE},
+    caps::{MAX_BEHAVIORS, MAX_DEPTH, MAX_NODES, MAX_PATCHES, MAX_REGIONS, MAX_SIZE, MAX_TEXTS, MAX_WEIGHT, MIN_WEIGHT},
+    program::{validate, NodeId, Reject, NO_NODE},
     scene::{Commit, Patch, WireNode, LAYOUT_COLUMN, LAYOUT_FLEX, LAYOUT_GRID, LAYOUT_ROW, LAYOUT_STACK,
-        NODE_KIND_BOX, NODE_KIND_TEXT, FALLBACK_AUTO, FALLBACK_BLANK, FLAG_SKELETON, WireText},
+        NODE_KIND_BOX, NODE_KIND_TEXT, FALLBACK_AUTO, FALLBACK_BLANK, FLAG_SKELETON, WireText,
+        WireBehavior, BEHAVIOR_DELEGATED, TRIGGER_HOVER},
 };
 use std::sync::Arc;
 
@@ -18,6 +19,8 @@ pub enum ApplyError {
     Text(NodeId),
     Layout(NodeId),
     Skeleton(NodeId),
+    Behavior(u32),        // bad settings, or its node does not exist
+    Program(u32, Reject), // of this behaviour
     GenerationExhausted,
 }
 
@@ -31,6 +34,7 @@ impl SceneVersion {
         let mut next = self.clone();
         // (node, only fields changed that don't matter to a region rooted at it)
         let mut dirty: Vec<(NodeId, bool)> = Vec::new();
+        let mut listening: Vec<u32> = Vec::new(); // behaviours set by this commit
         for patch in &commit.patches {
             match *patch {
                 Patch::Insert { node, before, text } => {
@@ -115,6 +119,15 @@ impl SceneVersion {
                         }
                     }
                 }
+                Patch::SetBehavior(ref behavior) => {
+                    next.set_behavior(behavior)?;
+                    listening.push(behavior.id);
+                }
+                Patch::RemoveBehavior { id } => {
+                    if next.behaviors.iter().any(|b| b.id == id) {
+                        Arc::make_mut(&mut next.behaviors).retain(|b| b.id != id);
+                    }
+                }
             }
         }
         let mut texts = 0;
@@ -159,6 +172,14 @@ impl SceneVersion {
             }
         }
         if texts > MAX_TEXTS || regions > MAX_REGIONS { return Err(ApplyError::Capacity); }
+        // a behaviour lives as long as its node; a new one must have it by now
+        let orphaned = |b: &Arc<WireBehavior>| !next.index.contains_key(&b.node);
+        if let Some(b) = next.behaviors.iter().find(|b| listening.contains(&b.id) && orphaned(b)) {
+            return Err(ApplyError::Behavior(b.id));
+        }
+        if next.behaviors.iter().any(orphaned) {
+            Arc::make_mut(&mut next.behaviors).retain(|b| next.index.contains_key(&b.node));
+        }
         // after validation: ownership is only well defined in the final tree
         for (id, root_unaffected) in dirty {
             next.stamp(id, root_unaffected, commit.seq);
@@ -166,6 +187,23 @@ impl SceneVersion {
         next.seq = commit.seq;
         next.ack_seq = commit.ack_seq;
         Ok(next)
+    }
+
+    fn set_behavior(&mut self, behavior: &WireBehavior) -> Result<(), ApplyError> {
+        let b = behavior;
+        if b.trigger > TRIGGER_HOVER || b.button > 2 || b.flags & !BEHAVIOR_DELEGATED != 0
+            || !(b.slop_px.is_finite() && b.slop_px >= 0.0)
+        {
+            return Err(ApplyError::Behavior(b.id));
+        }
+        validate(&b.program).map_err(|e| ApplyError::Program(b.id, e))?;
+        let list = Arc::make_mut(&mut self.behaviors);
+        match list.iter().position(|old| old.id == b.id) {
+            Some(i) => list[i] = Arc::new(*b),
+            None if list.len() >= MAX_BEHAVIORS => return Err(ApplyError::Capacity),
+            None => list.push(Arc::new(*b)),
+        }
+        Ok(())
     }
 
     /// Give the region containing `id` a new content revision. `id` may be gone by now, or
@@ -322,6 +360,35 @@ mod tests {
     }
 
     #[test]
+    fn behaviors_are_checked_and_live_as_long_as_their_node() {
+        use proto::program::{Instr, Op, WireProgram};
+        use proto::scene::TRIGGER_DRAG;
+
+        let behavior = |id, node, code: &[Instr]| {
+            let program = WireProgram::from_parts([&[], code, &[], &[]], &[]).unwrap();
+            Patch::SetBehavior(Box::new(WireBehavior::new(id, node, TRIGGER_DRAG, program)))
+        };
+        let insert = |id, parent| Patch::Insert { node: WireNode::new(id, parent), before: None, text: None };
+        let first = SceneVersion::default()
+            .apply(&commit(1, vec![behavior(7, 2, &[]), insert(1, NO_NODE), insert(2, 1)]))
+            .unwrap();
+        assert_eq!(first.behaviors().len(), 1);
+
+        let error = |patch| first.apply(&commit(2, vec![patch])).err();
+        assert_eq!(error(behavior(8, 9, &[])), Some(ApplyError::Behavior(8))); // no node 9
+        let itself = [Instr::new(Op::Neg, 0, 0, 0, 0)];
+        assert_eq!(error(behavior(8, 2, &itself)), Some(ApplyError::Program(8, Reject::BadOperand { pc: 0 })));
+
+        let replaced = first.apply(&commit(2, vec![behavior(7, 1, &[])])).unwrap();
+        assert_eq!((replaced.behaviors().len(), replaced.behaviors()[0].node), (1, 1));
+        let removed = first.apply(&commit(2, vec![Patch::RemoveBehavior { id: 7 }])).unwrap();
+        assert!(removed.behaviors().is_empty());
+        let orphaned = first.apply(&commit(2, vec![Patch::Remove { node: 2 }])).unwrap();
+        assert!(orphaned.behaviors().is_empty());
+        assert_eq!(first.behaviors().len(), 1);
+    }
+
+    #[test]
     fn move_reorders_siblings_and_rejects_cycles() {
         let scene = SceneVersion::default().apply(&commit(1, vec![
             Patch::Insert { node: WireNode::new(1, NO_NODE), before: None, text: None },
@@ -360,9 +427,9 @@ mod validation_tests {
     #[test]
     fn rejects_bad_trees() {
         let root = insert(1, NO_NODE);
-        assert_eq!(reject(vec![root, root]), Some(ApplyError::Duplicate(1)));
-        assert_eq!(reject(vec![root, insert(2, 9)]), Some(ApplyError::Missing(9)));
-        assert_eq!(reject(vec![root, insert(2, NO_NODE)]), Some(ApplyError::Structure));
+        assert_eq!(reject(vec![root.clone(), root.clone()]), Some(ApplyError::Duplicate(1)));
+        assert_eq!(reject(vec![root.clone(), insert(2, 9)]), Some(ApplyError::Missing(9)));
+        assert_eq!(reject(vec![root.clone(), insert(2, NO_NODE)]), Some(ApplyError::Structure));
         assert_eq!(reject(vec![insert(2, 2)]), Some(ApplyError::Missing(2)));
         assert_eq!(reject(vec![insert(NO_NODE, NO_NODE)]), Some(ApplyError::Duplicate(NO_NODE)));
         let mut odd = WireNode::new(1, NO_NODE);
@@ -383,7 +450,7 @@ mod validation_tests {
     #[test]
     fn rejects_bad_layouts() {
         let column = put(1, NO_NODE, |n| n.layout = LAYOUT_COLUMN);
-        assert_eq!(reject(vec![column, put(2, 1, |n| n.layout = LAYOUT_ROW)]), None);
+        assert_eq!(reject(vec![column.clone(), put(2, 1, |n| n.layout = LAYOUT_ROW)]), None);
         assert_eq!(reject(vec![insert(1, NO_NODE), put(2, 1, |n| n.layout = LAYOUT_ROW)]), Some(ApplyError::Layout(2)));
         let bad: [fn(&mut WireNode); 5] = [
             |n| n.layout = 9,
@@ -393,7 +460,7 @@ mod validation_tests {
             |n| n.layout = LAYOUT_GRID, // no cell width
         ];
         for edit in bad {
-            assert_eq!(reject(vec![column, put(2, 1, edit)]), Some(ApplyError::Layout(2)));
+            assert_eq!(reject(vec![column.clone(), put(2, 1, edit)]), Some(ApplyError::Layout(2)));
         }
         let mut many = vec![column];
         many.extend((2..MAX_REGIONS as NodeId + 2).map(|id| insert(id, 1)));
@@ -420,7 +487,7 @@ mod validation_tests {
         let next = scene.apply(&Commit { seq: 2, ack_seq: 0, patches: vec![Patch::SetNode { node: lit }] }).unwrap();
         assert_eq!(next.revision(2), Some(1));
 
-        let with = |extra| reject(good.iter().copied().chain([extra]).collect());
+        let with = |extra| reject(good.iter().cloned().chain([extra]).collect());
         assert_eq!(with(skeleton(5, 2)).map(|e| matches!(e, ApplyError::Skeleton(_))), Some(true));
         assert_eq!(with(skeleton(5, 1)), Some(ApplyError::Skeleton(5)));
         assert_eq!(with(insert(5, 4)), Some(ApplyError::Skeleton(4)));
@@ -435,12 +502,12 @@ mod validation_tests {
     fn rejects_bad_text() {
         let root = insert(1, NO_NODE);
         let text = WireText::new(2, "hi", 14.0).0;
-        assert_eq!(reject(vec![root, text_node(2, 1, Some(text))]), None);
-        assert_eq!(reject(vec![root, text_node(2, 1, None)]), Some(ApplyError::Text(2)));
-        assert_eq!(reject(vec![root, text_node(2, 1, Some(WireText::new(9, "hi", 14.0).0))]), Some(ApplyError::Text(2)));
+        assert_eq!(reject(vec![root.clone(), text_node(2, 1, Some(text))]), None);
+        assert_eq!(reject(vec![root.clone(), text_node(2, 1, None)]), Some(ApplyError::Text(2)));
+        assert_eq!(reject(vec![root.clone(), text_node(2, 1, Some(WireText::new(9, "hi", 14.0).0))]), Some(ApplyError::Text(2)));
         let mut bad = text;
         bad.bytes[0] = 0xFF;
-        assert_eq!(reject(vec![root, text_node(2, 1, Some(bad))]), Some(ApplyError::Text(2)));
+        assert_eq!(reject(vec![root.clone(), text_node(2, 1, Some(bad))]), Some(ApplyError::Text(2)));
         assert_eq!(reject(vec![root, text_node(2, 1, Some(text)), insert(3, 2)]), Some(ApplyError::Structure));
     }
 }

@@ -315,3 +315,10 @@ These replace the earlier op list, output table and state variables.
 - **No state variables.** The pending edits of renderd are the only state on top of the scene.
 - **Validation** needs no scene. A node that does not exist is none at run time.
 - **Triggers:** drag, click, key, hover, each optionally delegated to a container's children. Escape cancels an active drag.
+
+## Behaviours, events and acks (milestone 4)
+
+- **Behaviours** are part of the scene: set and removed by patches, at most 64, validated when the commit is applied. One goes when its node goes.
+- **Events** say that a behaviour ended. The ring never overwrites: renderd reserves a slot before a behaviour starts, and does not start it without one. The app is woken through a futex in the mapping.
+- **Acks** are explicit and cumulative: `ack(seq)`, sent with the next commit.
+- **Rejected commits** are reported over the socket, and the client is disconnected.

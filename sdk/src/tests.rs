@@ -174,6 +174,15 @@ fn a_value_cannot_be_used_after_recording() {
 }
 
 #[test]
+fn patches_report_a_bad_behavior() {
+    let mut p = Patches::new();
+    p.behavior(on_drag(1, 3).on_move(|g| g.raise(3)));
+    assert_eq!(p.error(), None);
+    p.behavior(on_drag(2, 3).on_move(|g| g.emit(1, ())));
+    assert_eq!(p.error(), Some(SdkError::Program(Reject::WrongPhase { pc: 0 })));
+}
+
+#[test]
 fn over_long_text_is_reported() {
     let mut p = Patches::new();
     p.insert(NodeSpec::text(2, 1, &"x".repeat(200), 14.0));

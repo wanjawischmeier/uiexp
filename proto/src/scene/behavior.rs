@@ -9,9 +9,9 @@ pub const TRIGGER_HOVER: u8 = 3; // active while the pointer is over the node
 /// The behaviour covers the node's children: the one under the pointer is `pressed`.
 pub const BEHAVIOR_DELEGATED: u8 = 1;
 
-/// Recorded by the SDK. Not part of commits yet.
+/// Recorded by the SDK and sent with a commit.
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct WireBehavior {
     pub id: u32,
     pub node: NodeId, // where the behaviour listens

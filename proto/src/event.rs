@@ -1,45 +1,207 @@
-//! Events from renderd to the app.
+//! Events from renderd to the app: a ring in shared memory that never overwrites.
+//!
+//! renderd reserves a slot before it starts anything that will have to report its end, so
+//! publishing never blocks and never loses an event. The app frees slots by taking the
+//! events, and is woken through a futex in the mapping.
 
-use crate::{program, shm::{Shm, EVENT_OFFSET}, EVENT_CAPACITY};
+use crate::{
+    program::{Value, NO_NODE},
+    shm::{Shm, EVENT_OFFSET},
+    EVENT_CAPACITY,
+};
 use bytemuck::{Pod, Zeroable};
-use std::{mem::size_of, ptr, sync::atomic::Ordering};
+use std::{mem::size_of, ptr, sync::atomic::Ordering, time::Duration};
+
+const CANCELLED: u8 = 1;
+const EMITTED: u8 = 2; // `tag` and the arguments are set
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-pub struct EndedValue { pub node: u32, pub prop: u8, pub _pad: [u8; 3], pub value: f32 }
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
+pub(crate) struct WireEvent {
+    seq: u64,
+    behavior: u32,
+    tag: u32,
+    args: [u32; 3],
+    arg_types: [u8; 3], // 0 none, 1 number, 2 bool, 3 node
+    flags: u8,
+}
+const _: () = assert!(size_of::<WireEvent>() == 32);
 
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub struct BehaviorEnded { pub seq: u64, pub id: u32, pub n_values: u32, pub values: [EndedValue; 8] }
+/// A behaviour ended. `seq` counts from 1; acknowledge it to let the app's values show
+/// again over what the behaviour changed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Event {
+    pub seq: u64,
+    pub behavior: u32,
+    pub cancelled: bool,
+    pub emit: Option<(u32, [Value; 3])>, // tag and arguments
+}
 
-impl Shm {
-    /// Publish a completion into this client's bounded, sequence-indexed event ring.
-    pub fn publish_behavior_ended(&self, seq: u64, id: u32, values: &[(program::NodeId, u8, f32)]) {
-        let h = self.header();
-        let mut event = BehaviorEnded::zeroed();
-        event.seq = seq;
-        event.id = id;
-        event.n_values = values.len().min(event.values.len()) as u32;
-        for (i, (node, prop, value)) in values.iter().take(event.values.len()).enumerate() {
-            event.values[i] = EndedValue { node: *node, prop: *prop, _pad: [0; 3], value: *value };
+fn encode(v: Value) -> (u8, u32) {
+    match v {
+        Value::None => (0, 0),
+        Value::Num(n) => (1, n.to_bits()),
+        Value::Bool(b) => (2, b as u32),
+        Value::Node(n) => (3, n.unwrap_or(NO_NODE)),
+    }
+}
+
+fn decode(kind: u8, word: u32) -> Value {
+    match kind {
+        1 => Value::Num(f32::from_bits(word)),
+        2 => Value::Bool(word != 0),
+        3 => Value::Node((word != NO_NODE).then_some(word)),
+        _ => Value::None,
+    }
+}
+
+/// renderd's end of the ring. There must be only one per mapping. It keeps its own cursors
+/// and only takes from the app how far it has read.
+#[derive(Default)]
+pub struct EventWriter {
+    head: u64, // seq of the newest event
+    tail: u64, // the app has read up to here
+    reserved: u64,
+}
+
+impl EventWriter {
+    /// Keep a slot free for a later `publish`. False if the app is too far behind.
+    pub fn reserve(&mut self, shm: &Shm) -> bool {
+        let read = shm.header().event_tail.load(Ordering::Acquire);
+        if read > self.tail && read <= self.head {
+            self.tail = read;
         }
-        let words: &[u64] = bytemuck::cast_slice(bytemuck::bytes_of(&event));
-        let dst = unsafe { self.base.add(EVENT_OFFSET + (seq as usize % EVENT_CAPACITY) * size_of::<BehaviorEnded>()) as *mut u64 };
-        for (i, word) in words.iter().enumerate() { unsafe { ptr::write_volatile(dst.add(i), *word) }; }
-        h.ended_id.store(id, Ordering::Relaxed);
-        h.ended_seq.store(seq, Ordering::Release);
+        let free = EVENT_CAPACITY as u64 - (self.head - self.tail);
+        if self.reserved >= free {
+            return false;
+        }
+        self.reserved += 1;
+        true
     }
 
-    pub fn behavior_ended_since(&self, last_seq: u64) -> Vec<BehaviorEnded> {
+    /// Give up a reservation that turned out to have nothing to report.
+    pub fn release(&mut self) {
+        self.reserved = self.reserved.saturating_sub(1);
+    }
+
+    /// Fill a reserved slot and wake the app. Never blocks. Returns the event's seq, or
+    /// None without a reservation.
+    pub fn publish(&mut self, shm: &Shm, behavior: u32, cancelled: bool, emit: Option<(u32, [Value; 3])>) -> Option<u64> {
+        if self.reserved == 0 {
+            return None;
+        }
+        self.reserved -= 1;
+        self.head += 1;
+        let mut event = WireEvent { seq: self.head, behavior, ..WireEvent::default() };
+        if cancelled {
+            event.flags |= CANCELLED;
+        }
+        if let Some((tag, args)) = emit {
+            event.flags |= EMITTED;
+            event.tag = tag;
+            for (i, v) in args.into_iter().enumerate() {
+                (event.arg_types[i], event.args[i]) = encode(v);
+            }
+        }
+        shm.write_event(&event);
+        let h = shm.header();
+        h.event_head.store(self.head, Ordering::Release);
+        h.event_signal.fetch_add(1, Ordering::Release);
+        // SAFETY: the word lives as long as the mapping; waking does not block.
+        unsafe { libc::syscall(libc::SYS_futex, h.event_signal.as_ptr(), libc::FUTEX_WAKE, i32::MAX) };
+        Some(self.head)
+    }
+}
+
+impl Shm {
+    fn event_slot(&self, seq: u64) -> *mut u64 {
+        let i = (seq % EVENT_CAPACITY as u64) as usize;
+        // SAFETY: inside the event area of the mapping.
+        unsafe { self.base.add(EVENT_OFFSET + i * size_of::<WireEvent>()).cast() }
+    }
+
+    fn write_event(&self, event: &WireEvent) {
+        let words: [u64; 4] = bytemuck::cast(*event);
+        for (i, word) in words.into_iter().enumerate() {
+            unsafe { ptr::write_volatile(self.event_slot(event.seq).add(i), word) };
+        }
+    }
+
+    fn read_event(&self, seq: u64) -> Event {
+        let mut words = [0u64; 4];
+        for (i, word) in words.iter_mut().enumerate() {
+            *word = unsafe { ptr::read_volatile(self.event_slot(seq).add(i)) };
+        }
+        let w: WireEvent = bytemuck::cast(words);
+        let args = [0, 1, 2].map(|i| decode(w.arg_types[i], w.args[i]));
+        Event {
+            seq,
+            behavior: w.behavior,
+            cancelled: w.flags & CANCELLED != 0,
+            emit: (w.flags & EMITTED != 0).then_some((w.tag, args)),
+        }
+    }
+
+    /// The app's side: all events not taken yet, oldest first. One thread at a time.
+    pub fn take_events(&self) -> Vec<Event> {
         let h = self.header();
-        let latest = h.ended_seq.load(Ordering::Acquire);
-        let first = last_seq.saturating_add(1).max(latest.saturating_sub(EVENT_CAPACITY as u64 - 1));
-        (first..=latest).filter_map(|seq| {
-            let src = unsafe { self.base.add(EVENT_OFFSET + (seq as usize % EVENT_CAPACITY) * size_of::<BehaviorEnded>()) as *const u64 };
-            let mut event = BehaviorEnded::zeroed();
-            let dst: &mut [u64] = bytemuck::cast_slice_mut(bytemuck::bytes_of_mut(&mut event));
-            for (i, word) in dst.iter_mut().enumerate() { *word = unsafe { ptr::read_volatile(src.add(i)) }; }
-            (event.seq == seq).then_some(event)
-        }).collect()
+        let head = h.event_head.load(Ordering::Acquire);
+        let tail = h.event_tail.load(Ordering::Relaxed);
+        let first = tail.max(head.saturating_sub(EVENT_CAPACITY as u64)) + 1;
+        let events = (first..=head).map(|seq| self.read_event(seq)).collect();
+        h.event_tail.store(head, Ordering::Release);
+        events
+    }
+
+    /// The app's side: sleep until there is an event to take, at most for `timeout`. It may
+    /// return early.
+    pub fn wait_events(&self, timeout: Duration) {
+        let h = self.header();
+        let seen = h.event_signal.load(Ordering::Acquire);
+        if h.event_head.load(Ordering::Acquire) != h.event_tail.load(Ordering::Relaxed) {
+            return;
+        }
+        let timeout = libc::timespec { tv_sec: timeout.as_secs() as _, tv_nsec: timeout.subsec_nanos() as _ };
+        // SAFETY: the word lives as long as the mapping, and `timeout` outlives the call.
+        unsafe {
+            libc::syscall(
+                libc::SYS_futex,
+                h.event_signal.as_ptr(),
+                libc::FUTEX_WAIT,
+                seen,
+                &timeout as *const libc::timespec,
+            )
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_events_are_never_lost() {
+        let (shm, _fd) = Shm::create().unwrap();
+        let mut writer = EventWriter::default();
+        for _ in 0..EVENT_CAPACITY {
+            assert!(writer.reserve(&shm));
+        }
+        assert!(!writer.reserve(&shm));
+        writer.release();
+        assert!(writer.reserve(&shm));
+
+        let args = [Value::Node(Some(7)), Value::Num(2.5), Value::Bool(true)];
+        assert_eq!(writer.publish(&shm, 4, false, Some((9, args))), Some(1));
+        while writer.publish(&shm, 5, true, None).is_some() {}
+        assert!(!writer.reserve(&shm)); // full until the app reads
+
+        shm.wait_events(Duration::from_secs(60)); // returns at once
+        let events = shm.take_events();
+        assert_eq!(events.len(), EVENT_CAPACITY);
+        assert_eq!(events[0], Event { seq: 1, behavior: 4, cancelled: false, emit: Some((9, args)) });
+        assert_eq!(events[1], Event { seq: 2, behavior: 5, cancelled: true, emit: None });
+        assert!(shm.take_events().is_empty());
+        assert!(writer.reserve(&shm));
+        shm.wait_events(Duration::from_millis(1));
     }
 }

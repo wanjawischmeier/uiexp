@@ -6,7 +6,7 @@ mod ring;
 pub use header::Header;
 pub use ring::{CommitConsumer, CommitProducer, RingError};
 
-use crate::{event::BehaviorEnded, EVENT_CAPACITY, MAGIC, VERSION};
+use crate::{event::WireEvent, EVENT_CAPACITY, MAGIC, VERSION};
 use log::debug;
 use memmap2::{MmapMut, MmapOptions};
 use std::{
@@ -21,7 +21,7 @@ use std::{
 
 pub const HEADER_SIZE: usize = size_of::<Header>();
 pub const EVENT_OFFSET: usize = HEADER_SIZE;
-pub const COMMIT_OFFSET: usize = (EVENT_OFFSET + EVENT_CAPACITY * size_of::<BehaviorEnded>() + 63) & !63;
+pub const COMMIT_OFFSET: usize = (EVENT_OFFSET + EVENT_CAPACITY * size_of::<WireEvent>() + 63) & !63;
 pub const REGION_SIZE: usize = COMMIT_OFFSET + ring::RING_BYTES;
 
 pub struct Shm {
