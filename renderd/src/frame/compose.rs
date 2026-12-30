@@ -5,7 +5,7 @@
 use super::{ladder::Rung, RegionCache};
 use crate::gfx::{Rect, MAX_RECTS};
 use crate::layout::{intersect, Placed, Scaffold};
-use crate::scene::{Handle, SceneVersion};
+use crate::scene::{Edits, Handle, SceneVersion};
 use crate::text::{Batch, GlyphInst, GlyphList, MAX_GLYPHS};
 use crate::worker::RegionLayout;
 use proto::{
@@ -18,7 +18,6 @@ use proto::{
 const BARRIER: [f32; 4] = [0.45, 0.5, 0.65, 0.3];
 
 /// What a rect of the draw list stands for. Hidden nodes are not in the list.
-#[allow(dead_code)] // read by hit-testing, translate and raise
 #[derive(Clone, Copy, Debug)]
 pub struct Shown {
     pub handle: Handle,
@@ -80,14 +79,26 @@ impl DrawList {
     }
 }
 
-fn paint(node: &WireNode, at: &Placed) -> Rect {
-    Rect {
+/// A scaffold-placed box in the paint of the newest scene and the pending edits.
+fn paint(node: &WireNode, at: &Placed, edits: &Edits, handle: Handle) -> Rect {
+    let mut rect = Rect {
         x: at.rect.x, y: at.rect.y, w: at.rect.w, h: at.rect.h,
         color: node.color,
         radius: node.radius,
         border_width: node.border_width,
         border_color: node.border_color,
         clip: at.clip,
+    };
+    repaint(&mut rect, edits, handle);
+    rect
+}
+
+fn repaint(rect: &mut Rect, edits: &Edits, handle: Handle) {
+    if let Some(color) = edits.color(handle) {
+        rect.color = color;
+    }
+    if let Some(color) = edits.border_color(handle) {
+        rect.border_color = color;
     }
 }
 
@@ -96,6 +107,7 @@ pub fn compose(
     scene: &SceneVersion,
     placed: &[Placed],
     cache: &mut RegionCache,
+    edits: &Edits,
     scale: f32,
     settled: bool, // input has settled: regions may leave their fallback
     out: &mut DrawList,
@@ -106,7 +118,7 @@ pub fn compose(
             continue;
         }
         let (Some(node), Some(handle)) = (scene.node(at.id), scene.handle(at.id)) else { continue };
-        if !out.push(handle, node.parent, paint(node, at), true) {
+        if !out.push(handle, node.parent, paint(node, at, edits, handle), true) {
             break;
         }
         if !at.region {
@@ -118,7 +130,7 @@ pub fn compose(
         match cache.choose(handle, node.fallback, skeleton.is_some(), settled) {
             (rung, Some(content)) => {
                 let old = rung == Rung::ClipOld;
-                append(scene, content, at, !old, out);
+                append(scene, content, at, !old, edits, out);
                 if old {
                     out.close(depth);
                     // carries the region's handle: input on it goes to the region itself
@@ -126,14 +138,14 @@ pub fn compose(
                         color: BARRIER,
                         border_width: 0.0,
                         border_color: [0.0; 4],
-                        ..paint(node, at)
+                        ..paint(node, at, edits, handle)
                     };
                     out.push(handle, at.id, barrier, true);
                 }
             }
             (Rung::Skeleton, None) => {
                 let Some(id) = skeleton else { continue };
-                out.skeleton.solve_skeleton(scene, at, id, scale);
+                out.skeleton.solve_skeleton(scene, at, id, scale, edits);
                 for i in 0..out.skeleton.placed().len() {
                     let boxed = out.skeleton.placed()[i];
                     if !boxed.visible {
@@ -142,7 +154,7 @@ pub fn compose(
                     let (Some(node), Some(handle)) = (scene.node(boxed.id), scene.handle(boxed.id)) else {
                         continue;
                     };
-                    if !out.push(handle, node.parent, paint(node, &boxed), false) {
+                    if !out.push(handle, node.parent, paint(node, &boxed, edits, handle), false) {
                         break;
                     }
                 }
@@ -156,7 +168,14 @@ pub fn compose(
 
 /// Add the content of the region whose own box was pushed last. It may be older than
 /// `scene`: nodes that are gone since keep the paint they were laid out with.
-fn append(scene: &SceneVersion, content: &RegionLayout, at: &Placed, live: bool, out: &mut DrawList) {
+fn append(
+    scene: &SceneVersion,
+    content: &RegionLayout,
+    at: &Placed,
+    live: bool,
+    edits: &Edits,
+    out: &mut DrawList,
+) {
     let clip = intersect(at.clip, at.rect);
     let (x, y) = (at.rect.x, at.rect.y);
     let mut batches = content.glyphs.batches.iter().peekable();
@@ -166,7 +185,7 @@ fn append(scene: &SceneVersion, content: &RegionLayout, at: &Placed, live: bool,
         let current = scene.resolve(meta.handle);
         // the region node itself is already there, with its scaffold box
         if i > 0 {
-            if current.is_some_and(|n| n.visible == 0) {
+            if current.is_some_and(|n| !edits.visible(meta.handle).unwrap_or(n.visible != 0)) {
                 i = meta.end as usize;
                 continue;
             }
@@ -175,6 +194,7 @@ fn append(scene: &SceneVersion, content: &RegionLayout, at: &Placed, live: bool,
             if let Some(n) = current {
                 (rect.color, rect.border_color) = (n.color, n.border_color);
                 (rect.radius, rect.border_width) = (n.radius, n.border_width);
+                repaint(&mut rect, edits, meta.handle);
             }
             if !out.push(meta.handle, meta.parent, rect, live && current.is_some()) {
                 return;
@@ -254,13 +274,13 @@ mod tests {
 
     fn composed(scene: &SceneVersion, width: f32, contents: Vec<RegionLayout>) -> DrawList {
         let mut solver = Scaffold::new();
-        solver.solve(scene, (width, 50.0), 1.0);
+        solver.solve(scene, (width, 50.0), 1.0, &Edits::default());
         let (mut cache, mut out) = (RegionCache::new(), DrawList::new());
         cache.update(scene, solver.placed(), 1.0, |_| {});
         for c in contents {
             cache.accept(c, |_| {});
         }
-        compose(scene, solver.placed(), &mut cache, 1.0, true, &mut out);
+        compose(scene, solver.placed(), &mut cache, &Edits::default(), 1.0, true, &mut out);
         out
     }
 

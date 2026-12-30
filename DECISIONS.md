@@ -322,3 +322,14 @@ These replace the earlier op list, output table and state variables.
 - **Events** say that a behaviour ended. The ring never overwrites: renderd reserves a slot before a behaviour starts, and does not start it without one. The app is woken through a futex in the mapping.
 - **Acks** are explicit and cumulative: `ack(seq)`, sent with the next commit.
 - **Rejected commits** are reported over the socket, and the client is disconnected.
+
+## Input and the runtime (milestone 4)
+
+- **Input is queued** and handled in order at the start of a frame, against the last composed frame. A press and release within one frame are not lost.
+- **Hit-testing:** the topmost node that takes input, then its ancestors. The innermost node with a matching behaviour wins.
+- **One button at a time.** A press can arm a drag and start a click; the click is cancelled when the drag starts.
+- **Click** releases if the pointer is still over the node, and cancels otherwise.
+- **Hover** runs start and move while the pointer is over the node, and release when it leaves. Nothing hovers during a drag.
+- **Gestures for anti-flicker** are drags only.
+- **Losing focus** cancels like Escape. Escape no longer quits renderd.
+- **Acked edits** stay until the node's region shows content at least as new as the scene that carried the ack.

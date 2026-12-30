@@ -1,7 +1,11 @@
-//! A scaffold shell around a flex card grid. Until real interactions exist, a timer exercises
-//! every patch type, a resizing sidebar and a page swap.
+//! A scaffold shell around a flex card grid. A timer changes content; behaviours do the rest:
+//! drag the wall beside the sidebar, hover and click tiles and cards, right-click a card to
+//! close it, press space to swap the page.
 
-use sdk::{AlignItems, Justify, Len, NodeSpec, Patches, NO_NODE};
+use sdk::{
+    on_click_child, on_drag, on_hover_child, on_key, AlignItems, Button, Event, Justify, Len, NodeSpec, Num,
+    Patches, Slot, NO_NODE,
+};
 
 const ROOT: u32 = 1; // scaffold column
 const HEADER: u32 = 2;
@@ -20,6 +24,21 @@ const HEAVY: u32 = 60; // scaffold row
 const HEAVY_SKELETON: u32 = 61;
 const SKELETON: u32 = 66; // its bars follow
 const HEAVY_CLIP: u32 = 70;
+const WALL: u32 = 15; // between the sidebar and the rest
+
+// behaviour ids
+const WALL_DRAG: u32 = 1;
+const TILE_HOVER: u32 = 2;
+const TILE_CLICK: u32 = 3;
+const CARD_HOVER: u32 = 4;
+const CARD_CLOSE: u32 = 5;
+const PAGE_KEY: u32 = 6;
+
+// event tags
+const WIDTH: u32 = 1; // the sidebar's new width
+const LIT: u32 = 2;   // the clicked tile
+const CLOSE: u32 = 3; // the card to close
+const FLIP: u32 = 4;
 
 const HEAVY_TEXT: [&str; 4] = [
     "This region stands for one that is slow to lay out.",
@@ -32,8 +51,9 @@ const MIN_CARDS: usize = 6;
 const MAX_CARDS: usize = 12;
 const TILE_COUNT: u32 = 6;
 
-const SIDEBAR_WIDE: f32 = 220.0;
-const SIDEBAR_NARROW: f32 = 120.0;
+const SIDEBAR_WIDTH: f32 = 220.0;
+const SIDEBAR_MIN: f32 = 80.0;
+const SIDEBAR_MAX: f32 = 400.0;
 
 const LABELS: [&str; 5] = ["Inbox", "Today", "Upcoming", "Archive", "A long label that a narrow sidebar clips"];
 const PAGE_TEXT: [&str; 2] = [
@@ -44,6 +64,9 @@ const PAGE_TEXT: [&str; 2] = [
 const TEXT: [f32; 4] = [0.92, 0.94, 1.0, 1.0];
 const PANEL: [f32; 4] = [0.13, 0.15, 0.22, 1.0];
 const HIGHLIGHT: [f32; 4] = [0.55, 0.5, 0.2, 1.0];
+const HOVER: [f32; 4] = [0.3, 0.34, 0.5, 1.0];
+const DOWN: [f32; 4] = [0.75, 0.7, 0.3, 1.0];
+const WALL_COLOR: [f32; 4] = [0.28, 0.31, 0.44, 1.0];
 const COLORS: [[f32; 4]; 4] = [
     [0.35, 0.2, 0.22, 1.0],
     [0.2, 0.32, 0.35, 1.0],
@@ -79,9 +102,9 @@ fn tile(n: u32, lit: bool) -> NodeSpec {
         .color(if lit { HIGHLIGHT } else { PANEL })
 }
 
-fn sidebar(wide: bool) -> NodeSpec {
+fn sidebar(width: f32) -> NodeSpec {
     NodeSpec::new(SIDEBAR, BODY)
-        .fixed(if wide { SIDEBAR_WIDE } else { SIDEBAR_NARROW })
+        .fixed(width)
         .column()
         .gap(10.0)
         .padding(12.0)
@@ -118,6 +141,38 @@ fn heavy(p: &mut Patches) {
     }
 }
 
+fn behaviors(p: &mut Patches) {
+    const START: Slot<Num> = Slot::new(0); // the width when the drag began
+    p.behavior(
+        on_drag(WALL_DRAG, WALL)
+            .on_start(|g| g.store(START, g.rect_w(SIDEBAR)))
+            .on_move(|g| {
+                let width = (g.load(START) + g.pointer_dx()).clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+                g.set_size(SIDEBAR, width);
+                g.set_color(WALL, HIGHLIGHT);
+            })
+            .on_release(|g| {
+                let width = (g.load(START) + g.pointer_dx()).clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+                g.emit(WIDTH, (width,));
+            }),
+    );
+    p.behavior(on_hover_child(TILE_HOVER, TILES).on_move(|g| g.set_color(g.pressed(), HOVER)));
+    p.behavior(
+        on_click_child(TILE_CLICK, TILES)
+            .on_move(|g| g.set_color(g.pressed(), DOWN))
+            .on_release(|g| {
+                g.set_color(g.pressed(), HIGHLIGHT);
+                g.emit(LIT, (g.pressed(),));
+            }),
+    );
+    p.behavior(on_hover_child(CARD_HOVER, GRID).on_move(|g| g.set_color(g.pressed(), HOVER)));
+    p.behavior(on_click_child(CARD_CLOSE, GRID).button(Button::Right).on_release(|g| {
+        g.set_visible(g.pressed(), false);
+        g.emit(CLOSE, (g.pressed(),));
+    }));
+    p.behavior(on_key(PAGE_KEY, ROOT, ' ').on_release(|g| g.emit(FLIP, ())));
+}
+
 fn tick_label(tick: u64) -> NodeSpec {
     NodeSpec::text(TICK, HEADER, &format!("tick {tick}"), 14.0).text_color(TEXT)
 }
@@ -127,13 +182,13 @@ pub struct View {
     next: u32,
     lit_card: Option<u32>,
     lit_tile: u32,
-    wide: bool,
+    width: f32, // of the sidebar
     shown_page: usize,
 }
 
 impl View {
     pub fn new() -> View {
-        View { cards: Vec::new(), next: 0, lit_card: None, lit_tile: 0, wide: true, shown_page: 0 }
+        View { cards: Vec::new(), next: 0, lit_card: None, lit_tile: 0, width: SIDEBAR_WIDTH, shown_page: 0 }
     }
 
     pub fn build(&mut self, p: &mut Patches) {
@@ -149,7 +204,8 @@ impl View {
             .insert(NodeSpec::text(TITLE, HEADER, "renderd demo3", 18.0).text_color(TEXT))
             .insert(tick_label(0))
             .insert(NodeSpec::new(BODY, ROOT).scaffold_row())
-            .insert(sidebar(self.wide));
+            .insert(sidebar(self.width))
+            .insert(NodeSpec::new(WALL, BODY).fixed(6.0).scaffold_column().color(WALL_COLOR));
         for (i, label) in LABELS.iter().enumerate() {
             p.insert(NodeSpec::text(LABEL_BASE + i as u32, SIDEBAR, label, 14.0).text_color(TEXT));
         }
@@ -169,6 +225,37 @@ impl View {
         for _ in 0..8 {
             self.add(p);
         }
+        behaviors(p);
+    }
+
+    /// Make the scene say what a behaviour showed.
+    pub fn event(&mut self, event: &Event, p: &mut Patches) {
+        let Some((tag, [value, ..])) = event.emit else { return };
+        match tag {
+            WIDTH => {
+                self.width = value.num();
+                p.update(sidebar(self.width));
+            }
+            LIT => {
+                if let Some(n) = (0..TILE_COUNT).find(|&n| value.node() == Some(tile_id(n))) {
+                    p.update(tile(self.lit_tile, false));
+                    self.lit_tile = n;
+                    p.update(tile(n, true));
+                }
+            }
+            CLOSE => {
+                if let Some(at) = self.cards.iter().position(|&n| value.node() == Some(card_id(n))) {
+                    p.remove(card_id(self.cards.remove(at)));
+                }
+            }
+            FLIP => {
+                self.shown_page = 1 - self.shown_page;
+                for i in 0..PAGE.len() {
+                    p.update(page(i, self.shown_page));
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn step(&mut self, tick: u64, p: &mut Patches) {
@@ -179,25 +266,9 @@ impl View {
             p.update(heavy_line(HEAVY_CLIP, 0, tick));
         }
 
-        // a colour change on a scaffold-placed box: shows without waiting for the worker
-        p.update(tile(self.lit_tile, false));
-        self.lit_tile = (self.lit_tile + 1) % TILE_COUNT;
-        p.update(tile(self.lit_tile, true));
-
-        if tick % 6 == 0 {
-            self.wide = !self.wide;
-            p.update(sidebar(self.wide));
-        }
-        if tick % 5 == 0 {
-            self.shown_page = 1 - self.shown_page;
-            for i in 0..PAGE.len() {
-                p.update(page(i, self.shown_page));
-            }
-        }
-
         match tick % 4 {
             // move the last card to the front
-            1 => {
+            1 if self.cards.len() > 1 => {
                 let first = self.cards[0];
                 if let Some(last) = self.cards.pop() {
                     p.move_to(card_id(last), GRID, Some(card_id(first)));
@@ -213,9 +284,10 @@ impl View {
                 if let Some(old) = self.lit_card.filter(|n| self.cards.contains(n)) {
                     p.update(card(old));
                 }
-                let n = self.cards[0];
-                p.update(card(n).color(HIGHLIGHT));
-                self.lit_card = Some(n);
+                if let Some(&n) = self.cards.first() {
+                    p.update(card(n).color(HIGHLIGHT));
+                    self.lit_card = Some(n);
+                }
             }
             _ => {}
         }

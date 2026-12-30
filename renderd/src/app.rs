@@ -1,4 +1,4 @@
-use crate::{frame, gfx, ipc, layout::Scaffold, scene::SceneVersion, text::AtlasImage, worker};
+use crate::{frame, gfx, input, ipc, layout::Scaffold, scene::SceneVersion, text::AtlasImage, worker};
 use gfx::{Gfx, Rect};
 use ipc::IpcEvent;
 use log::{debug, info, warn};
@@ -90,6 +90,9 @@ pub(crate) struct App {
     fast_frames: u32,
     mouse: (f32, f32),
     buttons: u32,
+    inputs: Vec<input::Input>, // since the last frame
+    runtime: input::Runtime,
+    dragging: bool,
 }
 
 impl App {
@@ -120,6 +123,9 @@ impl App {
             fast_frames: 0,
             mouse: (0.0, 0.0),
             buttons: 0,
+            inputs: Vec::new(),
+            runtime: input::Runtime::default(),
+            dragging: false,
         }
     }
 
@@ -130,6 +136,11 @@ impl App {
         self.needs_submit = false;
         self.needs_compose = false;
         self.generation += 1;
+        self.runtime.reset();
+        if self.dragging {
+            self.quiet.end_gesture();
+            self.dragging = false;
+        }
         self.scaffold.clear();
         self.draw.clear();
         // if the mailbox is busy, the jobs run and their results are dropped
@@ -215,10 +226,6 @@ impl App {
         let Some(surface) = gfx.acquire() else { return };
         let start = Instant::now();
         self.quiet.frame();
-        let settled = self.quiet.settled();
-        if settled && self.cache.holding() {
-            self.needs_compose = true;
-        }
 
         // 1. newest retained scene, published by ingest
         if let Some(s) = self.session.as_mut() {
@@ -238,10 +245,15 @@ impl App {
         }
 
         let scene = self.session.as_ref().and_then(|s| s.inbox.current_arc());
+        self.run_behaviors(scene.as_deref(), start);
+        let settled = self.quiet.settled();
+        if settled && self.cache.holding() {
+            self.needs_compose = true;
+        }
         if let Some(scene) = &scene {
             // 3. scaffold
             if self.needs_solve {
-                self.scaffold.solve(scene, gfx.logical_size(), gfx.scale());
+                self.scaffold.solve(scene, gfx.logical_size(), gfx.scale(), &self.runtime.edits);
                 self.cache.update(scene, self.scaffold.placed(), gfx.scale(), |old| {
                     self.layout_worker.retire(worker::Retired::Layout(old))
                 });
@@ -269,7 +281,8 @@ impl App {
                     self.cache.release(|old| self.layout_worker.retire(worker::Retired::Layout(old)));
                 }
                 let placed = self.scaffold.placed();
-                frame::compose(scene, placed, &mut self.cache, gfx.scale(), settled, &mut self.draw);
+                let (edits, scale) = (&self.runtime.edits, gfx.scale());
+                frame::compose(scene, placed, &mut self.cache, edits, scale, settled, &mut self.draw);
                 gfx.upload_client(&self.draw.rects, &self.draw.glyphs);
                 self.client_rects = self.draw.rects.len() as u32;
                 self.needs_compose = false;
@@ -321,6 +334,30 @@ impl App {
         self.stats.work_max_us = self.stats.work_max_us.max(timing.work_us);
         self.stats.acquire_max_us = self.stats.acquire_max_us.max(timing.acquire_us);
         self.stats.present_max_us = self.stats.present_max_us.max(timing.present_us);
+    }
+
+    /// Handle the input since the last frame, against what that frame showed.
+    fn run_behaviors(&mut self, scene: Option<&SceneVersion>, now: Instant) {
+        if let (Some(scene), Some(s)) = (scene, &self.session) {
+            let world = input::World { scene, screen: &self.draw, shm: &s.shm, now };
+            self.runtime.step(&self.inputs, &world);
+            let cache = &self.cache;
+            self.runtime.edits.settle(scene, |region| cache.content_rev(region));
+        } else {
+            self.runtime.idle(&self.inputs);
+        }
+        self.inputs.clear();
+        if self.runtime.dragging() != self.dragging {
+            self.dragging = !self.dragging;
+            if self.dragging {
+                self.quiet.begin_gesture();
+            } else {
+                self.quiet.end_gesture();
+            }
+        }
+        let (boxes, any) = self.runtime.edits.changes();
+        self.needs_solve |= boxes;
+        self.needs_compose |= any;
     }
 
     fn take_result(&mut self, result: worker::RegionResult, atlas: &mut Option<Arc<AtlasImage>>) {
@@ -502,13 +539,20 @@ impl ApplicationHandler for App {
                 self.quiet.input();
             }
             WindowEvent::Occluded(o) => info!("occluded: {o}"),
-            WindowEvent::Focused(f) => debug!("focused: {f}"),
+            WindowEvent::Focused(f) => {
+                debug!("focused: {f}");
+                if !f {
+                    input::queue(&mut self.inputs, input::Input::FocusLost);
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(g) = &self.gfx {
                     let sf = g.window.scale_factor();
                     self.mouse = ((position.x / sf) as f32, (position.y / sf) as f32);
+                    input::queue(&mut self.inputs, input::Input::Move(self.mouse.0, self.mouse.1));
                 }
             }
+            WindowEvent::CursorLeft { .. } => input::queue(&mut self.inputs, input::Input::Leave),
             WindowEvent::MouseInput { state, button, .. } => {
                 let bit = match button {
                     MouseButton::Left => 1,
@@ -516,17 +560,33 @@ impl ApplicationHandler for App {
                     MouseButton::Middle => 4,
                     _ => 0,
                 };
-                if state == ElementState::Pressed {
+                let down = state == ElementState::Pressed;
+                if down {
                     self.buttons |= bit;
                 } else {
                     self.buttons &= !bit;
                 }
+                let index = match button {
+                    MouseButton::Left => Some(0),
+                    MouseButton::Right => Some(1),
+                    MouseButton::Middle => Some(2),
+                    _ => None,
+                };
+                if let Some(button) = index {
+                    input::queue(&mut self.inputs, input::Input::Button { button, down });
+                }
                 debug!("mouse {button:?} {state:?} -> buttons={:#05b}", self.buttons);
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == ElementState::Pressed && matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
-                    info!("escape pressed, exiting");
-                    el.exit();
+                let key = match &event.logical_key {
+                    Key::Named(NamedKey::Escape) => Some('\u{1b}'),
+                    Key::Named(NamedKey::Enter) => Some('\r'),
+                    Key::Named(NamedKey::Space) => Some(' '),
+                    Key::Character(text) => text.chars().next(),
+                    _ => None,
+                };
+                if let Some(key) = key.filter(|_| event.state == ElementState::Pressed && !event.repeat) {
+                    input::queue(&mut self.inputs, input::Input::Key(key));
                 }
             }
             WindowEvent::RedrawRequested => self.redraw(el),

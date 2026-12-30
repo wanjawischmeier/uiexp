@@ -10,6 +10,7 @@ pub const MAX_OPS: usize = 128; // of all phases together
 pub const MAX_SLOTS: usize = 8;
 pub const MAX_QUERIES: usize = 8;
 pub const MAX_BEHAVIORS: usize = 64; // of one scene
+pub const MAX_EDITS: usize = 256; // pending changes of renderd on top of the scene
 
 // scene
 pub const MAX_NODES: usize = 1024;

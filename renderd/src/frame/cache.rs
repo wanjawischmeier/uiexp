@@ -74,6 +74,11 @@ impl RegionCache {
         self.regions.iter().filter(|(_, r)| r.visible).map(|(h, r)| (h.id, r.rung))
     }
 
+    /// The revision of the content a region draws, if it has any.
+    pub fn content_rev(&self, handle: Handle) -> Option<u64> {
+        Some(self.regions.get(&handle)?.content.as_ref()?.inputs.rev)
+    }
+
     /// Pick and record the region's rung. The content is what to draw on it, if any.
     pub fn choose(&mut self, handle: Handle, fallback: u8, has_skeleton: bool, settled: bool) -> (Rung, Option<&RegionLayout>) {
         let Some(region) = self.regions.get_mut(&handle) else { return (Rung::Blank, None) };
@@ -204,7 +209,7 @@ mod tests {
         let scene = SceneVersion::default().apply(&Commit { seq: 1, ack_seq: 0, patches: patches.to_vec() }).unwrap();
         let (mut solver, mut cache) = (Scaffold::new(), RegionCache::new());
         let mut resize = |cache: &mut RegionCache, width| {
-            solver.solve(&scene, (width, 50.0), 1.0);
+            solver.solve(&scene, (width, 50.0), 1.0, &crate::scene::Edits::default());
             cache.update(&scene, solver.placed(), 1.0, |_| {});
             requests(cache, &scene, &solver)[0]
         };
@@ -234,7 +239,7 @@ mod tests {
         let scene = SceneVersion::default().apply(&Commit { seq: 1, ack_seq: 0, patches: patches.to_vec() }).unwrap();
         let (mut solver, mut cache) = (Scaffold::new(), RegionCache::new());
         let mut resize = |cache: &mut RegionCache, width| {
-            solver.solve(&scene, (width, 50.0), 1.0);
+            solver.solve(&scene, (width, 50.0), 1.0, &crate::scene::Edits::default());
             cache.update(&scene, solver.placed(), 1.0, |_| {});
             requests(cache, &scene, &solver)
         };

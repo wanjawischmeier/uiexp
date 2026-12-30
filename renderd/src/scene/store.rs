@@ -41,7 +41,6 @@ impl SceneVersion {
     pub fn node(&self, id: NodeId) -> Option<&WireNode> {
         Some(&self.entry(id)?.node)
     }
-    #[allow(dead_code)] // read by the behaviour runtime
     pub fn behaviors(&self) -> &[Arc<WireBehavior>] {
         &self.behaviors
     }

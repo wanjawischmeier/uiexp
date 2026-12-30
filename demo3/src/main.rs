@@ -7,7 +7,10 @@ mod view;
 
 use log::{info, warn};
 use sdk::{Client, ClientError, Patches};
-use std::{thread, time::Duration};
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
 
 const TICK: Duration = Duration::from_millis(500);
 
@@ -29,15 +32,27 @@ fn run(client: &mut Client, stall: bool) -> Result<(), ClientError> {
     send(client, &mut patches)?;
 
     let mut tick = 0u64;
+    let mut next = Instant::now() + TICK;
     while client.is_connected() {
-        thread::sleep(TICK);
-        tick += 1;
-        if stall && tick % 10 == 0 {
-            warn!("tick {tick}: stalling for 2 s; renderd should keep animating");
-            thread::sleep(Duration::from_secs(2));
+        let events = client.wait_events(next.saturating_duration_since(Instant::now()));
+        for event in &events {
+            view.event(event, &mut patches);
+            client.ack(event.seq);
         }
-        view.step(tick, &mut patches);
-        send(client, &mut patches)?;
+        let due = Instant::now() >= next;
+        if due {
+            tick += 1;
+            if stall && tick % 10 == 0 {
+                warn!("tick {tick}: stalling for 2 s; renderd should keep animating");
+                thread::sleep(Duration::from_secs(2));
+            }
+            view.step(tick, &mut patches);
+            next = Instant::now() + TICK;
+        }
+        // the ack goes with a commit, so send one even if it changes nothing
+        if due || !events.is_empty() {
+            send(client, &mut patches)?;
+        }
     }
     Ok(())
 }

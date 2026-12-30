@@ -1,6 +1,7 @@
 mod app;
 mod frame;
 mod gfx;
+mod input;
 mod ipc;
 mod layout;
 mod platform;

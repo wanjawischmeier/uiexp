@@ -3,7 +3,7 @@
 //! `Scaffold::new`.
 
 use super::{style::sane, LRect};
-use crate::scene::SceneVersion;
+use crate::scene::{Edits, SceneVersion};
 use proto::{
     caps::MAX_NODES,
     program::NodeId,
@@ -87,7 +87,7 @@ impl Scaffold {
     }
 
     /// The root fills the window. Hidden subtrees are solved too, so showing them is instant.
-    pub fn solve(&mut self, scene: &SceneVersion, window: (f32, f32), scale: f32) {
+    pub fn solve(&mut self, scene: &SceneVersion, window: (f32, f32), scale: f32, edits: &Edits) {
         self.clear();
         let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         let Some((id, root)) = scene.root().and_then(|id| Some((id, scene.node(id)?))) else { return };
@@ -96,39 +96,39 @@ impl Scaffold {
             id,
             rect,
             clip: [0.0, 0.0, rect.w, rect.h],
-            visible: root.visible != 0,
+            visible: shows(scene, edits, id, root),
             region: !root.is_scaffold(),
         });
-        self.run(scene, scale);
+        self.run(scene, scale, edits);
     }
 
     /// Solve the skeleton `id` inside the box of its region, within the region's padding.
-    pub fn solve_skeleton(&mut self, scene: &SceneVersion, region: &Placed, id: NodeId, scale: f32) {
+    pub fn solve_skeleton(&mut self, scene: &SceneVersion, region: &Placed, id: NodeId, scale: f32, edits: &Edits) {
         self.clear();
         let (Some(parent), Some(node)) = (scene.node(region.id), scene.node(id)) else { return };
         self.pending.push(Placed {
             id,
             rect: snap(shrink(region.rect, parent.padding), scale),
             clip: intersect(region.clip, region.rect),
-            visible: region.visible && node.visible != 0,
+            visible: region.visible && shows(scene, edits, id, node),
             region: false,
         });
-        self.run(scene, scale);
+        self.run(scene, scale, edits);
     }
 
-    fn run(&mut self, scene: &SceneVersion, scale: f32) {
+    fn run(&mut self, scene: &SceneVersion, scale: f32, edits: &Edits) {
         while let Some(next) = self.pending.pop() {
             if self.placed.len() >= MAX_NODES {
                 break;
             }
             self.placed.push(next);
             if !next.region {
-                self.place_children(scene, &next, scale);
+                self.place_children(scene, &next, scale, edits);
             }
         }
     }
 
-    fn place_children(&mut self, scene: &SceneVersion, parent: &Placed, scale: f32) {
+    fn place_children(&mut self, scene: &SceneVersion, parent: &Placed, scale: f32, edits: &Edits) {
         let (Some(node), Some(ids)) = (scene.node(parent.id), scene.children(parent.id)) else { return };
         let children = ids.iter().filter_map(|&id| Some((id, scene.node(id)?)));
         let inner = shrink(parent.rect, node.padding);
@@ -139,7 +139,7 @@ impl Scaffold {
             id,
             rect: snap(rect, scale),
             clip,
-            visible: visible && child.visible != 0,
+            visible: visible && shows(scene, edits, id, child),
             region: !child.is_scaffold(),
         };
         let first = self.pending.len();
@@ -147,7 +147,12 @@ impl Scaffold {
             LAYOUT_ROW | LAYOUT_COLUMN => {
                 let row = node.layout == LAYOUT_ROW;
                 self.items.clear();
-                self.items.extend(children.clone().map(|(_, n)| Item::of(n)));
+                self.items.extend(children.clone().map(|(id, n)| {
+                    match scene.handle(id).and_then(|h| edits.size(h)) {
+                        Some(size) => Item { weight: 0.0, min: sane(size), max: sane(size) },
+                        None => Item::of(n),
+                    }
+                }));
                 self.sizes.clear();
                 self.sizes.resize(self.items.len(), 0.0);
                 let total = if row { inner.w } else { inner.h };
@@ -187,6 +192,10 @@ impl Scaffold {
         }
         self.pending[first..].reverse(); // popped from the back: first child first
     }
+}
+
+fn shows(scene: &SceneVersion, edits: &Edits, id: NodeId, node: &WireNode) -> bool {
+    scene.handle(id).and_then(|h| edits.visible(h)).unwrap_or(node.visible != 0)
 }
 
 fn shrink(r: LRect, edges: [f32; 4]) -> LRect {
@@ -270,7 +279,7 @@ mod tests {
             node(11, 7, |_| {}),
         ]);
         let mut solver = Scaffold::new();
-        solver.solve(&s, (800.0, 600.0), 1.0);
+        solver.solve(&s, (800.0, 600.0), 1.0, &Edits::default());
         let placed = solver.placed();
         assert_eq!(placed.iter().map(|p| p.id).collect::<Vec<_>>(), (1..=11).collect::<Vec<_>>());
         let rect = |id: NodeId| {
@@ -297,7 +306,7 @@ mod tests {
             node(3, 1, |n| fixed(n, 100.0)),
         ]);
         let mut solver = Scaffold::new();
-        solver.solve(&s, (150.0, 50.0), 1.0);
+        solver.solve(&s, (150.0, 50.0), 1.0, &Edits::default());
         let last = solver.placed()[2];
         assert_eq!((last.rect.x, last.rect.w), (100.0, 100.0));
         assert_eq!(intersect(last.clip, last.rect), [100.0, 0.0, 150.0, 50.0]);

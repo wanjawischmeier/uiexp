@@ -50,12 +50,10 @@ impl Quiet {
         self.frames = self.frames.saturating_add(1);
     }
 
-    #[allow(dead_code)] // gestures arrive with behaviours (milestone 4)
     pub fn begin_gesture(&mut self) {
         self.gesture = true;
     }
 
-    #[allow(dead_code)]
     pub fn end_gesture(&mut self) {
         self.gesture = false;
         self.frames = QUIET_FRAMES + 1; // nothing left to wait for
