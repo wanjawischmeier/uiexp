@@ -3,8 +3,8 @@
 //! so they don't wait for the worker. Cost is bounded by MAX_RECTS rects and MAX_GLYPHS quads.
 
 use super::{ladder::Rung, RegionCache};
-use crate::gfx::{Rect, MAX_RECTS};
-use crate::layout::{intersect, Placed, Scaffold};
+use crate::gfx::{Rect, MAX_RECTS, NO_CLIP};
+use crate::layout::{intersect, Clip, Placed, Scaffold};
 use crate::scene::{Edits, Handle, SceneVersion};
 use crate::text::{Batch, GlyphInst, GlyphList, MAX_GLYPHS};
 use crate::worker::RegionLayout;
@@ -25,11 +25,26 @@ pub struct Shown {
     pub live: bool, // false for old or placeholder content, which takes no input
 }
 
-/// What gets uploaded. Reused, so composing does not allocate.
+/// How a node is drawn away from its slot.
+#[derive(Clone, Copy, Default)]
+struct Lift {
+    dx: f32,
+    dy: f32,
+    raised: bool,
+    base: Option<Clip>, // clip of the lifted subtree it belongs to
+}
+
+/// The composed frame: every node in its slot, which is what input and queries see, and what
+/// gets uploaded if something is drawn elsewhere. Reused, so composing does not allocate.
 pub struct DrawList {
     pub rects: Vec<Rect>,
     pub nodes: Vec<Shown>, // parallel to `rects`
     pub glyphs: GlyphList,
+    pub order: u64, // every region shows the order previews up to this revision
+    lifted: bool,   // `top_rects` and `top_glyphs` are what to draw
+    top_rects: Vec<Rect>,
+    top_glyphs: GlyphList,
+    lifts: Vec<Lift>,
     open: Vec<(NodeId, usize)>, // ancestors of the next node, with their index
     skeleton: Scaffold,         // scratch for solving skeletons
 }
@@ -45,6 +60,14 @@ impl DrawList {
                 quads: Vec::with_capacity(MAX_GLYPHS),
                 batches: Vec::with_capacity(MAX_TEXTS),
             },
+            order: 0,
+            lifted: false,
+            top_rects: Vec::with_capacity(MAX_RECTS),
+            top_glyphs: GlyphList {
+                quads: Vec::with_capacity(MAX_GLYPHS),
+                batches: Vec::with_capacity(MAX_TEXTS),
+            },
+            lifts: Vec::with_capacity(MAX_RECTS),
         }
     }
 
@@ -54,6 +77,70 @@ impl DrawList {
         self.open.clear();
         self.glyphs.quads.clear();
         self.glyphs.batches.clear();
+        self.order = 0;
+        self.lifted = false;
+    }
+
+    /// The rects and glyphs to draw.
+    pub fn output(&self) -> (&[Rect], &GlyphList) {
+        if self.lifted {
+            (&self.top_rects, &self.top_glyphs)
+        } else {
+            (&self.rects, &self.glyphs)
+        }
+    }
+
+    /// Apply translate and raise to a copy, so that slots stay as they are.
+    fn lift(&mut self, edits: &Edits) {
+        if !edits.lifts() {
+            return;
+        }
+        self.lifted = true;
+        self.lifts.clear();
+        self.lifts.resize(self.nodes.len(), Lift::default());
+        // outer subtrees come first, so inner ones override them
+        for (i, shown) in self.nodes.iter().enumerate() {
+            let (to, raised) = (edits.position(shown.handle), edits.raised(shown.handle));
+            if to.is_none() && !raised {
+                continue;
+            }
+            let slot = self.rects[i];
+            for lift in &mut self.lifts[i..shown.end as usize] {
+                if let Some((x, y)) = to {
+                    (lift.dx, lift.dy) = (x - slot.x, y - slot.y);
+                }
+                lift.raised |= raised;
+                lift.base.get_or_insert(slot.clip);
+            }
+        }
+        self.top_rects.clear();
+        self.top_glyphs.quads.clear();
+        self.top_glyphs.batches.clear();
+        for raised in [false, true] {
+            for (i, lift) in self.lifts.iter().enumerate() {
+                if lift.raised != raised {
+                    continue;
+                }
+                let mut rect = self.rects[i];
+                (rect.x, rect.y, rect.clip) = (rect.x + lift.dx, rect.y + lift.dy, moved(rect.clip, lift));
+                self.top_rects.push(rect);
+                let owner = i as u32 + 1;
+                let Ok(b) = self.glyphs.batches.binary_search_by_key(&owner, |b| b.rects_end) else { continue };
+                let batch = self.glyphs.batches[b];
+                let start = self.top_glyphs.quads.len() as u32;
+                let quads = &self.glyphs.quads[batch.glyph_start as usize..batch.glyph_end as usize];
+                self.top_glyphs.quads.extend(quads.iter().map(|q| GlyphInst {
+                    rect: [q.rect[0] + lift.dx, q.rect[1] + lift.dy, q.rect[2], q.rect[3]],
+                    clip: moved(q.clip, lift),
+                    ..*q
+                }));
+                self.top_glyphs.batches.push(Batch {
+                    rects_end: self.top_rects.len() as u32,
+                    glyph_start: start,
+                    glyph_end: self.top_glyphs.quads.len() as u32,
+                });
+            }
+        }
     }
 
     /// Append a node in paint order (preorder). False if the list is full.
@@ -77,6 +164,18 @@ impl DrawList {
             self.nodes[i].end = end;
         }
     }
+}
+
+/// The clip of a lifted rect. What clipped the whole subtree stays where it is, or goes if
+/// the subtree is raised; clips inside the subtree move along.
+fn moved(clip: Clip, lift: &Lift) -> Clip {
+    let Some(base) = lift.base else { return clip };
+    let outer = if lift.raised { NO_CLIP } else { base };
+    if clip == base {
+        return outer;
+    }
+    let (x0, y0) = ((clip[0] + lift.dx).max(outer[0]), (clip[1] + lift.dy).max(outer[1]));
+    [x0, y0, (clip[2] + lift.dx).min(outer[2]).max(x0), (clip[3] + lift.dy).min(outer[3]).max(y0)]
 }
 
 /// A scaffold-placed box in the paint of the newest scene and the pending edits.
@@ -113,12 +212,13 @@ pub fn compose(
     out: &mut DrawList,
 ) {
     out.clear();
+    let mut stale = false; // some region does not show the newest order previews
     for at in placed {
         if !at.visible {
             continue;
         }
         let (Some(node), Some(handle)) = (scene.node(at.id), scene.handle(at.id)) else { continue };
-        if !out.push(handle, node.parent, paint(node, at, edits, handle), true) {
+        if !out.push(handle, at.parent, paint(node, at, edits, handle), true) {
             break;
         }
         if !at.region {
@@ -127,7 +227,9 @@ pub fn compose(
         let skeleton = scene.skeleton(at.id);
         // what a region adds must not stay open: old content can name nodes that have moved
         let depth = out.open.len();
-        match cache.choose(handle, node.fallback, skeleton.is_some(), settled) {
+        let (rung, content) = cache.choose(handle, node.fallback, skeleton.is_some(), settled);
+        stale |= content.map_or(at.order != 0, |c| c.inputs.order != at.order);
+        match (rung, content) {
             (rung, Some(content)) => {
                 let old = rung == Rung::ClipOld;
                 append(scene, content, at, !old, edits, out);
@@ -154,7 +256,7 @@ pub fn compose(
                     let (Some(node), Some(handle)) = (scene.node(boxed.id), scene.handle(boxed.id)) else {
                         continue;
                     };
-                    if !out.push(handle, node.parent, paint(node, &boxed, edits, handle), false) {
+                    if !out.push(handle, boxed.parent, paint(node, &boxed, edits, handle), false) {
                         break;
                     }
                 }
@@ -164,6 +266,10 @@ pub fn compose(
         out.close(depth);
     }
     out.close(0);
+    if !stale {
+        out.order = edits.order_rev();
+    }
+    out.lift(edits);
 }
 
 /// Add the content of the region whose own box was pushed last. It may be older than
@@ -251,7 +357,7 @@ mod tests {
         let region = ids[0].0;
         RegionLayout {
             handle: scene.handle(region).unwrap(),
-            inputs: Inputs { rev: scene.revision(region).unwrap(), w, h: 50.0, scale: 1.0 },
+            inputs: Inputs { rev: scene.revision(region).unwrap(), order: 0, w, h: 50.0, scale: 1.0 },
             epoch: 0,
             nodes: ids
                 .iter()
@@ -354,6 +460,28 @@ mod tests {
         assert_eq!(out.glyphs.quads.len(), 1); // the hidden label's text is gone too
         assert_eq!(out.glyphs.quads[0].color, lit.color);
         assert_eq!(out.glyphs.batches, [Batch { rects_end: 3, glyph_start: 0, glyph_end: 1 }]);
+    }
+
+    #[test]
+    fn lifted_nodes_are_drawn_elsewhere_and_keep_their_slot() {
+        let patches = [row_root(), WireNode::new(2, 1), WireNode::new(3, 1)]
+            .map(|node| Patch::Insert { node, before: None, text: None })
+            .to_vec();
+        let scene = SceneVersion::default().apply(&Commit { seq: 1, ack_seq: 0, patches }).unwrap();
+        let mut edits = Edits::default();
+        let card = scene.handle(2).unwrap();
+        edits.frame(card, crate::scene::Change::At(100.0, 5.0));
+        edits.frame(card, crate::scene::Change::Raise);
+        let mut solver = Scaffold::new();
+        solver.solve(&scene, (150.0, 50.0), 1.0, &edits);
+        let (mut cache, mut out) = (RegionCache::new(), DrawList::new());
+        cache.update(&scene, solver.placed(), 1.0, |_| {});
+        compose(&scene, solver.placed(), &mut cache, &edits, 1.0, true, &mut out);
+
+        let (drawn, _) = out.output();
+        assert_eq!((drawn.len(), drawn[2].x, drawn[2].y), (3, 100.0, 5.0));
+        assert_eq!(out.nodes[1].handle, card);
+        assert_ne!((out.rects[1].x, out.rects[1].y), (100.0, 5.0));
     }
 
     #[test]

@@ -53,6 +53,7 @@ pub struct WireNode {
     pub id: NodeId,     // app-assigned, unique, stable across commits
     pub parent: NodeId, // NO_NODE for the single root; array order = sibling order
     pub flags: u32,
+    pub tag: u32, // names a kind of container for `container_at`; 0 is none
     pub kind: u8,
     pub direction: u8,   // DIR_*
     pub wrap: u8,        // 0 nowrap, 1 wrap
@@ -95,6 +96,7 @@ impl WireNode {
             id,
             parent,
             flags: 0,
+            tag: 0,
             kind: NODE_KIND_BOX,
             direction: DIR_ROW,
             wrap: 0,

@@ -268,6 +268,7 @@ fn same_apart_from_paint(a: &WireNode, b: &WireNode) -> bool {
         border_width: a.border_width,
         border_color: a.border_color,
         visible: a.visible,
+        tag: a.tag,
         ..*b
     };
     repainted == *a

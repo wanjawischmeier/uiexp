@@ -103,7 +103,7 @@ impl RegionCache {
         let pass = self.pass;
         for at in placed.iter().filter(|p| p.region) {
             let (Some(handle), Some(rev)) = (scene.handle(at.id), scene.revision(at.id)) else { continue };
-            let wanted = Inputs { rev, w: at.rect.w, h: at.rect.h, scale };
+            let wanted = Inputs { rev, order: at.order, w: at.rect.w, h: at.rect.h, scale };
             let region = self.regions.entry(handle).or_insert(Region {
                 wanted,
                 visible: at.visible,

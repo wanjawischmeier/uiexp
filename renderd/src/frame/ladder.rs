@@ -109,7 +109,7 @@ mod tests {
 
     #[test]
     fn fit_distinguishes_box_and_content() {
-        let wanted = Inputs { rev: 2, w: 10.0, h: 10.0, scale: 1.0 };
+        let wanted = Inputs { rev: 2, order: 0, w: 10.0, h: 10.0, scale: 1.0 };
         assert_eq!(fit(wanted, wanted), Fit::Exact);
         assert_eq!(fit(Inputs { rev: 1, ..wanted }, wanted), Fit::SameBox);
         assert_eq!(fit(Inputs { w: 11.0, ..wanted }, wanted), Fit::OtherBox);

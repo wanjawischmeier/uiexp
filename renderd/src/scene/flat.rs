@@ -1,4 +1,4 @@
-use super::SceneVersion;
+use super::{Reorder, SceneVersion};
 use proto::{program::NodeId, scene::{WireNode, WireText}};
 
 /// A subtree in preorder, for one layout pass: its root is index 0, parents precede
@@ -12,7 +12,13 @@ pub struct FlatScene<'a> {
 
 impl SceneVersion {
     /// The subtree at `root`. O(subtree). Call off the render thread.
+    #[cfg(test)]
     pub fn flatten_from(&self, root: NodeId) -> FlatScene<'_> {
+        self.flatten_with(root, &[])
+    }
+
+    /// `flatten_from`, with the order previews applied.
+    pub fn flatten_with(&self, root: NodeId, reorders: &[Reorder]) -> FlatScene<'_> {
         let mut flat = FlatScene { nodes: Vec::new(), texts: Vec::new(), parent: Vec::new(), children: Vec::new() };
         let mut pending: Vec<(NodeId, Option<usize>)> = vec![(root, None)];
         while let Some((id, parent)) = pending.pop() {
@@ -21,12 +27,13 @@ impl SceneVersion {
             flat.nodes.push(&entry.node);
             flat.texts.push(entry.text.as_ref());
             flat.parent.push(parent);
-            flat.children.push(Vec::with_capacity(entry.children.len()));
+            let children = self.children_with(id, reorders);
+            flat.children.push(Vec::with_capacity(children.len()));
             if let Some(p) = parent {
                 flat.children[p].push(i);
             }
             // skeletons are not content: the render thread draws them itself
-            let content = entry.children.iter().rev().filter(|&&c| !self.is_skeleton_root(c));
+            let content = children.iter().rev().filter(|&&c| !self.is_skeleton_root(c));
             pending.extend(content.map(|&c| (c, Some(i))));
         }
         flat

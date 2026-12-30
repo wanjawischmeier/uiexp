@@ -4,11 +4,14 @@
 mod hit;
 
 use crate::frame::DrawList;
-use crate::scene::{Change, Edits, Handle, SceneVersion};
+use crate::scene::{Change, Edits, Handle, Reorder, SceneVersion};
 use proto::{
     caps::MAX_DEPTH,
-    program::{run, Effect, Host, InputKind, NodeId, Phase, Side, Slots, Value},
-    scene::{WireBehavior, BEHAVIOR_DELEGATED, TRIGGER_CLICK, TRIGGER_DRAG, TRIGGER_HOVER, TRIGGER_KEY},
+    program::{run, Effect, Host, InputKind, NodeId, Phase, Side, Slots, Value, NO_NODE},
+    scene::{
+        WireBehavior, BEHAVIOR_DELEGATED, DIR_COLUMN, LAYOUT_COLUMN, LAYOUT_FLEX, TRIGGER_CLICK,
+        TRIGGER_DRAG, TRIGGER_HOVER, TRIGGER_KEY,
+    },
     EventWriter, Shm,
 };
 use std::{sync::Arc, time::Instant};
@@ -56,6 +59,33 @@ struct Active {
     origin: (f32, f32), // the pointer, at the start or at the press
     started: Instant,
     last: Instant,
+    grabs: Vec<(Handle, (f32, f32))>, // where translated nodes were before the first move
+    gate: Option<Gate>,
+}
+
+/// After a new order preview, the next one has to wait until it is on screen and the pointer
+/// has moved since: otherwise whatever slides under a resting pointer reorders again.
+#[derive(Clone, Copy)]
+struct Gate {
+    rev: u64,
+    seen: Option<(f32, f32)>, // the pointer when the preview showed up
+}
+
+impl Gate {
+    fn shut(&self, pointer: (f32, f32)) -> bool {
+        self.seen.is_none_or(|(x, y)| (pointer.0 - x).abs() + (pointer.1 - y).abs() < 1.0)
+    }
+}
+
+/// The position `node` had when it was first translated.
+fn grabbed(grabs: &mut Vec<(Handle, (f32, f32))>, screen: &DrawList, node: Handle) -> Option<(f32, f32)> {
+    if let Some(&(_, at)) = grabs.iter().find(|g| g.0 == node) {
+        return Some(at);
+    }
+    let i = screen.nodes.iter().position(|n| n.handle == node)?;
+    let at = (screen.rects[i].x, screen.rects[i].y);
+    grabs.push((node, at));
+    Some(at)
 }
 
 /// A button that is held down.
@@ -122,7 +152,7 @@ impl Host for Screen<'_> {
             if !self.edits.visible(handle).unwrap_or(n.visible != 0) {
                 return false;
             }
-            if n.parent == proto::program::NO_NODE {
+            if n.parent == NO_NODE {
                 return true;
             }
             cur = n.parent;
@@ -131,27 +161,64 @@ impl Host for Screen<'_> {
     }
 
     fn prev_sibling(&self, node: NodeId) -> Option<NodeId> {
-        let scene = self.world.scene;
-        let siblings = scene.children(scene.node(node)?.parent)?;
+        let (scene, reorders) = (self.world.scene, self.edits.reorders());
+        let siblings = scene.children_with(scene.parent_with(node, reorders)?, reorders);
         let at = siblings.iter().position(|&s| s == node)?;
         siblings.get(at.checked_sub(1)?).copied()
     }
 
-    // child_at, container_at and side_of come with preview moves
-    fn child_at(&self, _: NodeId, _: f32, _: f32) -> Option<NodeId> {
-        None
+    // The queries below look at slots: translated and raised nodes are where they would be
+    // without that.
+
+    fn child_at(&self, container: NodeId, x: f32, y: f32) -> Option<NodeId> {
+        let screen = self.world.screen;
+        let handle = self.world.scene.handle(container)?;
+        let i = screen.nodes.iter().position(|n| n.live && n.handle == handle)?;
+        let (mut child, mut found) = (i + 1, None);
+        while child < screen.nodes[i].end as usize {
+            let n = &screen.nodes[child];
+            // the barrier has the region's own handle
+            if n.live && n.handle != handle && hit::contains(&screen.rects[child], x, y) {
+                found = Some(n.handle.id);
+            }
+            child = (n.end as usize).max(child + 1);
+        }
+        found
     }
 
-    fn container_at(&self, _: f32, _: f32, _: u32) -> Option<NodeId> {
-        None
+    fn container_at(&self, x: f32, y: f32, tag: u32) -> Option<NodeId> {
+        if tag == 0 {
+            return None;
+        }
+        let screen = self.world.screen;
+        (0..screen.nodes.len()).rev().find_map(|i| {
+            let n = &screen.nodes[i];
+            let tagged = self.world.scene.resolve(n.handle).is_some_and(|w| w.tag == tag);
+            (tagged && n.live && hit::contains(&screen.rects[i], x, y)).then_some(n.handle.id)
+        })
     }
 
     fn over(&self, node: NodeId) -> bool {
         hit::path(self.world.screen, self.pointer.0, self.pointer.1).any(|h| h.id == node)
     }
 
-    fn side_of(&self, _: NodeId, _: NodeId) -> Side {
-        Side::Before
+    /// Among siblings: past `over` in the direction of travel. From elsewhere: the half of
+    /// `over` the pointer is in.
+    fn side_of(&self, over: NodeId, card: NodeId) -> Side {
+        let (scene, reorders) = (self.world.scene, self.edits.reorders());
+        let Some(parent) = scene.parent_with(over, reorders) else { return Side::Before };
+        let siblings = scene.children_with(parent, reorders);
+        let at = |id: NodeId| siblings.iter().position(|&s| s == id);
+        if let (Some(a), Some(b)) = (at(card), at(over)) {
+            return if a < b { Side::After } else { Side::Before };
+        }
+        let column = scene.node(parent).is_some_and(|p| {
+            p.layout == LAYOUT_COLUMN || (p.layout == LAYOUT_FLEX && p.direction == DIR_COLUMN)
+        });
+        let past = self.rect(over).is_some_and(|[x, y, w, h]| {
+            if column { self.pointer.1 > y + h / 2.0 } else { self.pointer.0 > x + w / 2.0 }
+        });
+        if past { Side::After } else { Side::Before }
     }
 }
 
@@ -304,6 +371,11 @@ impl Runtime {
         for slot in [&mut press.click, &mut press.drag] {
             let Some(mut active) = slot.take() else { continue };
             if exists(world, &active) {
+                if let Some(gate) = active.gate.as_mut() {
+                    if gate.seen.is_none() && world.screen.order >= gate.rev {
+                        gate.seen = Some(self.pointer);
+                    }
+                }
                 self.run(&mut active, Phase::Move, world);
                 *slot = Some(active);
             } else {
@@ -355,7 +427,10 @@ impl Runtime {
         self.gestures += 1;
         let slots = Slots::new(&behavior.program);
         let (id, started, last) = (self.gestures, world.now, world.now);
-        let mut active = Active { behavior, pressed, id, slots, origin, started, last };
+        let (grabs, gate) = (Vec::new(), None);
+        let mut active = Active { behavior, pressed, id, slots, origin, started, last, grabs, gate };
+        // before any preview can move its slot
+        grabbed(&mut active.grabs, world.screen, pressed);
         self.run(&mut active, Phase::Start, world);
         Some(active)
     }
@@ -387,22 +462,47 @@ impl Runtime {
             time: world.now.saturating_duration_since(active.started).as_secs_f32(),
             dt,
         };
+        let before = active.slots;
         let effects = &mut self.effects;
         run(&active.behavior.program, phase, &screen, &mut active.slots, |e| effects.push(e));
 
         let mut emitted = None;
+        let mut reorder = None;
         for effect in self.effects.drain(..) {
             let (node, change) = match effect {
                 Effect::SetColor { node, rgba } => (node, Change::Color(rgba)),
                 Effect::SetBorderColor { node, rgba } => (node, Change::Border(rgba)),
                 Effect::SetVisible { node, visible } => (node, Change::Visible(visible)),
                 Effect::SetSize { node, size } => (node, Change::Size(size)),
+                Effect::Raise { node } => (node, Change::Raise),
+                Effect::Translate { node, dx, dy } => {
+                    if let Some(node) = world.scene.handle(node) {
+                        if let Some((x, y)) = grabbed(&mut active.grabs, world.screen, node) {
+                            self.edits.frame(node, Change::At(x + dx, y + dy));
+                        }
+                    }
+                    continue;
+                }
+                Effect::PreviewMove { node, anchor, side } => {
+                    let handles = world.scene.handle(node).zip(world.scene.handle(anchor));
+                    reorder = handles.map(|(node, anchor)| Reorder::Move { node, anchor, side }).or(reorder);
+                    continue;
+                }
+                Effect::PreviewSwap { a, b } => {
+                    let handles = world.scene.handle(a).zip(world.scene.handle(b));
+                    reorder = handles.map(|(a, b)| Reorder::Swap { a, b }).or(reorder);
+                    continue;
+                }
+                Effect::PreviewRemove { node } => {
+                    reorder = world.scene.handle(node).map(|node| Reorder::Remove { node }).or(reorder);
+                    continue;
+                }
                 Effect::Emit { tag, args } => {
                     emitted = Some((tag, args));
                     continue;
                 }
-                // translate, raise, previews and instances are not run yet
-                _ => continue,
+                // instances are not run yet
+                Effect::Instantiate { .. } => continue,
             };
             let Some(node) = world.scene.handle(node) else { continue };
             // paint lasts a frame while the gesture does; sizes are kept
@@ -410,6 +510,17 @@ impl Runtime {
                 self.edits.frame(node, change);
             } else {
                 self.edits.keep(node, change, active.id);
+            }
+        }
+        if let Some(reorder) = reorder.filter(|&r| self.edits.reorder_of(active.id) != Some(r)) {
+            if let Some(region) = world.scene.reorder_region(&reorder) {
+                if phase == Phase::Move && active.gate.is_some_and(|g| g.shut(self.pointer)) {
+                    // not yet: forget what the program noted, so that it asks again
+                    active.slots = before;
+                } else {
+                    self.edits.reorder(active.id, reorder, region);
+                    active.gate = Some(Gate { rev: self.edits.order_rev(), seen: None });
+                }
             }
         }
         emitted

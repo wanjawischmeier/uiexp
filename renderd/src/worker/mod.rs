@@ -9,7 +9,7 @@
 
 use crate::gfx::{Rect, NO_CLIP};
 use crate::layout::layout_region;
-use crate::scene::{FlatScene, Handle, SceneVersion};
+use crate::scene::{FlatScene, Handle, Reorder, SceneVersion};
 use crate::text::{self, AtlasImage, GlyphList, Shaped, TextEngine};
 use log::warn;
 use proto::{caps::MAX_REGIONS, program::NodeId};
@@ -23,7 +23,8 @@ use std::{
 /// What a region's content depends on, apart from the atlas.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Inputs {
-    pub rev: u64, // content revision
+    pub rev: u64,   // content revision
+    pub order: u64, // of the order previews, 0 without any
     pub w: f32,   // the box the scaffold gave the region
     pub h: f32,
     pub scale: f32,
@@ -39,6 +40,7 @@ pub struct Job {
     pub visible: bool, // visible regions go first
     pub budget: Duration, // of a frame: a job that takes longer marks its region as slow
     pub scene: Arc<SceneVersion>,
+    pub reorders: Arc<Vec<Reorder>>,
     pub posted: Instant,
 }
 
@@ -202,9 +204,9 @@ struct Text {
 
 /// The result, and how long the job waited for the text engine. None if the region is gone.
 fn build(job: Job, text: Option<&Mutex<Text>>) -> Option<(RegionResult, Duration)> {
-    let Job { generation, region, inputs, scene, posted, .. } = job;
+    let Job { generation, region, inputs, scene, reorders, posted, .. } = job;
     scene.resolve(region)?;
-    let flat = scene.flatten_from(region.id);
+    let flat = scene.flatten_with(region.id, &reorders);
     let mut waited = Duration::ZERO;
     let (shaped, atlas) = match text {
         Some(text) => {
@@ -296,7 +298,9 @@ fn build_region(
     let mut rects: Vec<Rect> = Vec::with_capacity(n);
     for (i, node) in flat.nodes.iter().enumerate() {
         let handle = scene.handle(node.id).ok_or_else(|| format!("node {} is gone", node.id))?;
-        nodes.push(ContentNode { handle, parent: node.parent, end: ends[i] });
+        // not `node.parent`: a preview may have moved it
+        let parent = flat.parent[i].map_or(node.parent, |p| flat.nodes[p].id);
+        nodes.push(ContentNode { handle, parent, end: ends[i] });
         // parents precede children, so their entries already exist
         let (px, py) = flat.parent[i].map_or((0.0, 0.0), |p| (rects[p].x, rects[p].y));
         let local = solved.rects[i];
@@ -367,10 +371,11 @@ mod tests {
         Job {
             generation: 1,
             region: Handle { id: region as NodeId, generation: region },
-            inputs: Inputs { rev: 1, w, h: 1.0, scale: 1.0 },
+            inputs: Inputs { rev: 1, order: 0, w, h: 1.0, scale: 1.0 },
             visible,
             budget: Duration::ZERO,
             scene: Arc::new(SceneVersion::default()),
+            reorders: Default::default(),
             posted: Instant::now(),
         }
     }
@@ -422,8 +427,8 @@ mod tests {
         let patches = [root, region, child].map(|node| Patch::Insert { node, before: None, text: None });
         let scene = SceneVersion::default().apply(&Commit { seq: 1, ack_seq: 0, patches: patches.to_vec() }).unwrap();
 
-        let inputs = Inputs { rev: 1, w: 300.0, h: 200.0, scale: 1.0 };
-        let job = Job { generation: 7, region: scene.handle(2).unwrap(), inputs, visible: true, budget: Duration::ZERO, scene: Arc::new(scene), posted: Instant::now() };
+        let inputs = Inputs { rev: 1, order: 0, w: 300.0, h: 200.0, scale: 1.0 };
+        let job = Job { generation: 7, region: scene.handle(2).unwrap(), inputs, visible: true, budget: Duration::ZERO, scene: Arc::new(scene), reorders: Default::default(), posted: Instant::now() };
         let (out, _) = build(job, None).unwrap();
         assert_eq!((out.generation, out.layout.inputs), (7, inputs));
         let rects: Vec<_> = out.layout.rects.iter().map(|r| (r.x, r.y, r.w, r.h)).collect();

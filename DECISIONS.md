@@ -333,3 +333,13 @@ These replace the earlier op list, output table and state variables.
 - **Gestures for anti-flicker** are drags only.
 - **Losing focus** cancels like Escape. Escape no longer quits renderd.
 - **Acked edits** stay until the node's region shows content at least as new as the scene that carried the ack.
+
+## Drag and drop (milestone 4)
+
+- **Translate and raise** only change what is drawn. Input and queries see every node in its slot, so a lifted card does not hide what is under it. A translation is relative to the slot the node had when first translated.
+- **Order previews** are move, swap or remove, one per gesture. They change the children that the scaffold solve and the worker read; the scene is untouched. Nodes stay within the scaffold or within one region.
+- **A region's inputs include its previews,** so the old order stays on screen until the new one is laid out.
+- **No oscillation:** the next preview of a gesture waits until the last one is on screen and the pointer has moved since. Until then the program's slot writes of that frame are undone, so it asks again.
+- **Acked previews** are dropped at once; the old layout stays on screen until the app's order is laid out.
+- **`side_of`:** among siblings, past the other in the direction of travel; from elsewhere, the half under the pointer.
+- **Node tags** name containers for `container_at`. 0 is none.

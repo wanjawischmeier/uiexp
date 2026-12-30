@@ -6,7 +6,7 @@ use super::{style::sane, LRect};
 use crate::scene::{Edits, SceneVersion};
 use proto::{
     caps::MAX_NODES,
-    program::NodeId,
+    program::{NodeId, NO_NODE},
     scene::{WireNode, LAYOUT_COLUMN, LAYOUT_GRID, LAYOUT_ROW, LAYOUT_STACK},
 };
 
@@ -53,6 +53,8 @@ pub fn distribute(avail: f32, items: &[Item], out: &mut [f32]) {
 #[derive(Clone, Copy, Debug)]
 pub struct Placed {
     pub id: NodeId,
+    pub parent: NodeId, // with order previews applied
+    pub order: u64,     // regions: of the order previews in the content
     pub rect: LRect,   // absolute, logical px
     pub clip: Clip,    // what `rect` is clipped to: the boxes of all ancestors
     pub visible: bool, // false if this node or an ancestor is hidden
@@ -94,6 +96,8 @@ impl Scaffold {
         let rect = snap(LRect { x: 0.0, y: 0.0, w: sane(window.0), h: sane(window.1) }, scale);
         self.pending.push(Placed {
             id,
+            parent: NO_NODE,
+            order: order_of(scene, edits, id, root),
             rect,
             clip: [0.0, 0.0, rect.w, rect.h],
             visible: shows(scene, edits, id, root),
@@ -108,6 +112,8 @@ impl Scaffold {
         let (Some(parent), Some(node)) = (scene.node(region.id), scene.node(id)) else { return };
         self.pending.push(Placed {
             id,
+            parent: region.id,
+            order: 0,
             rect: snap(shrink(region.rect, parent.padding), scale),
             clip: intersect(region.clip, region.rect),
             visible: region.visible && shows(scene, edits, id, node),
@@ -129,14 +135,17 @@ impl Scaffold {
     }
 
     fn place_children(&mut self, scene: &SceneVersion, parent: &Placed, scale: f32, edits: &Edits) {
-        let (Some(node), Some(ids)) = (scene.node(parent.id), scene.children(parent.id)) else { return };
+        let Some(node) = scene.node(parent.id) else { return };
+        let ids = scene.children_with(parent.id, edits.reorders());
         let children = ids.iter().filter_map(|&id| Some((id, scene.node(id)?)));
         let inner = shrink(parent.rect, node.padding);
         let gap = sane(node.gap);
         let clip = intersect(parent.clip, parent.rect);
-        let visible = parent.visible;
+        let (visible, parent) = (parent.visible, parent.id);
         let place = |id: NodeId, child: &WireNode, rect: LRect| Placed {
             id,
+            parent,
+            order: order_of(scene, edits, id, child),
             rect: snap(rect, scale),
             clip,
             visible: visible && shows(scene, edits, id, child),
@@ -198,6 +207,13 @@ fn shows(scene: &SceneVersion, edits: &Edits, id: NodeId, node: &WireNode) -> bo
     scene.handle(id).and_then(|h| edits.visible(h)).unwrap_or(node.visible != 0)
 }
 
+fn order_of(scene: &SceneVersion, edits: &Edits, id: NodeId, node: &WireNode) -> u64 {
+    match scene.handle(id) {
+        Some(handle) if !node.is_scaffold() => edits.order_key(handle),
+        _ => 0,
+    }
+}
+
 fn shrink(r: LRect, edges: [f32; 4]) -> LRect {
     let [left, top, right, bottom] = edges.map(sane);
     LRect {
@@ -223,7 +239,7 @@ fn snap(r: LRect, scale: f32) -> LRect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proto::{program::NO_NODE, scene::{Commit, Patch}};
+    use proto::scene::{Commit, Patch};
 
     fn scene(nodes: Vec<WireNode>) -> SceneVersion {
         let patches = nodes.into_iter().map(|node| Patch::Insert { node, before: None, text: None }).collect();

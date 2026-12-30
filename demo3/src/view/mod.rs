@@ -1,10 +1,10 @@
 //! A scaffold shell around a flex card grid. A timer changes content; behaviours do the rest:
-//! drag the wall beside the sidebar, hover and click tiles and cards, right-click a card to
-//! close it, press space to swap the page.
+//! drag the wall beside the sidebar, drag cards and tiles to reorder them, hover and click
+//! them, right-click a card to close it, press `a` to add one and space to swap the page.
 
 use sdk::{
-    on_click_child, on_drag, on_hover_child, on_key, AlignItems, Button, Event, Justify, Len, NodeSpec, Num,
-    Patches, Slot, NO_NODE,
+    on_click_child, on_drag, on_drag_child, on_hover_child, on_key, AlignItems, Behavior, Button, Event,
+    Justify, Len, Node, NodeSpec, Num, Patches, Side, Slot, Value, NO_NODE,
 };
 
 const ROOT: u32 = 1; // scaffold column
@@ -33,12 +33,18 @@ const TILE_CLICK: u32 = 3;
 const CARD_HOVER: u32 = 4;
 const CARD_CLOSE: u32 = 5;
 const PAGE_KEY: u32 = 6;
+const CARD_DRAG: u32 = 7;
+const TILE_DRAG: u32 = 8;
+const ADD_KEY: u32 = 9;
 
 // event tags
 const WIDTH: u32 = 1; // the sidebar's new width
 const LIT: u32 = 2;   // the clicked tile
 const CLOSE: u32 = 3; // the card to close
 const FLIP: u32 = 4;
+const MOVE_CARD: u32 = 5; // the card, the anchor and the side of a drop
+const MOVE_TILE: u32 = 6;
+const ADD: u32 = 7;
 
 const HEAVY_TEXT: [&str; 4] = [
     "This region stands for one that is slow to lay out.",
@@ -47,7 +53,6 @@ const HEAVY_TEXT: [&str; 4] = [
     "When only the text changes, the previous layout stays.",
 ];
 
-const MIN_CARDS: usize = 6;
 const MAX_CARDS: usize = 12;
 const TILE_COUNT: u32 = 6;
 
@@ -141,7 +146,42 @@ fn heavy(p: &mut Patches) {
     }
 }
 
+/// Drag a child of `container` to another place among its siblings.
+fn sortable(id: u32, container: u32, tag: u32) -> Behavior {
+    const LAST: Slot<Node> = Slot::new(0); // what the pointer was over
+    const ANCHOR: Slot<Node> = Slot::new(1); // where the preview put the card
+    const SIDE: Slot<Num> = Slot::new(2);
+    on_drag_child(id, container)
+        .on_move(|g| {
+            let card = g.pressed();
+            g.translate(card, g.pointer_dx(), g.pointer_dy());
+            g.raise(card);
+            let over = g.child_at(container, g.pointer_x(), g.pointer_y());
+            let entered = over.exists() & over.ne(g.load(LAST)) & over.ne(card);
+            let side = g.side_of(over, card);
+            g.when(entered).preview_move(card, side, over);
+            g.when(entered).store(ANCHOR, over);
+            g.when(entered).store(SIDE, side);
+            g.store(LAST, over);
+        })
+        .on_release(|g| g.emit(tag, (g.pressed(), g.load(ANCHOR), g.load(SIDE))))
+}
+
+/// Do in `list` what a drop reported. Returns the moved entry and what it now comes before.
+fn drop_in(list: &mut Vec<u32>, id: impl Fn(u32) -> u32, [node, anchor, side]: [Value; 3]) -> Option<(u32, Option<u32>)> {
+    let find = |list: &[u32], v: Value| list.iter().position(|&n| v.node() == Some(id(n)));
+    let n = list[find(&*list, node)?];
+    find(&*list, anchor)?; // the drag may never have been over another one
+    list.retain(|&other| other != n);
+    let at = find(&*list, anchor)? + usize::from(side.num() == Side::After as u8 as f32);
+    list.insert(at, n);
+    Some((id(n), list.get(at + 1).map(|&next| id(next))))
+}
+
 fn behaviors(p: &mut Patches) {
+    p.behavior(sortable(CARD_DRAG, GRID, MOVE_CARD));
+    p.behavior(sortable(TILE_DRAG, TILES, MOVE_TILE));
+    p.behavior(on_key(ADD_KEY, ROOT, 'a').on_release(|g| g.emit(ADD, ())));
     const START: Slot<Num> = Slot::new(0); // the width when the drag began
     p.behavior(
         on_drag(WALL_DRAG, WALL)
@@ -179,6 +219,7 @@ fn tick_label(tick: u64) -> NodeSpec {
 
 pub struct View {
     cards: Vec<u32>, // card numbers in display order
+    tiles: Vec<u32>, // the same for tiles
     next: u32,
     lit_card: Option<u32>,
     lit_tile: u32,
@@ -188,7 +229,7 @@ pub struct View {
 
 impl View {
     pub fn new() -> View {
-        View { cards: Vec::new(), next: 0, lit_card: None, lit_tile: 0, width: SIDEBAR_WIDTH, shown_page: 0 }
+        View { cards: Vec::new(), tiles: (0..TILE_COUNT).collect(), next: 0, lit_card: None, lit_tile: 0, width: SIDEBAR_WIDTH, shown_page: 0 }
     }
 
     pub fn build(&mut self, p: &mut Patches) {
@@ -230,7 +271,8 @@ impl View {
 
     /// Make the scene say what a behaviour showed.
     pub fn event(&mut self, event: &Event, p: &mut Patches) {
-        let Some((tag, [value, ..])) = event.emit else { return };
+        let Some((tag, args)) = event.emit else { return };
+        let value = args[0];
         match tag {
             WIDTH => {
                 self.width = value.num();
@@ -248,6 +290,17 @@ impl View {
                     p.remove(card_id(self.cards.remove(at)));
                 }
             }
+            MOVE_CARD => {
+                if let Some((card, before)) = drop_in(&mut self.cards, card_id, args) {
+                    p.move_to(card, GRID, before);
+                }
+            }
+            MOVE_TILE => {
+                if let Some((tile, before)) = drop_in(&mut self.tiles, tile_id, args) {
+                    p.move_to(tile, TILES, before);
+                }
+            }
+            ADD if self.cards.len() < MAX_CARDS => self.add(p),
             FLIP => {
                 self.shown_page = 1 - self.shown_page;
                 for i in 0..PAGE.len() {
@@ -266,30 +319,15 @@ impl View {
             p.update(heavy_line(HEAVY_CLIP, 0, tick));
         }
 
-        match tick % 4 {
-            // move the last card to the front
-            1 if self.cards.len() > 1 => {
-                let first = self.cards[0];
-                if let Some(last) = self.cards.pop() {
-                    p.move_to(card_id(last), GRID, Some(card_id(first)));
-                    self.cards.insert(0, last);
-                }
+        // highlight the first card
+        if tick % 4 == 0 {
+            if let Some(old) = self.lit_card.filter(|n| self.cards.contains(n)) {
+                p.update(card(old));
             }
-            2 if self.cards.len() < MAX_CARDS => self.add(p),
-            3 if self.cards.len() > MIN_CARDS => {
-                let n = self.cards.remove(0);
-                p.remove(card_id(n));
+            if let Some(&n) = self.cards.first() {
+                p.update(card(n).color(HIGHLIGHT));
+                self.lit_card = Some(n);
             }
-            0 => {
-                if let Some(old) = self.lit_card.filter(|n| self.cards.contains(n)) {
-                    p.update(card(old));
-                }
-                if let Some(&n) = self.cards.first() {
-                    p.update(card(n).color(HIGHLIGHT));
-                    self.lit_card = Some(n);
-                }
-            }
-            _ => {}
         }
     }
 

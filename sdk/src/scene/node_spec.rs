@@ -174,6 +174,11 @@ impl NodeSpec {
         self.0.max_size = max;
         self
     }
+    /// Names a kind of container, for `container_at`. 0 is none.
+    pub fn tag(mut self, tag: u32) -> Self {
+        self.0.tag = tag;
+        self
+    }
     /// Distance from the edges of a scaffold stack.
     pub fn inset(mut self, px: f32) -> Self {
         self.0.inset = [px; 4];

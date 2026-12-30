@@ -13,4 +13,4 @@ mod scaffold;
 mod style;
 
 pub use flex::*;
-pub use scaffold::{intersect, Placed, Scaffold};
+pub use scaffold::{intersect, Clip, Placed, Scaffold};

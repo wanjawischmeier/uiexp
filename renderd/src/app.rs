@@ -283,8 +283,9 @@ impl App {
                 let placed = self.scaffold.placed();
                 let (edits, scale) = (&self.runtime.edits, gfx.scale());
                 frame::compose(scene, placed, &mut self.cache, edits, scale, settled, &mut self.draw);
-                gfx.upload_client(&self.draw.rects, &self.draw.glyphs);
-                self.client_rects = self.draw.rects.len() as u32;
+                let (rects, glyphs) = self.draw.output();
+                gfx.upload_client(rects, glyphs);
+                self.client_rects = rects.len() as u32;
                 self.needs_compose = false;
             }
         }
@@ -389,10 +390,12 @@ impl App {
         }
         if let Some(mut post) = self.layout_worker.post() {
             let (generation, budget) = (self.generation, self.deadline.budget());
+            let reorders = self.runtime.edits.reorders();
             self.cache.requests(scene, self.scaffold.placed(), |region, inputs, visible| {
                 let posted = Instant::now();
                 let scene = scene.clone();
-                post.add(worker::Job { generation, region, inputs, visible, budget, scene, posted });
+                let reorders = reorders.clone();
+                post.add(worker::Job { generation, region, inputs, visible, budget, scene, reorders, posted });
             });
             self.needs_submit = false;
         }
