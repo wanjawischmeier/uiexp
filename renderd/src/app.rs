@@ -79,6 +79,7 @@ pub(crate) struct App {
     needs_solve: bool,  // the scene or the window changed
     needs_submit: bool, // regions need a job
     needs_compose: bool,
+    view: Option<(u64, u64, Arc<SceneVersion>)>, // with instances: of this scene seq and instance revision
     atlas_rev: u64, // of the uploaded atlas
     client_rects: u32,
     stats: Stats,
@@ -112,6 +113,7 @@ impl App {
             needs_solve: false,
             needs_submit: false,
             needs_compose: false,
+            view: None,
             atlas_rev: 0,
             client_rects: 0,
             stats: Stats::default(),
@@ -143,6 +145,8 @@ impl App {
         }
         self.scaffold.clear();
         self.draw.clear();
+        self.draw.forget();
+        self.view = None;
         // if the mailbox is busy, the jobs run and their results are dropped
         if let Some(mut post) = self.layout_worker.post() {
             post.clear();
@@ -244,8 +248,11 @@ impl App {
             self.take_result(result, &mut atlas);
         }
 
-        let scene = self.session.as_ref().and_then(|s| s.inbox.current_arc());
+        let app_scene = self.session.as_ref().and_then(|s| s.inbox.current_arc());
+        let scene = app_scene.as_ref().map(|s| self.with_instances(s));
         self.run_behaviors(scene.as_deref(), start);
+        // behaviours may have added or dropped instances
+        let scene = app_scene.as_ref().map(|s| self.with_instances(s));
         let settled = self.quiet.settled();
         if settled && self.cache.holding() {
             self.needs_compose = true;
@@ -275,6 +282,8 @@ impl App {
             }
             self.layout_worker.retire(worker::Retired::Atlas(atlas));
         }
+        self.draw.set_time(start);
+        self.needs_compose |= self.draw.moving();
         if let Some(scene) = &scene {
             if self.needs_compose {
                 if settled {
@@ -335,6 +344,24 @@ impl App {
         self.stats.work_max_us = self.stats.work_max_us.max(timing.work_us);
         self.stats.acquire_max_us = self.stats.acquire_max_us.max(timing.acquire_us);
         self.stats.present_max_us = self.stats.present_max_us.max(timing.present_us);
+    }
+
+    /// The app's scene with the pending template instances in it.
+    fn with_instances(&mut self, scene: &Arc<SceneVersion>) -> Arc<SceneVersion> {
+        let instances = self.runtime.edits.instances();
+        if instances.len() == 0 {
+            self.view = None;
+            return scene.clone();
+        }
+        let key = (scene.seq(), self.runtime.edits.instance_rev());
+        match &self.view {
+            Some((seq, rev, view)) if (*seq, *rev) == key => view.clone(),
+            _ => {
+                let view = Arc::new(scene.with_instances(instances));
+                self.view = Some((key.0, key.1, view.clone()));
+                view
+            }
+        }
     }
 
     /// Handle the input since the last frame, against what that frame showed.

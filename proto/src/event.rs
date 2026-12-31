@@ -5,7 +5,7 @@
 //! events, and is woken through a futex in the mapping.
 
 use crate::{
-    program::{Value, NO_NODE},
+    program::{NodeId, Value, NO_NODE},
     shm::{Shm, EVENT_OFFSET},
     EVENT_CAPACITY,
 };
@@ -24,8 +24,10 @@ pub(crate) struct WireEvent {
     args: [u32; 3],
     arg_types: [u8; 3], // 0 none, 1 number, 2 bool, 3 node
     flags: u8,
+    instance: u32, // NO_NODE without one
+    _reserved: u32,
 }
-const _: () = assert!(size_of::<WireEvent>() == 32);
+const _: () = assert!(size_of::<WireEvent>() == 40);
 
 /// A behaviour ended. `seq` counts from 1; acknowledge it to let the app's values show
 /// again over what the behaviour changed.
@@ -35,6 +37,9 @@ pub struct Event {
     pub behavior: u32,
     pub cancelled: bool,
     pub emit: Option<(u32, [Value; 3])>, // tag and arguments
+    /// The root of the template instance the behaviour made. It stays on screen until the
+    /// event is acked; the app keeps it by inserting these ids in the commit with the ack.
+    pub instance: Option<NodeId>,
 }
 
 fn encode(v: Value) -> (u8, u32) {
@@ -86,13 +91,21 @@ impl EventWriter {
 
     /// Fill a reserved slot and wake the app. Never blocks. Returns the event's seq, or
     /// None without a reservation.
-    pub fn publish(&mut self, shm: &Shm, behavior: u32, cancelled: bool, emit: Option<(u32, [Value; 3])>) -> Option<u64> {
+    pub fn publish(
+        &mut self,
+        shm: &Shm,
+        behavior: u32,
+        cancelled: bool,
+        emit: Option<(u32, [Value; 3])>,
+        instance: Option<NodeId>,
+    ) -> Option<u64> {
         if self.reserved == 0 {
             return None;
         }
         self.reserved -= 1;
         self.head += 1;
-        let mut event = WireEvent { seq: self.head, behavior, ..WireEvent::default() };
+        let instance = instance.unwrap_or(NO_NODE);
+        let mut event = WireEvent { seq: self.head, behavior, instance, ..WireEvent::default() };
         if cancelled {
             event.flags |= CANCELLED;
         }
@@ -121,14 +134,14 @@ impl Shm {
     }
 
     fn write_event(&self, event: &WireEvent) {
-        let words: [u64; 4] = bytemuck::cast(*event);
+        let words: [u64; 5] = bytemuck::cast(*event);
         for (i, word) in words.into_iter().enumerate() {
             unsafe { ptr::write_volatile(self.event_slot(event.seq).add(i), word) };
         }
     }
 
     fn read_event(&self, seq: u64) -> Event {
-        let mut words = [0u64; 4];
+        let mut words = [0u64; 5];
         for (i, word) in words.iter_mut().enumerate() {
             *word = unsafe { ptr::read_volatile(self.event_slot(seq).add(i)) };
         }
@@ -139,6 +152,7 @@ impl Shm {
             behavior: w.behavior,
             cancelled: w.flags & CANCELLED != 0,
             emit: (w.flags & EMITTED != 0).then_some((w.tag, args)),
+            instance: (w.instance != NO_NODE).then_some(w.instance),
         }
     }
 
@@ -191,15 +205,15 @@ mod tests {
         assert!(writer.reserve(&shm));
 
         let args = [Value::Node(Some(7)), Value::Num(2.5), Value::Bool(true)];
-        assert_eq!(writer.publish(&shm, 4, false, Some((9, args))), Some(1));
-        while writer.publish(&shm, 5, true, None).is_some() {}
+        assert_eq!(writer.publish(&shm, 4, false, Some((9, args)), Some(12)), Some(1));
+        while writer.publish(&shm, 5, true, None, None).is_some() {}
         assert!(!writer.reserve(&shm)); // full until the app reads
 
         shm.wait_events(Duration::from_secs(60)); // returns at once
         let events = shm.take_events();
         assert_eq!(events.len(), EVENT_CAPACITY);
-        assert_eq!(events[0], Event { seq: 1, behavior: 4, cancelled: false, emit: Some((9, args)) });
-        assert_eq!(events[1], Event { seq: 2, behavior: 5, cancelled: true, emit: None });
+        assert_eq!(events[0], Event { seq: 1, behavior: 4, cancelled: false, emit: Some((9, args)), instance: Some(12) });
+        assert_eq!(events[1], Event { seq: 2, behavior: 5, cancelled: true, emit: None, instance: None });
         assert!(shm.take_events().is_empty());
         assert!(writer.reserve(&shm));
         shm.wait_events(Duration::from_millis(1));

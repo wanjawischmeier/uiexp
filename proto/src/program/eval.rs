@@ -12,6 +12,7 @@ pub trait Host {
     fn container_at(&self, x: f32, y: f32, tag: u32) -> Option<NodeId>;
     fn over(&self, node: NodeId) -> bool;
     fn side_of(&self, over: NodeId, card: NodeId) -> Side;
+    fn can_instantiate(&self, template: NodeId) -> bool;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -142,6 +143,8 @@ pub fn run(p: &WireProgram, phase: Phase, host: &impl Host, slots: &mut Slots, m
                 let side = a.node().zip(b.node()).map_or(Side::Before, |(over, card)| host.side_of(over, card));
                 num(side as u8 as f32)
             }
+
+            Op::CanInstantiate => Value::Bool(a.node().is_some_and(|n| host.can_instantiate(n))),
 
             Op::Store => {
                 slots.0[ins.a as usize % MAX_SLOTS] = b;

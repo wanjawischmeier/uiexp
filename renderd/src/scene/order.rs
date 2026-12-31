@@ -25,13 +25,18 @@ impl SceneVersion {
         }
     }
 
-    /// The children of `parent` with the previews applied, oldest first.
+    /// The children of `parent` with the previews applied, oldest first. Templates are left
+    /// out: nothing that reads this lays them out or counts them as siblings.
     pub fn children_with<'a>(&'a self, parent: NodeId, reorders: &[Reorder]) -> Cow<'a, [NodeId]> {
         let base = self.children(parent).unwrap_or(&[]);
-        if reorders.is_empty() {
+        let templates = base.iter().any(|&c| self.is_template(c));
+        if reorders.is_empty() && !templates {
             return Cow::Borrowed(base);
         }
         let mut list = base.to_vec();
+        if templates {
+            list.retain(|&c| !self.is_template(c));
+        }
         for reorder in reorders {
             match *reorder {
                 Reorder::Move { node, anchor, side } => {

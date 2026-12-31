@@ -135,6 +135,7 @@ ops! {
     ContainerAt = 44, // the container tagged imm under the point (a, b)
     Over = 45,        // the pointer is over node a
     SideOf = 46,      // the Side of node a that node b should move to
+    CanInstantiate = 47, // there is a free slot for an instance of template node a
 
     // effects
     Store = 64,     // a: slot; b: value
@@ -164,7 +165,7 @@ impl Op {
             Clamp => &[F, F, F],
             NodeEq | NodeNe | SideOf | PreviewSwap | Instantiate => &[N, N],
             Exists | Rect | Visible | PrevSibling | Over | Raise | SetColor | SetBorderColor
-            | PreviewRemove => &[N],
+            | PreviewRemove | CanInstantiate => &[N],
             And | Or => &[B, B],
             Not => &[B],
             ChildAt | Translate => &[N, F, F],
@@ -182,7 +183,7 @@ impl Op {
             Const | Input | Add | Sub | Mul | Div | Min | Max | Neg | Abs | Clamp | Snap | Rect
             | SideOf => Type::Num,
             ConstBool | Lt | Le | Eq | Ne | NodeEq | NodeNe | Exists | And | Or | Not | Visible
-            | Over => Type::Bool,
+            | Over | CanInstantiate => Type::Bool,
             ConstNode | Pressed | PrevSibling | ChildAt | ContainerAt => Type::Node,
             _ => return None,
         })

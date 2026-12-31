@@ -55,6 +55,9 @@ impl Host for Screen {
     fn over(&self, _: NodeId) -> bool {
         false
     }
+    fn can_instantiate(&self, _: NodeId) -> bool {
+        true
+    }
     fn side_of(&self, _: NodeId, _: NodeId) -> Side {
         Side::After
     }

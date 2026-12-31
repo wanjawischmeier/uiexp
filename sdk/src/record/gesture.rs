@@ -115,6 +115,11 @@ impl Gesture {
     pub fn over(&self, node: impl Into<Node>) -> Bool {
         apply(Op::Over, &[to_node(node)], 0)
     }
+    /// Whether there is a free slot for an instance of this template. Without one,
+    /// `instantiate` does nothing.
+    pub fn can_instantiate(&self, template: NodeId) -> Bool {
+        apply(Op::CanInstantiate, &[to_node(template)], 0)
+    }
     /// The `Side` of `over` that `card` should move to.
     pub fn side_of(&self, over: impl Into<Node>, card: impl Into<Node>) -> Num {
         apply(Op::SideOf, &[to_node(over), to_node(card)], 0)
@@ -197,7 +202,8 @@ impl Effects {
     pub fn preview_remove(&self, node: impl Into<Node>) {
         self.effect(Op::PreviewRemove, [Some(to_node(node)), None, None], 0);
     }
-    /// Add an instance of a template to `parent`, before `before` or at the end.
+    /// Add an instance of a template to `parent`, before `before` or at the end. A gesture
+    /// has one instance, reported in its event.
     pub fn instantiate(&self, template: NodeId, parent: impl Into<Node>, before: impl Into<Node>) {
         let operands = [Some(to_node(parent)), Some(to_node(before)), None];
         self.effect(Op::Instantiate, operands, template);

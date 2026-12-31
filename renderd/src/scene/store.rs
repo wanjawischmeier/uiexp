@@ -1,9 +1,13 @@
 use proto::program::{NodeId, NO_NODE};
 use proto::caps::MAX_DEPTH;
-use proto::scene::{WireBehavior, WireNode, WireText, FLAG_SKELETON};
+use proto::scene::{WireBehavior, WireNode, WireText, FLAG_SKELETON, FLAG_TEMPLATE};
 use std::{collections::HashMap, sync::Arc};
 
 pub(super) const CHUNK_SIZE: usize = 64;
+
+/// The generation of every node with a reserved id, instance or adopted, so that both have
+/// the same handle. Other generations count from 1.
+pub(super) const INSTANCE_GENERATION: u64 = 0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Handle {
@@ -62,17 +66,29 @@ impl SceneVersion {
         let Some(node) = self.node(id) else { return false };
         !node.is_scaffold()
             && (node.parent == NO_NODE || self.node(node.parent).is_some_and(|p| p.is_scaffold()))
-            && !self.in_skeleton(id)
+            && !self.inherits(id, FLAG_SKELETON | FLAG_TEMPLATE)
     }
     pub fn is_skeleton_root(&self, id: NodeId) -> bool {
         self.node(id).is_some_and(|n| n.flags & FLAG_SKELETON != 0)
     }
+    /// The root of a template.
+    pub fn is_template(&self, id: NodeId) -> bool {
+        self.node(id).is_some_and(|n| n.flags & FLAG_TEMPLATE != 0)
+    }
+    /// Whether the node is a template or part of one.
+    pub fn in_template(&self, id: NodeId) -> bool {
+        self.inherits(id, FLAG_TEMPLATE)
+    }
     /// Whether the node is a skeleton or part of one.
     pub fn in_skeleton(&self, id: NodeId) -> bool {
+        self.inherits(id, FLAG_SKELETON)
+    }
+    /// Whether the node or an ancestor has one of these flags.
+    pub(super) fn inherits(&self, id: NodeId, flags: u32) -> bool {
         let mut cur = id;
         for _ in 0..=MAX_DEPTH {
             let Some(node) = self.node(cur) else { return false };
-            if node.flags & FLAG_SKELETON != 0 {
+            if node.flags & flags != 0 {
                 return true;
             }
             cur = node.parent;

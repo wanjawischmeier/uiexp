@@ -9,10 +9,11 @@ use crate::scene::{Edits, Handle, SceneVersion};
 use crate::text::{Batch, GlyphInst, GlyphList, MAX_GLYPHS};
 use crate::worker::RegionLayout;
 use proto::{
-    caps::{MAX_DEPTH, MAX_TEXTS},
+    caps::{MAX_DEPTH, MAX_NODES, MAX_TEXTS},
     program::NodeId,
-    scene::WireNode,
+    scene::{WireNode, FLAG_EASE},
 };
+use std::{collections::HashMap, time::Instant};
 
 /// Drawn over old content that is clipped to a new box: it can't be interacted with.
 const BARRIER: [f32; 4] = [0.45, 0.5, 0.65, 0.3];
@@ -34,6 +35,21 @@ struct Lift {
     base: Option<Clip>, // clip of the lifted subtree it belongs to
 }
 
+/// The time constant of position easing.
+const EASE_SECONDS: f32 = 0.05;
+
+/// Where a child of an easing container was drawn at the last compose.
+#[derive(Clone, Copy)]
+struct Ease {
+    container: Handle,
+    slot: (f32, f32),   // relative to the container
+    at: (f32, f32),     // the slot, on screen
+    offset: (f32, f32), // from the slot to where the node was drawn
+    raised: bool,
+    dragged: bool,      // by a translate, which decides where it is drawn
+    pass: u64,
+}
+
 /// The composed frame: every node in its slot, which is what input and queries see, and what
 /// gets uploaded if something is drawn elsewhere. Reused, so composing does not allocate.
 pub struct DrawList {
@@ -47,12 +63,22 @@ pub struct DrawList {
     lifts: Vec<Lift>,
     open: Vec<(NodeId, usize)>, // ancestors of the next node, with their index
     skeleton: Scaffold,         // scratch for solving skeletons
+    eases: HashMap<Handle, Ease>,
+    now: Option<Instant>,   // of this compose
+    eased: Option<Instant>, // of the last one
+    moving: bool,           // something is on its way to its slot
+    pass: u64,
 }
 
 impl DrawList {
     pub fn new() -> DrawList {
         DrawList {
             skeleton: Scaffold::new(),
+            eases: HashMap::with_capacity(MAX_NODES),
+            now: None,
+            eased: None,
+            moving: false,
+            pass: 0,
             open: Vec::with_capacity(2 * MAX_DEPTH),
             rects: Vec::with_capacity(MAX_RECTS),
             nodes: Vec::with_capacity(MAX_RECTS),
@@ -81,6 +107,22 @@ impl DrawList {
         self.lifted = false;
     }
 
+    /// The time the next `compose` is for. Without one, nothing moves on.
+    pub fn set_time(&mut self, now: Instant) {
+        self.now = Some(now);
+    }
+
+    /// Whether the next frame will look different by itself.
+    pub fn moving(&self) -> bool {
+        self.moving
+    }
+
+    /// Ease nothing from where it is now: the scene is another one.
+    pub fn forget(&mut self) {
+        self.eases.clear();
+        self.moving = false;
+    }
+
     /// The rects and glyphs to draw.
     pub fn output(&self) -> (&[Rect], &GlyphList) {
         if self.lifted {
@@ -90,14 +132,88 @@ impl DrawList {
         }
     }
 
-    /// Apply translate and raise to a copy, so that slots stay as they are.
-    fn lift(&mut self, edits: &Edits) {
-        if !edits.lifts() {
+    /// Offset the children of easing containers from their slots, towards where they were.
+    fn ease(&mut self, scene: &SceneVersion, edits: &Edits) {
+        let dt = match (self.eased, self.now) {
+            (Some(last), Some(now)) => now.saturating_duration_since(last).as_secs_f32(),
+            _ => 0.0,
+        };
+        self.eased = self.now;
+        let keep = (-dt / EASE_SECONDS).exp();
+        self.pass += 1;
+        self.moving = false;
+        for i in 0..self.nodes.len() {
+            let container = self.nodes[i].handle;
+            if !scene.resolve(container).is_some_and(|n| n.flags & FLAG_EASE != 0) {
+                continue;
+            }
+            let mut c = i + 1;
+            while c < self.nodes[i].end as usize {
+                let end = (self.nodes[c].end as usize).max(c + 1);
+                // the barrier has the region's own handle
+                if self.nodes[c].handle != container {
+                    self.ease_child(i, c, end, keep, edits);
+                }
+                c = end;
+            }
+        }
+        let pass = self.pass;
+        self.eases.retain(|_, e| e.pass == pass);
+    }
+
+    /// The child at `c` of the container at `i`. Its subtree ends at `end`.
+    fn ease_child(&mut self, i: usize, c: usize, end: usize, keep: f32, edits: &Edits) {
+        let (slot, origin) = (self.rects[c], self.rects[i]);
+        let (handle, container) = (self.nodes[c].handle, self.nodes[i].handle);
+        let rel = (slot.x - origin.x, slot.y - origin.y);
+        let dragged = edits.position(handle);
+        let last = self.eases.get(&handle).copied();
+        let mut offset = match (dragged, last) {
+            (Some((x, y)), _) => (x - slot.x, y - slot.y),
+            (None, Some(e)) => {
+                // relative to the container, so that moving it as a whole is not eased
+                let was = if e.container == container {
+                    (e.slot.0 - rel.0, e.slot.1 - rel.1)
+                } else {
+                    (e.at.0 - slot.x, e.at.1 - slot.y)
+                };
+                // a drag may have rested for a while: the way back starts now
+                let keep = if e.dragged { 1.0 } else { keep };
+                (was.0 + e.offset.0 * keep, was.1 + e.offset.1 * keep)
+            }
+            (None, None) => (0.0, 0.0),
+        };
+        if dragged.is_none() && offset.0.abs() < 0.5 && offset.1.abs() < 0.5 {
+            offset = (0.0, 0.0);
+        }
+        let raised = match dragged {
+            Some(_) => edits.raised(handle),
+            None => offset != (0.0, 0.0) && last.is_some_and(|e| e.raised),
+        };
+        let at = (slot.x, slot.y);
+        let pass = self.pass;
+        let ease = Ease { container, slot: rel, at, offset, raised, dragged: dragged.is_some(), pass };
+        self.eases.insert(handle, ease);
+        if dragged.is_none() && offset != (0.0, 0.0) {
+            self.moving = true;
+            for lift in &mut self.lifts[c..end] {
+                lift.dx += offset.0.round();
+                lift.dy += offset.1.round();
+                lift.raised |= raised;
+                lift.base.get_or_insert(slot.clip);
+            }
+        }
+    }
+
+    /// Apply easing, translate and raise to a copy, so that slots stay as they are.
+    fn lift(&mut self, scene: &SceneVersion, edits: &Edits) {
+        self.lifts.clear();
+        self.lifts.resize(self.nodes.len(), Lift::default());
+        self.ease(scene, edits);
+        if !self.moving && !edits.lifts() {
             return;
         }
         self.lifted = true;
-        self.lifts.clear();
-        self.lifts.resize(self.nodes.len(), Lift::default());
         // outer subtrees come first, so inner ones override them
         for (i, shown) in self.nodes.iter().enumerate() {
             let (to, raised) = (edits.position(shown.handle), edits.raised(shown.handle));
@@ -269,7 +385,7 @@ pub fn compose(
     if !stale {
         out.order = edits.order_rev();
     }
-    out.lift(edits);
+    out.lift(scene, edits);
 }
 
 /// Add the content of the region whose own box was pushed last. It may be older than
@@ -403,6 +519,35 @@ mod tests {
         assert_eq!((out.rects[3].w, out.rects[3].h), (150.0, 24.0));
         assert_eq!(out.nodes.iter().map(|n| n.live).collect::<Vec<_>>(), [true, true, false, false]);
         assert_eq!(out.nodes.iter().map(|n| n.end).collect::<Vec<_>>(), [4, 4, 4, 4]);
+    }
+
+    #[test]
+    fn children_of_an_easing_container_approach_their_new_place() {
+        use crate::scene::Change;
+        use std::time::Duration;
+
+        let mut root = row_root();
+        root.flags = FLAG_EASE;
+        let mut left = WireNode::new(2, 1);
+        (left.weight, left.min_size, left.max_size) = (0.0, 100.0, 100.0);
+        let mut right = left;
+        right.id = 3;
+        let scene = scene_of(&[root, left, right]);
+        let (mut solver, mut cache, mut out) = (Scaffold::new(), RegionCache::new(), DrawList::new());
+        let mut edits = Edits::default();
+        let start = Instant::now();
+        // (width of the left node, milliseconds, where the right one is drawn)
+        for (width, ms, drawn) in [(100.0, 0, 100.0), (20.0, 0, 100.0), (20.0, 35, 60.0), (20.0, 1000, 20.0)] {
+            edits.begin_frame();
+            edits.frame(scene.handle(2).unwrap(), Change::Size(width));
+            solver.solve(&scene, (300.0, 50.0), 1.0, &edits);
+            cache.update(&scene, solver.placed(), 1.0, |_| {});
+            out.set_time(start + Duration::from_millis(ms));
+            compose(&scene, solver.placed(), &mut cache, &edits, 1.0, true, &mut out);
+            assert_eq!(out.rects[2].x, width); // the slot
+            assert_eq!(out.output().0[2].x, drawn);
+        }
+        assert!(!out.moving());
     }
 
     #[test]

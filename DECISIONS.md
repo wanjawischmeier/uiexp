@@ -343,3 +343,18 @@ These replace the earlier op list, output table and state variables.
 - **Acked previews** are dropped at once; the old layout stays on screen until the app's order is laid out.
 - **`side_of`:** among siblings, past the other in the direction of travel; from elsewhere, the half under the pointer.
 - **Node tags** name containers for `container_at`. 0 is none.
+
+## Templates (milestone 4)
+
+- **A template** is a subtree with a flag. It is never laid out, drawn or counted as a sibling, and behaviours on its own nodes don't reach the copies: use delegated behaviours on the container.
+- **Instances are pending edits.** renderd adds copies to a private version of the app's scene, which everything on screen reads; the app's scene is untouched.
+- **Ids** come from a reserved range and are never reused in a session. The root's id is in the event, the other nodes follow it in preorder. The app adopts them in the commit that acks; reserved ids have a fixed handle generation, so what was laid out for the instance stays.
+- **An acked instance is gone,** adopted or not.
+- **One instance per gesture,** at most `MAX_INSTANCES` unacked. `can_instantiate` lets a behaviour show that there is no free slot.
+- **Instances count** against the node, text and region limits. One that would exceed them, or that puts a scaffold container into a region's content, is not made.
+
+## Position easing (milestone 4)
+
+- **Per container, opt-in,** for its direct children. Visual translation only: slots, hit-testing and queries see the final position.
+- **Measured relative to the container,** so moving it as a whole is not eased.
+- **A node released from a drag** starts from where it was drawn.

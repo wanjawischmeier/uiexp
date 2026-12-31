@@ -200,6 +200,16 @@ impl NodeSpec {
         self.0.fallback = proto::scene::FALLBACK_BLANK;
         self
     }
+    /// Make this subtree a template: never shown, only copied by `instantiate`.
+    pub fn template(mut self) -> Self {
+        self.0.flags |= proto::scene::FLAG_TEMPLATE;
+        self
+    }
+    /// Children glide to new positions instead of jumping there.
+    pub fn ease(mut self) -> Self {
+        self.0.flags |= proto::scene::FLAG_EASE;
+        self
+    }
     /// Make the node take part in hit-testing.
     pub fn hit(mut self) -> Self {
         self.0.flags |= proto::scene::FLAG_HIT;

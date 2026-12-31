@@ -29,6 +29,12 @@ pub const FLAG_HIT: u32 = 1; // node takes part in hit-testing
 // boxes, drawn instead of the content while there is none for the region's box.
 pub const FLAG_SKELETON: u32 = 2;
 
+// The node and its subtree are a template: never laid out or drawn, only copied.
+pub const FLAG_TEMPLATE: u32 = 4;
+
+// The node's children approach new positions instead of jumping there.
+pub const FLAG_EASE: u32 = 8;
+
 // What a region shows when its box changed and no layout for it exists yet.
 pub const FALLBACK_AUTO: u8 = 0; // the skeleton if there is one, else the old content, clipped
 pub const FALLBACK_CLIP_OLD: u8 = 1;

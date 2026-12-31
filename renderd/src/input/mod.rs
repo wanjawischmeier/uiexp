@@ -198,6 +198,10 @@ impl Host for Screen<'_> {
         })
     }
 
+    fn can_instantiate(&self, template: NodeId) -> bool {
+        self.edits.can_instantiate(self.world.scene, template)
+    }
+
     fn over(&self, node: NodeId) -> bool {
         hit::path(self.world.screen, self.pointer.0, self.pointer.1).any(|h| h.id == node)
     }
@@ -442,9 +446,10 @@ impl Runtime {
         if cancelled {
             self.edits.cancel(active.id);
         }
+        let instance = self.edits.instance_of(active.id);
         if emit.is_none() && !self.edits.holds(active.id) {
             self.events.release();
-        } else if let Some(seq) = self.events.publish(world.shm, active.behavior.id, cancelled, emit) {
+        } else if let Some(seq) = self.events.publish(world.shm, active.behavior.id, cancelled, emit, instance) {
             self.edits.seal(active.id, seq);
         }
     }
@@ -468,6 +473,7 @@ impl Runtime {
 
         let mut emitted = None;
         let mut reorder = None;
+        let mut instance = None;
         for effect in self.effects.drain(..) {
             let (node, change) = match effect {
                 Effect::SetColor { node, rgba } => (node, Change::Color(rgba)),
@@ -501,8 +507,10 @@ impl Runtime {
                     emitted = Some((tag, args));
                     continue;
                 }
-                // instances are not run yet
-                Effect::Instantiate { .. } => continue,
+                Effect::Instantiate { template, parent, before } => {
+                    instance = Some((template, parent, before));
+                    continue;
+                }
             };
             let Some(node) = world.scene.handle(node) else { continue };
             // paint lasts a frame while the gesture does; sizes are kept
@@ -511,6 +519,9 @@ impl Runtime {
             } else {
                 self.edits.keep(node, change, active.id);
             }
+        }
+        if let Some((template, parent, before)) = instance {
+            self.edits.instantiate(active.id, world.scene, template, parent, before);
         }
         if let Some(reorder) = reorder.filter(|&r| self.edits.reorder_of(active.id) != Some(r)) {
             if let Some(region) = world.scene.reorder_region(&reorder) {

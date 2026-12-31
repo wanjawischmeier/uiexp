@@ -1,8 +1,11 @@
 //! Pending edits: what behaviours have changed and the app's scene doesn't say yet. renderd
 //! never edits the scene; these sit on top of it, for the scaffold solve and compose.
 
-use super::{Handle, Reorder, SceneVersion};
-use proto::caps::MAX_EDITS;
+use super::{Handle, Instance, Reorder, SceneVersion};
+use proto::{
+    caps::{MAX_EDITS, MAX_INSTANCES, RESERVED_ID},
+    program::NodeId,
+};
 use std::{mem::discriminant, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,6 +42,14 @@ struct Order {
     life: Life,
 }
 
+/// A template instance. It goes when the app acks, having adopted it or not.
+struct Pending {
+    instance: Instance,
+    region: Option<Handle>, // to be laid out again; None: the scaffold does it
+    rev: u64,
+    life: Life,
+}
+
 #[derive(Default)]
 pub struct Edits {
     kept: Vec<(Handle, Change, Life)>,
@@ -48,7 +59,11 @@ pub struct Edits {
     orders: Vec<Order>,
     list: Arc<Vec<Reorder>>, // of `orders`, shared with layout jobs
     seen_list: Arc<Vec<Reorder>>,
-    order_rev: u64, // counts new previews
+    order_rev: u64, // counts new previews and instances
+    instances: Vec<Pending>,
+    instance_rev: u64, // counts changes of `instances`
+    seen_instance_rev: u64,
+    ids_used: u32, // of the reserved range; never reused
 }
 
 fn channels(c: [u8; 4]) -> [f32; 4] {
@@ -109,15 +124,78 @@ impl Edits {
         self.order_rev
     }
 
-    /// Changes whenever the previews in this region's content do. 0 without any.
+    /// Changes whenever the previews and instances in this region's content do. 0 without
+    /// any.
     pub fn order_key(&self, region: Handle) -> u64 {
-        let in_region = self.orders.iter().filter(|o| o.region == Some(region));
-        in_region.fold(0, |key, o| key.wrapping_mul(0x100_0000_01b3) ^ o.rev)
+        let orders = self.orders.iter().map(|o| (o.region, o.rev));
+        let instances = self.instances.iter().map(|p| (p.region, p.rev));
+        let in_region = orders.chain(instances).filter(|e| e.0 == Some(region));
+        in_region.fold(0, |key, (_, rev)| key.wrapping_mul(0x100_0000_01b3) ^ rev)
+    }
+
+    pub fn can_instantiate(&self, scene: &SceneVersion, template: NodeId) -> bool {
+        self.instances.len() < MAX_INSTANCES && scene.is_template(template)
+    }
+
+    /// Set the instance of a running gesture: it has at most one, which keeps its ids while
+    /// the gesture asks for the same template. `scene` includes the pending instances.
+    pub fn instantiate(
+        &mut self,
+        gesture: u64,
+        scene: &SceneVersion,
+        template: NodeId,
+        parent: NodeId,
+        before: Option<NodeId>,
+    ) {
+        let Some((template, parent)) = scene.handle(template).zip(scene.handle(parent)) else { return };
+        let before = before.and_then(|b| scene.handle(b));
+        let life = Life::Gesture(gesture);
+        let at = self.instances.iter().position(|p| p.life == life);
+        let old = at.map(|i| self.instances[i].instance).filter(|o| o.template == template);
+        if old.is_some_and(|o| o.parent == parent && o.before == before) {
+            return;
+        }
+        if at.is_none() && self.instances.len() >= MAX_INSTANCES {
+            return;
+        }
+        let Some(nodes) = scene.plan_instance(template.id, parent.id) else { return };
+        let id = match old {
+            Some(o) => o.id,
+            None => {
+                let end = self.ids_used.checked_add(nodes.len() as u32);
+                let Some(end) = end.filter(|&end| end < u32::MAX - RESERVED_ID) else { return };
+                RESERVED_ID + std::mem::replace(&mut self.ids_used, end)
+            }
+        };
+        self.order_rev += 1;
+        self.instance_rev += 1;
+        let instance = Instance { id, template, parent, before };
+        let pending = Pending { instance, region: scene.region_of(parent.id), rev: self.order_rev, life };
+        match at {
+            Some(i) => self.instances[i] = pending,
+            None => self.instances.push(pending),
+        }
+    }
+
+    pub fn instances(&self) -> impl ExactSizeIterator<Item = Instance> + '_ {
+        self.instances.iter().map(|p| p.instance)
+    }
+
+    pub fn instance_rev(&self) -> u64 {
+        self.instance_rev
+    }
+
+    /// The id of a running gesture's instance.
+    pub fn instance_of(&self, gesture: u64) -> Option<NodeId> {
+        let life = Life::Gesture(gesture);
+        self.instances.iter().find(|p| p.life == life).map(|p| p.instance.id)
     }
 
     pub fn holds(&self, gesture: u64) -> bool {
         let life = Life::Gesture(gesture);
-        self.kept.iter().any(|e| e.2 == life) || self.orders.iter().any(|o| o.life == life)
+        self.kept.iter().any(|e| e.2 == life)
+            || self.orders.iter().any(|o| o.life == life)
+            || self.instances.iter().any(|p| p.life == life)
     }
 
     /// The gesture ended and reported it as event `seq`.
@@ -132,11 +210,19 @@ impl Edits {
                 o.life = Life::Unacked(seq);
             }
         }
+        for p in &mut self.instances {
+            if p.life == Life::Gesture(gesture) {
+                p.life = Life::Unacked(seq);
+            }
+        }
     }
 
     pub fn cancel(&mut self, gesture: u64) {
         self.kept.retain(|e| e.2 != Life::Gesture(gesture));
         self.orders.retain(|o| o.life != Life::Gesture(gesture));
+        let instances = self.instances.len();
+        self.instances.retain(|p| p.life != Life::Gesture(gesture));
+        self.instance_rev += u64::from(self.instances.len() != instances);
         self.sync();
     }
 
@@ -168,6 +254,12 @@ impl Edits {
             };
             exists && !matches!(o.life, Life::Unacked(seq) if scene.ack_seq() >= seq)
         });
+        let instances = self.instances.len();
+        self.instances.retain(|p| {
+            let exists = scene.resolve(p.instance.template).is_some() && scene.resolve(p.instance.parent).is_some();
+            exists && !matches!(p.life, Life::Unacked(seq) if scene.ack_seq() >= seq)
+        });
+        self.instance_rev += u64::from(self.instances.len() != instances);
         self.sync();
     }
 
@@ -177,15 +269,18 @@ impl Edits {
         if reordered {
             self.seen_list = self.list.clone();
         }
+        // either one changes what there is to lay out
+        let structure = reordered || self.instance_rev != self.seen_instance_rev;
+        self.seen_instance_rev = self.instance_rev;
         self.next.clear();
         self.next.extend(self.kept.iter().map(|e| (e.0, e.1)));
         self.next.extend_from_slice(&self.frame);
         if self.next == self.seen {
-            return (reordered, reordered);
+            return (structure, structure);
         }
         let boxes = !self.next.iter().filter(|e| e.1.moves_boxes()).eq(self.seen.iter().filter(|e| e.1.moves_boxes()));
         std::mem::swap(&mut self.next, &mut self.seen);
-        (boxes || reordered, true)
+        (boxes || structure, true)
     }
 
     fn find<T>(&self, node: Handle, pick: impl Fn(Change) -> Option<T>) -> Option<T> {

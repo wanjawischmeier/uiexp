@@ -1,10 +1,10 @@
-use super::store::Entry;
+use super::store::{Entry, INSTANCE_GENERATION};
 use super::{Handle, SceneVersion};
 use proto::{
-    caps::{MAX_BEHAVIORS, MAX_DEPTH, MAX_NODES, MAX_PATCHES, MAX_REGIONS, MAX_SIZE, MAX_TEXTS, MAX_WEIGHT, MIN_WEIGHT},
+    caps::{MAX_BEHAVIORS, MAX_DEPTH, MAX_NODES, MAX_PATCHES, MAX_REGIONS, MAX_SIZE, MAX_TEXTS, MAX_WEIGHT, MIN_WEIGHT, RESERVED_ID},
     program::{validate, NodeId, Reject, NO_NODE},
     scene::{Commit, Patch, WireNode, LAYOUT_COLUMN, LAYOUT_FLEX, LAYOUT_GRID, LAYOUT_ROW, LAYOUT_STACK,
-        NODE_KIND_BOX, NODE_KIND_TEXT, FALLBACK_AUTO, FALLBACK_BLANK, FLAG_SKELETON, WireText,
+        NODE_KIND_BOX, NODE_KIND_TEXT, FALLBACK_AUTO, FALLBACK_BLANK, FLAG_SKELETON, FLAG_TEMPLATE, WireText,
         WireBehavior, BEHAVIOR_DELEGATED, TRIGGER_HOVER},
 };
 use std::sync::Arc;
@@ -19,6 +19,7 @@ pub enum ApplyError {
     Text(NodeId),
     Layout(NodeId),
     Skeleton(NodeId),
+    Template(NodeId),
     Behavior(u32),        // bad settings, or its node does not exist
     Program(u32, Reject), // of this behaviour
     GenerationExhausted,
@@ -47,8 +48,9 @@ impl SceneVersion {
                         return Err(ApplyError::Structure);
                     }
                     next.generation = next.generation.checked_add(1).ok_or(ApplyError::GenerationExhausted)?;
+                    let generation = if node.id >= RESERVED_ID { INSTANCE_GENERATION } else { next.generation };
                     next.allocate(Entry {
-                        handle: Handle { id: node.id, generation: next.generation },
+                        handle: Handle { id: node.id, generation },
                         node, text, children: Arc::new(Vec::new()), rev: 0,
                     });
                     next.attach(node.id, node.parent, before)?;
@@ -99,7 +101,7 @@ impl SceneVersion {
                     if !same_apart_from_paint(&old, &node) {
                         dirty.push((node.id, same_as_region_root(&old, &node)));
                         // joining or leaving the content of the parent region
-                        if (old.flags ^ node.flags) & FLAG_SKELETON != 0 {
+                        if (old.flags ^ node.flags) & (FLAG_SKELETON | FLAG_TEMPLATE) != 0 {
                             dirty.push((node.parent, false));
                         }
                         // the children may start or stop being regions
@@ -149,6 +151,14 @@ impl SceneVersion {
                 let only = next.children(parent).is_some_and(|c| c.iter().filter(|&&c| next.is_skeleton_root(c)).count() == 1);
                 if !next.is_region(parent) || !only { return Err(ApplyError::Skeleton(id)); }
             }
+            let in_template = next.in_template(id);
+            if entry.node.flags & FLAG_TEMPLATE != 0 {
+                let parent = entry.node.parent;
+                if parent == NO_NODE || next.in_skeleton(id) || next.in_template(parent) {
+                    return Err(ApplyError::Template(id));
+                }
+            }
+            if in_template && skeleton_root { return Err(ApplyError::Skeleton(id)); }
             let plain = entry.node.kind == NODE_KIND_BOX && (entry.node.is_scaffold() || entry.children.is_empty());
             if in_skeleton && !plain { return Err(ApplyError::Skeleton(id)); }
             // a skeleton is the one place where scaffolds may sit inside a region
@@ -157,9 +167,9 @@ impl SceneVersion {
                 p => next.entry(p).ok_or(ApplyError::Missing(p))?.node.is_scaffold(),
             };
             if !valid_layout(&entry.node, in_scaffold) { return Err(ApplyError::Layout(id)); }
-            let region = in_scaffold && !in_skeleton && !entry.node.is_scaffold();
+            let region = in_scaffold && !in_skeleton && !in_template && !entry.node.is_scaffold();
             let fallback = entry.node.fallback;
-            if fallback > FALLBACK_BLANK || (fallback != FALLBACK_AUTO && !region) {
+            if fallback > FALLBACK_BLANK || (fallback != FALLBACK_AUTO && !(region || in_template)) {
                 return Err(ApplyError::Layout(id));
             }
             if region { regions += 1; }
@@ -211,8 +221,8 @@ impl SceneVersion {
     fn stamp(&mut self, id: NodeId, root_unaffected: bool, rev: u64) {
         let mut cur = id;
         for _ in 0..=MAX_DEPTH {
-            // nothing in a skeleton is content
-            if self.is_skeleton_root(cur) { return; }
+            // nothing in a skeleton or a template is content
+            if self.is_skeleton_root(cur) || self.is_template(cur) { return; }
             if self.is_region(cur) {
                 // a region's own paint is drawn by the render thread from the newest scene
                 if !(root_unaffected && cur == id) {
