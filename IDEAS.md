@@ -155,3 +155,4 @@ Previous solve, same box: only order or content changed. Keep showing it until t
 
 ## Future ideas
 - only show barrier if region has interaction triggers/behaviours
+- provide a startup layout in a seperate file in a programs folder that the os can immediately show until the app process is ready
