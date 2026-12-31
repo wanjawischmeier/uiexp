@@ -1,6 +1,6 @@
 # renderd handoff: milestone 5-7
 
-Repo `wanjawischmeier/uiexp`, branch **`engine-refactor`** (not `main`). Clone it into your sandboxed environment. `renderd-handoff.md` is still the design; this file adds the current state and what differs from it. Read both, then the source.
+Repo `wanjawischmeier/uiexp`, branch **`engine-refactor`** (not `main`). Clone it into your sandboxed environment. `renderd-handoff.md` is still the design; this file (can also be found in the repo as `renderd-handoff-m5-7.md`) adds what differs from it. Read both, then the source (not in advance, only when you need specific source sections for your current chunk).
 
 ## 1. How to work with me
 
