@@ -3,7 +3,7 @@
 //! The render thread polls that channel with `try_recv`, so it never blocks on IPC.
 
 use log::{debug, error, info, warn};
-use crate::{scene::Ingest, window::Window};
+use crate::{platform::rt::log_memory, scene::Ingest, window::Window};
 use proto::{Hello, Shm};
 use std::{
     fs, io,
@@ -80,6 +80,9 @@ fn accept_loop(listener: UnixListener, tx: Sender<IpcEvent>) {
             continue;
         }
 
+        // What a window costs is the difference to the line logged when its client goes.
+        log_memory(&format!("before session {session} attaches"));
+
         // Single client for now: the newest connection wins.
         if let Some(old) = current.take() {
             warn!("ipc: session {session} replaces the previous client; closing its connection");
@@ -150,5 +153,6 @@ fn watch(mut stream: UnixStream, session: u64, tx: Sender<IpcEvent>) {
             }
         }
     }
+    log_memory(&format!("before session {session} is freed"));
     let _ = tx.send(IpcEvent::Detached { session });
 }

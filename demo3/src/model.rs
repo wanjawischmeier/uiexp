@@ -8,6 +8,7 @@ use crate::view::{
     shell::{self, button, overlay, sidebar, tab, tick_label},
     *,
 };
+use crate::Demo;
 use sdk::{Drag, Event, Intent, Patches, Side, Value};
 use std::time::Duration;
 
@@ -30,7 +31,7 @@ const WIDGETS: [[u32; 4]; 7] = [
 /// The dashboard. The layout is committed when a widget is dropped; while one is dragged,
 /// what renderd shows is worked out from the committed layout and the newest intent, so
 /// dragging back and forth leaves no trace.
-pub struct Dashboard {
+struct Dashboard {
     items: Vec<Item>,
     width: f32,
     live: Option<Drag>,    // from the newest intent
@@ -61,7 +62,7 @@ impl Dashboard {
         self.live.filter(|d| d.gesture > over)
     }
 
-    pub fn intent(&mut self, intent: &Intent) {
+    fn intent(&mut self, intent: &Intent) {
         if let Some(board) = intent.containers.iter().find(|c| c.node == BOARD) {
             self.width = board.w;
         }
@@ -77,7 +78,7 @@ impl Dashboard {
 
     /// Place every widget, if renderd may not have these rects. `ack` is for the commit
     /// that acks a drop, which always carries them.
-    pub fn place(&mut self, p: &mut Patches, ack: bool) {
+    fn place(&mut self, p: &mut Patches, ack: bool) {
         let running = self.running();
         let rects = match &running {
             Some(drag) => self.rects(&self.with(drag)),
@@ -115,7 +116,7 @@ fn drop_in<T: Copy + PartialEq>(
 }
 
 pub struct Model {
-    pub dashboard: Dashboard,
+    dashboard: Dashboard,
     drop_timeout: Option<Duration>,
     cards: Vec<(u32, u32)>, // id and number, in display order
     tiles: Vec<u32>,        // tile numbers in display order
@@ -142,8 +143,10 @@ impl Model {
             shown_page: 0,
         }
     }
+}
 
-    pub fn build(&mut self, p: &mut Patches) {
+impl Demo for Model {
+    fn build(&mut self, p: &mut Patches) {
         shell::build(p, self.width, self.shown_page);
         flex_page::build(p, self.lit_tile, self.shown_page == 0);
         let rects = self.dashboard.rects(&self.dashboard.items);
@@ -160,7 +163,7 @@ impl Model {
 
     /// Make the scene say what a behaviour showed. A drop on the dashboard still needs
     /// `Dashboard::place` in the same commit as the ack.
-    pub fn event(&mut self, event: &Event, p: &mut Patches) {
+    fn event(&mut self, event: &Event, p: &mut Patches) {
         if let Some(drag) = &event.drag {
             self.dashboard.finish(drag, event.cancelled);
         }
@@ -206,7 +209,7 @@ impl Model {
         }
     }
 
-    pub fn step(&mut self, tick: u64, p: &mut Patches) {
+    fn step(&mut self, tick: u64, p: &mut Patches) {
         p.update(tick_label(tick));
         // a content change in an unchanged box
         if tick % 8 == 0 {
@@ -226,6 +229,16 @@ impl Model {
         }
     }
 
+    fn intent(&mut self, intent: &Intent) {
+        self.dashboard.intent(intent);
+    }
+
+    fn place(&mut self, p: &mut Patches, dropped: bool) {
+        self.dashboard.place(p, dropped);
+    }
+}
+
+impl Model {
     fn show_page(&mut self, shown: usize, p: &mut Patches) {
         self.shown_page = shown;
         p.update(flex_page::page(shown == 0));

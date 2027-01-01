@@ -153,3 +153,9 @@ resized meanwhile.
 | `RENDERD_FRAME_BUDGET_MS` | replace the deadline estimate |
 | `demo3 --stall` | the app blocks for 2 s every 5 s |
 | `demo3 --drop-timeout` | dashboard drops give up after 500 ms |
+| `demo3 --stress` | a page that fills the caps; `o` toggles 64 large translucent boxes |
+
+Every second renderd logs `stats:` (frame times), `render:` (compose, upload, GPU time, what
+was drawn) and `layout:` (deadline, jobs, fallbacks). Averages are over the frames that did
+the work, `draws`, `instances` and `area` are the highest of any frame. `memory` lines show
+what is resident and locked before a client attaches and before it is freed.

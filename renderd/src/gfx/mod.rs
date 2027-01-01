@@ -6,8 +6,11 @@
 
 use log::{debug, error, info, warn};
 mod rect;
+mod timer;
 
 pub use rect::{Rect, MAX_RECTS, NO_CLIP};
+use rect::drawn_area;
+use timer::GpuTimer;
 use std::{sync::Arc, time::Duration, time::Instant};
 use winit::window::Window;
 
@@ -22,10 +25,15 @@ const GLYPH_BYTES: u64 = std::mem::size_of::<GlyphInst>() as u64;
 
 const GLYPH_SHADER: &str = include_str!("glyph.wgsl");
 
-pub struct FrameTiming {
+/// What a frame cost. GPU time comes later, from `Gfx::gpu_times`.
+pub struct FrameCost {
     pub acquire_us: u64,
-    pub work_us: u64,
+    pub work_us: u64, // encoding and submitting
     pub present_us: u64,
+    pub uploaded: u64, // bytes, since the previous frame
+    pub draws: u32,
+    pub instances: u32,
+    pub area: f32, // of all instances, clipped, as a multiple of the surface
 }
 
 /// An acquired surface image, to be drawn into and presented.
@@ -50,6 +58,9 @@ pub struct Gfx {
     glyph_instances: wgpu::Buffer,
     glyph_count: u32,
     batches: Vec<Batch>,
+    client_area: f32, // drawn by the client's instances, logical px²
+    uploaded: u64,    // bytes since the last `draw`
+    timer: Option<GpuTimer>,
 }
 
 impl Gfx {
@@ -77,9 +88,12 @@ impl Gfx {
             warn!("gfx: adapter is a CPU/software renderer (llvmpipe?) - this is NOT the iGPU");
         }
 
+        let descriptor = wgpu::DeviceDescriptor {
+            required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
+            ..Default::default()
+        };
         let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
-                .expect("request_device failed");
+            pollster::block_on(adapter.request_device(&descriptor, None)).expect("request_device failed");
         device.on_uncaptured_error(Box::new(|e| error!("gfx: wgpu uncaptured error: {e}")));
 
         let caps = surface.get_capabilities(&adapter);
@@ -289,6 +303,11 @@ impl Gfx {
             mapped_at_creation: false,
         });
 
+        let timer = GpuTimer::new(&device, &queue);
+        if timer.is_none() {
+            info!("gfx: no timestamp queries, GPU time is not measured");
+        }
+
         info!("gfx: initialised in {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
         Gfx {
             window,
@@ -306,6 +325,9 @@ impl Gfx {
             glyph_instances,
             glyph_count: 0,
             batches: Vec::new(),
+            client_area: 0.0,
+            uploaded: 0,
+            timer,
         }
     }
 
@@ -328,14 +350,18 @@ impl Gfx {
 
     /// Upload the client's rects and glyph quads (only called when what is on screen changed).
     pub fn upload_client(&mut self, rects: &[Rect], glyphs: &GlyphList) {
+        let quads = &glyphs.quads[..glyphs.quads.len().min(MAX_GLYPHS)];
         if !rects.is_empty() {
             self.queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(rects));
         }
-        let n = glyphs.quads.len().min(MAX_GLYPHS);
-        if n > 0 {
-            self.queue.write_buffer(&self.glyph_instances, 0, bytemuck::cast_slice(&glyphs.quads[..n]));
+        if !quads.is_empty() {
+            self.queue.write_buffer(&self.glyph_instances, 0, bytemuck::cast_slice(quads));
         }
-        self.glyph_count = n as u32;
+        self.uploaded += (std::mem::size_of_val(rects) + std::mem::size_of_val(quads)) as u64;
+        let size = self.logical_size();
+        self.client_area = rects.iter().map(|r| drawn_area([r.x, r.y, r.w, r.h], r.clip, size)).sum::<f32>()
+            + quads.iter().map(|q| drawn_area(q.rect, q.clip, size)).sum::<f32>();
+        self.glyph_count = quads.len() as u32;
         self.batches.clone_from(&glyphs.batches); // reuses capacity, at most MAX_TEXTS entries
     }
 
@@ -355,6 +381,14 @@ impl Gfx {
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(ATLAS_SIZE), rows_per_image: Some(ATLAS_SIZE) },
             wgpu::Extent3d { width: ATLAS_SIZE, height: ATLAS_SIZE, depth_or_array_layers: 1 },
         );
+        self.uploaded += pixels.len() as u64;
+    }
+
+    /// GPU microseconds of frames that have finished since the last call.
+    pub fn gpu_times(&mut self, report: impl FnMut(u64)) {
+        if let Some(timer) = &mut self.timer {
+            timer.collect(report);
+        }
     }
 
     /// May block until the previous frame is on its way to the screen.
@@ -382,19 +416,22 @@ impl Gfx {
         Some(Frame { surface, acquire_us: t0.elapsed().as_micros() as u64 })
     }
 
-    pub fn draw(&mut self, frame: Frame, client_count: u32, overlay: &[Rect], logical: (f32, f32)) -> FrameTiming {
+    pub fn draw(&mut self, frame: Frame, client_count: u32, overlay: &[Rect], logical: (f32, f32)) -> FrameCost {
         debug_assert!(overlay.len() <= MAX_OVERLAY);
         let Frame { surface: frame, acquire_us } = frame;
         let t1 = Instant::now();
 
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.queue
-            .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&[logical.0, logical.1, 0.0f32, 0.0f32]));
+        let globals = [logical.0, logical.1, 0.0f32, 0.0f32];
+        self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&globals));
+        self.uploaded += (std::mem::size_of_val(&globals) + std::mem::size_of_val(overlay)) as u64;
         if !overlay.is_empty() {
             self.queue
                 .write_buffer(&self.instances, MAX_RECTS as u64 * RECT_BYTES, bytemuck::cast_slice(overlay));
         }
 
+        let mut draws = 0u32;
+        let slot = self.timer.as_ref().and_then(|t| t.free_slot());
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -408,7 +445,7 @@ impl Gfx {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: self.timer.as_ref().zip(slot).map(|(t, slot)| t.writes(slot)),
                 occlusion_query_set: None,
             });
             pass.set_pipeline(&self.pipeline);
@@ -419,6 +456,7 @@ impl Gfx {
                 let end = b.rects_end.min(client_count);
                 if end > r {
                     pass.draw(0..6, r..end);
+                    draws += 1;
                     r = end;
                 }
                 let (gs, ge) = (b.glyph_start, b.glyph_end.min(self.glyph_count));
@@ -427,6 +465,7 @@ impl Gfx {
                     pass.set_bind_group(0, &self.glyph_bind_group, &[]);
                     pass.set_vertex_buffer(0, self.glyph_instances.slice(..));
                     pass.draw(0..6, gs..ge);
+                    draws += 1;
                     pass.set_pipeline(&self.pipeline);
                     pass.set_bind_group(0, &self.bind_group, &[]);
                     pass.set_vertex_buffer(0, self.instances.slice(..));
@@ -434,13 +473,21 @@ impl Gfx {
             }
             if client_count > r {
                 pass.draw(0..6, r..client_count);
+                draws += 1;
             }
             if !overlay.is_empty() {
                 let base = MAX_RECTS as u32;
                 pass.draw(0..6, base..base + overlay.len() as u32);
+                draws += 1;
             }
         }
+        if let Some((timer, slot)) = self.timer.as_ref().zip(slot) {
+            timer.resolve(&mut enc, slot);
+        }
         self.queue.submit(Some(enc.finish()));
+        if let Some((timer, slot)) = self.timer.as_mut().zip(slot) {
+            timer.read_back(slot);
+        }
         let t2 = Instant::now();
 
         self.window.pre_present_notify();
@@ -448,10 +495,15 @@ impl Gfx {
         let t3 = Instant::now();
         self.window.request_redraw();
 
-        FrameTiming {
+        let overlay_area: f32 = overlay.iter().map(|r| drawn_area([r.x, r.y, r.w, r.h], r.clip, logical)).sum();
+        FrameCost {
             acquire_us,
             work_us: (t2 - t1).as_micros() as u64,
             present_us: (t3 - t2).as_micros() as u64,
+            uploaded: std::mem::take(&mut self.uploaded),
+            draws,
+            instances: client_count + self.glyph_count + overlay.len() as u32,
+            area: (self.client_area + overlay_area) / (logical.0 * logical.1).max(1.0),
         }
     }
 

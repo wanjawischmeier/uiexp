@@ -130,11 +130,16 @@ fn report() {
         policy & libc::SCHED_RESET_ON_FORK != 0
     );
 
-    if let Ok(status) = fs::read_to_string("/proc/self/status") {
-        for line in status.lines() {
-            if line.starts_with("VmLck") || line.starts_with("VmRSS") {
-                info!("rt: /proc/self/status {}", line.split_whitespace().collect::<Vec<_>>().join(" "));
-            }
-        }
-    }
+    log_memory("at startup");
+}
+
+/// Log how much memory renderd has resident and locked. Reads /proc, so not for the render
+/// thread while it draws.
+pub fn log_memory(when: &str) {
+    let Ok(status) = fs::read_to_string("/proc/self/status") else { return };
+    let kb = |name: &str| {
+        let line = status.lines().find_map(|l| l.strip_prefix(name))?;
+        line.trim_start_matches(':').split_whitespace().next()?.parse::<u64>().ok()
+    };
+    info!("memory {when}: VmRSS={} kB VmLck={} kB", kb("VmRSS").unwrap_or(0), kb("VmLck").unwrap_or(0));
 }

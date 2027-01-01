@@ -195,22 +195,32 @@ impl App {
 
         // 4. compose
         let drawing = Instant::now();
+        let mut upload = Duration::ZERO;
         if let Some(atlas) = atlas {
             if atlas.rev > self.atlas_rev && !atlas.pixels.is_empty() {
                 gfx.upload_atlas(&atlas.pixels);
+                upload += drawing.elapsed();
+                self.stats.atlas_uploads += 1;
                 self.atlas_rev = atlas.rev;
             }
             self.layout_worker.retire(worker::Retired::Atlas(atlas));
         }
         let mut client_rects = 0;
         if let Some(w) = self.window.as_mut() {
+            let composing = Instant::now();
             let composed =
                 w.compose(scene.as_deref(), settled, scale, start, &self.layout_worker, &mut self.stats);
             let (rects, glyphs) = w.draw.output();
             if composed {
+                let uploading = Instant::now();
+                self.stats.compose.add((uploading - composing).as_micros() as u64);
                 gfx.upload_client(rects, glyphs);
+                upload += uploading.elapsed();
             }
             client_rects = rects.len() as u32;
+        }
+        if !upload.is_zero() {
+            self.stats.upload.add(upload.as_micros() as u64);
         }
 
         // 5. renderd -> client state; the window is at the surface's origin
@@ -239,14 +249,21 @@ impl App {
         ];
 
         // 7. draw
-        let timing = gfx.draw(surface, client_rects, &overlay, size);
+        let cost = gfx.draw(surface, client_rects, &overlay, size);
         self.deadline.observe_draw(drawing.elapsed());
         self.total_frames += 1;
         self.stats.frames += 1;
-        self.stats.work_sum_us += timing.work_us;
-        self.stats.work_max_us = self.stats.work_max_us.max(timing.work_us);
-        self.stats.acquire_max_us = self.stats.acquire_max_us.max(timing.acquire_us);
-        self.stats.present_max_us = self.stats.present_max_us.max(timing.present_us);
+        let stats = &mut self.stats;
+        stats.work_sum_us += cost.work_us;
+        stats.work_max_us = stats.work_max_us.max(cost.work_us);
+        stats.acquire_max_us = stats.acquire_max_us.max(cost.acquire_us);
+        stats.present_max_us = stats.present_max_us.max(cost.present_us);
+        stats.uploaded_sum += cost.uploaded;
+        stats.uploaded_max = stats.uploaded_max.max(cost.uploaded);
+        stats.draws_max = stats.draws_max.max(cost.draws);
+        stats.instances_max = stats.instances_max.max(cost.instances);
+        stats.area_max = stats.area_max.max(cost.area);
+        gfx.gpu_times(|us| stats.gpu.add(us));
     }
 
     fn update_refresh_rate(&mut self) {
@@ -286,6 +303,18 @@ impl App {
             seq,
             rects,
             st.updates,
+        );
+        info!(
+            "render: compose_us {} | upload_us {} | gpu_us {} | upload_kb total={:.1} max={:.1} atlas={} | draws={} instances={} area={:.2}",
+            st.compose,
+            st.upload,
+            st.gpu,
+            st.uploaded_sum as f64 / 1024.0,
+            st.uploaded_max as f64 / 1024.0,
+            st.atlas_uploads,
+            st.draws_max,
+            st.instances_max,
+            st.area_max,
         );
         // regions that were not on their final layout in some frames
         let degraded: Vec<String> = st

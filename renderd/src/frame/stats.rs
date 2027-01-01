@@ -6,6 +6,29 @@ use std::time::Duration;
 
 pub const RUNGS: [&str; 5] = ["final", "previous", "skeleton", "clip_old", "blank"]; // as `Rung`
 
+/// Microseconds of something that does not happen in every frame.
+#[derive(Default)]
+pub struct Series {
+    count: u32,
+    sum: u64,
+    max: u64,
+}
+
+impl Series {
+    pub fn add(&mut self, us: u64) {
+        self.count += 1;
+        self.sum += us;
+        self.max = self.max.max(us);
+    }
+}
+
+impl std::fmt::Display for Series {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let avg = self.sum / self.count.max(1) as u64;
+        write!(f, "n={} avg={avg} max={}", self.count, self.max)
+    }
+}
+
 #[derive(Default)]
 pub struct Stats {
     pub frames: u32,
@@ -16,6 +39,15 @@ pub struct Stats {
     pub work_max_us: u64,
     pub acquire_max_us: u64,
     pub present_max_us: u64,
+    pub compose: Series, // frames that composed
+    pub upload: Series,  // frames that uploaded client content
+    pub gpu: Series,     // frames whose GPU time has arrived
+    pub atlas_uploads: u32,
+    pub uploaded_sum: u64, // bytes
+    pub uploaded_max: u64, // of one frame, as all below
+    pub draws_max: u32,
+    pub instances_max: u32,
+    pub area_max: f32,
     pub updates: u32,
     pub missed_deadlines: u32,
     pub jobs: u32,
