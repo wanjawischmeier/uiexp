@@ -16,6 +16,16 @@ autoinstall:
   late-commands:
     - curtin in-target -- systemctl mask getty@tty1.service
     - curtin in-target -- systemctl mask systemd-networkd-wait-online.service
+    - mkdir -p /target/var/local/plymouth-deps
+    - cp /cdrom/plymouth/deps/*.deb /target/var/local/plymouth-deps/
+    - curtin in-target --target=/target -- sh -c 'apt-get install -y /var/local/plymouth-deps/*.deb'
+    - mkdir -p /target/usr/share/plymouth/themes/cuts
+    - cp -a /cdrom/plymouth/theme/. /target/usr/share/plymouth/themes/cuts/
+    - curtin in-target --target=/target -- update-alternatives --install /usr/share/plymouth/themes/default.plymouth default.plymouth /usr/share/plymouth/themes/cuts/cuts.plymouth 100
+    - curtin in-target --target=/target -- update-alternatives --set default.plymouth /usr/share/plymouth/themes/cuts/cuts.plymouth
+    - curtin in-target --target=/target -- update-initramfs -u -k all
+    - curtin in-target --target=/target -- sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"/' /etc/default/grub
+    - curtin in-target --target=/target -- update-grub
     - mkdir -p /target/var/local/snaps
     - cp /cdrom/snaps/*.snap /target/var/local/snaps/
     - cp /cdrom/snaps/*.assert /target/var/local/snaps/
