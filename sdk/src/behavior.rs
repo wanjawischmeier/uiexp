@@ -1,6 +1,7 @@
 use crate::{record::tape, Gesture, SdkError};
 use proto::program::{validate, Instr, NodeId, Phase, Reject, Type, WireProgram, MAX_SLOTS};
 use proto::scene::{WireBehavior, BEHAVIOR_DELEGATED, BEHAVIOR_INTENTS, TRIGGER_CLICK, TRIGGER_DRAG, TRIGGER_HOVER, TRIGGER_KEY};
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Button {
@@ -76,9 +77,16 @@ impl Behavior {
     }
 
     /// For a drag that moves a child of an app-placed container: renderd reports where it
-    /// is (`Client::intent`), and its event carries the drop.
+    /// is (`Client::intent`), and its event carries the drop. The program still has to
+    /// translate the child; it then stays where it is released until the app acks.
     pub fn intents(mut self) -> Self {
         self.wire.flags |= BEHAVIOR_INTENTS;
+        self
+    }
+
+    /// With `intents`: let a dropped child go back if the app has not acked after `wait`.
+    pub fn drop_timeout(mut self, wait: Duration) -> Self {
+        self.wire.drop_timeout_ms = wait.as_millis().clamp(1, u32::MAX as u128) as u32;
         self
     }
 

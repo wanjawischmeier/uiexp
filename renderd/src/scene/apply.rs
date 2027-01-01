@@ -6,7 +6,7 @@ use proto::{
     scene::{Commit, Patch, WireNode, LAYOUT_COLUMN, LAYOUT_FLEX, LAYOUT_GRID, LAYOUT_PLACED,
         LAYOUT_ROW, LAYOUT_STACK,
         NODE_KIND_BOX, NODE_KIND_TEXT, FALLBACK_AUTO, FALLBACK_BLANK, FLAG_SKELETON, FLAG_TEMPLATE, WireText,
-        WireBehavior, BEHAVIOR_DELEGATED, TRIGGER_HOVER},
+        WireBehavior, BEHAVIOR_DELEGATED, BEHAVIOR_INTENTS, TRIGGER_DRAG, TRIGGER_HOVER},
 };
 use std::sync::Arc;
 
@@ -133,7 +133,7 @@ impl SceneVersion {
                         dirty.push((node, false));
                     }
                 }
-                // nothing to check it against until renderd sends drags
+                // ingest has already dropped what an outdated answer placed
                 Patch::Answer { .. } => {}
                 Patch::RemoveBehavior { id } => {
                     if next.behaviors.iter().any(|b| b.id == id) {
@@ -216,7 +216,9 @@ impl SceneVersion {
 
     fn set_behavior(&mut self, behavior: &WireBehavior) -> Result<(), ApplyError> {
         let b = behavior;
-        if b.trigger > TRIGGER_HOVER || b.button > 2 || b.flags & !BEHAVIOR_DELEGATED != 0
+        if b.trigger > TRIGGER_HOVER || b.button > 2
+            || b.flags & !(BEHAVIOR_DELEGATED | BEHAVIOR_INTENTS) != 0
+            || (b.flags & BEHAVIOR_INTENTS != 0 && b.trigger != TRIGGER_DRAG)
             || !(b.slop_px.is_finite() && b.slop_px >= 0.0)
         {
             return Err(ApplyError::Behavior(b.id));
@@ -388,7 +390,6 @@ mod tests {
     #[test]
     fn behaviors_are_checked_and_live_as_long_as_their_node() {
         use proto::program::{Instr, Op, WireProgram};
-        use proto::scene::TRIGGER_DRAG;
 
         let behavior = |id, node, code: &[Instr]| {
             let program = WireProgram::from_parts([&[], code, &[], &[]], &[]).unwrap();

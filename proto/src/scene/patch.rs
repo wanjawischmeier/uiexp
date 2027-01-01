@@ -12,8 +12,9 @@ pub enum Patch {
     SetBehavior(Box<WireBehavior>), // adds, or replaces the one with the same id
     RemoveBehavior { id: u32 },     // unknown ids are ignored
     Place { node: NodeId, rect: [f32; 4] }, // x, y, w, h: see `WireNode::place`
-    /// The `Place` patches of this commit answer this drag. renderd ignores them if the drag
-    /// is outdated, so they should hold every rect that drag may have changed.
+    /// The `Place` patches of this commit answer this drag. renderd ignores them if a newer
+    /// drag has started and the commit acks nothing new, so they should hold every rect that
+    /// drag may have changed.
     Answer { gesture: u64, seq: u64 },
 }
 

@@ -14,8 +14,8 @@ pub enum Change {
     Border([u8; 4]),
     Visible(bool),
     Size(f32), // along the scaffold row or column
-    At(f32, f32), // draw the subtree with its box here; frame only
-    Raise,        // draw the subtree on top; frame only
+    At(f32, f32), // draw the subtree with its box here; kept only for a dropped card
+    Raise,        // draw the subtree on top; likewise
 }
 
 impl Change {
@@ -226,6 +226,19 @@ impl Edits {
         self.sync();
     }
 
+    /// Stop waiting for the app to ack event `seq` before a dropped card goes back.
+    pub fn give_up(&mut self, seq: u64) {
+        self.kept.retain(|e| !(e.2 == Life::Unacked(seq) && matches!(e.1, Change::At(..) | Change::Raise)));
+    }
+
+    /// Where a dropped card is held.
+    pub fn held(&self, node: Handle) -> Option<(f32, f32)> {
+        self.kept.iter().rev().find_map(|&(n, change, _)| match change {
+            Change::At(x, y) if n == node => Some((x, y)),
+            _ => None,
+        })
+    }
+
     /// Drop what the app has acked and now shows itself. `shown` is the revision of the
     /// content a region has on screen, None if it has none that could be out of date.
     pub fn settle(&mut self, scene: &SceneVersion, shown: impl Fn(Handle) -> Option<u64>) {
@@ -323,7 +336,9 @@ impl Edits {
 
     /// Whether anything is drawn away from its slot or out of order.
     pub fn lifts(&self) -> bool {
-        self.frame.iter().any(|e| matches!(e.1, Change::At(..) | Change::Raise))
+        let kept = self.kept.iter().map(|e| &e.1);
+        let mut changes = self.frame.iter().map(|e| &e.1).chain(kept);
+        changes.any(|c| matches!(c, Change::At(..) | Change::Raise))
     }
 
     pub fn size(&self, node: Handle) -> Option<f32> {

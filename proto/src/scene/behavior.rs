@@ -24,6 +24,9 @@ pub struct WireBehavior {
     pub _pad: u8,
     pub slop_px: f32, // pointer movement before a drag starts
     pub key: u32,     // TRIGGER_KEY: the character
+    /// BEHAVIOR_INTENTS: how long a dropped card waits for the app's ack. 0: for as long
+    /// as it takes.
+    pub drop_timeout_ms: u32,
     pub program: WireProgram,
 }
 

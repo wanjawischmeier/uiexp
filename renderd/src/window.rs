@@ -22,7 +22,7 @@ pub struct Window {
     pub shm: Arc<Shm>,
     pub seq: u64, // newest scene seen by the render thread
     pub last_update: Option<Instant>,
-    _ingest: Ingest,
+    ingest: Ingest,
     inbox: SceneInbox,
     scaffold: Scaffold,        // boxes of the current scene version
     cache: frame::RegionCache, // newest region contents
@@ -47,7 +47,7 @@ impl Window {
             shm,
             seq: 0,
             last_update: None,
-            _ingest: ingest,
+            ingest,
             inbox,
             scaffold: Scaffold::new(),
             cache: frame::RegionCache::new(),
@@ -207,7 +207,7 @@ impl Window {
 
     /// renderd -> client state. `pointer` is relative to the window.
     pub fn publish(&mut self, size: (f32, f32), pointer: (f32, f32), buttons: u32, frames: u64, dropped: u64) {
-        self.intents.publish(&self.shm, &self.containers, None);
+        self.intents.publish(&self.shm, &self.containers, self.runtime.drag());
         self.shm.set_window(size.0 as u32, size.1 as u32);
         self.shm.set_mouse(pointer.0, pointer.1, buttons);
         self.shm.header().frames_presented.store(frames, Ordering::Relaxed);
@@ -246,6 +246,7 @@ impl Window {
         if let Some(scene) = scene {
             let world = input::World { scene, screen: &self.draw, shm: &self.shm, now };
             self.runtime.step(&self.inputs, &world);
+            self.ingest.set_newest_drag(self.runtime.newest_drag());
             let cache = &self.cache;
             self.runtime.edits.settle(scene, |region| cache.content_rev(region));
         } else {

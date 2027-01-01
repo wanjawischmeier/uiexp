@@ -53,8 +53,9 @@ impl Patches {
         self
     }
 
-    /// The `place` calls of this commit answer `drag`. renderd ignores them if the drag is
-    /// outdated by then, so place everything that it may have moved.
+    /// The `place` calls of this commit answer `drag`. renderd ignores them if a newer drag
+    /// has started by then and the commit acks nothing new, so place everything that `drag`
+    /// may have moved.
     pub fn answer(&mut self, drag: &Drag) -> &mut Self {
         self.list.push(Patch::Answer { gesture: drag.gesture, seq: drag.seq });
         self
