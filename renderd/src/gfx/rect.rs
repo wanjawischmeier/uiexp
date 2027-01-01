@@ -1,14 +1,12 @@
-use bytemuck::{Pod, Zeroable};
-
-/// Instance capacity for client content: one rect per node, and a barrier per region.
+/// Of a window: one per node, and a barrier per region.
 pub const MAX_RECTS: usize = proto::caps::MAX_NODES + proto::caps::MAX_REGIONS;
 
 /// Clip bounds (min x, min y, max x, max y) that cut nothing off.
 pub const NO_CLIP: [f32; 4] = [-1.0e9, -1.0e9, 1.0e9, 1.0e9];
 
 /// A filled rectangle in logical pixels, colour is non-premultiplied sRGB-as-authored RGBA.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+/// It is drawn as an `Instance`.
+#[derive(Clone, Copy, Debug)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,
@@ -36,8 +34,6 @@ impl Default for Rect {
         }
     }
 }
-
-const _: () = assert!(std::mem::size_of::<Rect>() == 72);
 
 /// How much of the rect x, y, w, h is left after clipping to `clip` and to the surface.
 pub fn drawn_area([x, y, w, h]: [f32; 4], clip: [f32; 4], surface: (f32, f32)) -> f32 {

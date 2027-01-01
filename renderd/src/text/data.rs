@@ -14,7 +14,8 @@ pub enum GlyphKind {
 /// Atlas slot, in logical px (the bitmap is `scale` times larger in physical px).
 #[derive(Clone, Copy, Debug)]
 pub struct Slot {
-    pub uv: [f32; 4], // u0 v0 u1 v1
+    pub uv: [u16; 4], // x0 y0 x1 y1, atlas texels
+    pub layer: u16,   // of the atlas
     pub w: f32,
     pub h: f32,
     pub left: f32, // bitmap origin relative to the pen; y is relative to the baseline, down
@@ -48,29 +49,28 @@ pub struct Shaped {
     pub bidi: bool, // any glyph with level > 0: lines need visual reordering
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-pub struct GlyphInst {
+/// A glyph to draw.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glyph {
     pub rect: [f32; 4], // x y w h, logical px
-    pub uv: [f32; 4],
+    pub uv: [u16; 4],   // as in `Slot`
+    pub layer: u16,
+}
+
+/// The glyphs of one text node, painted right after its rect.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextRun {
+    pub node: u32, // index of its rect
+    pub start: u32,
+    pub end: u32,
     pub color: [f32; 4],
     pub clip: [f32; 4], // min x, min y, max x, max y
 }
 
-/// Paint-order interleaving: draw rect instances `[previous rects_end, rects_end)`, then the
-/// glyph quads `[glyph_start, glyph_end)`. One batch per visible text node, so at most
-/// MAX_TEXTS batches.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Batch {
-    pub rects_end: u32,
-    pub glyph_start: u32,
-    pub glyph_end: u32,
-}
-
 #[derive(Clone, Default)]
 pub struct GlyphList {
-    pub quads: Vec<GlyphInst>,
-    pub batches: Vec<Batch>,
+    pub glyphs: Vec<Glyph>,
+    pub runs: Vec<TextRun>, // in paint order
 }
 
 #[derive(Clone)]

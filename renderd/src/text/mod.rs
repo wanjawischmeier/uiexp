@@ -16,7 +16,6 @@
 //! spaces or mid-word).
 
 use ab_glyph::{point, Font, FontRef, GlyphId, PxScale};
-use bytemuck::{Pod, Zeroable};
 use log::{info, warn};
 use proto::scene::{WireText, MAX_TEXTS, MAX_TEXT_BYTES, TEXT_ALIGN_MASK, TEXT_ALIGN_SHIFT, TEXT_WRAP};
 use crate::gfx::{Rect, NO_CLIP};
@@ -24,7 +23,7 @@ use std::{collections::HashMap, ops::Range, sync::Arc};
 use unicode_bidi::BidiInfo;
 
 pub const ATLAS_SIZE: u32 = 1024;
-pub const MAX_GLYPHS: usize = 8192; // quads per frame
+pub const MAX_GLYPHS: usize = 8192; // of a window
 pub const MAX_RUN_GLYPHS: usize = 256; // glyphs per text node (shaping output is truncated)
 const MAX_FONTS: usize = 6;
 const _: () = assert!(MAX_GLYPHS >= MAX_TEXTS * MAX_TEXT_BYTES);

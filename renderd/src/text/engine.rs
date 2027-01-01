@@ -236,14 +236,14 @@ impl TextEngine {
     /// real space. Right after a reset this is false, so a scene that cannot fit never makes
     /// regions invalidate each other forever.
     fn worth_resetting(&self, current: &[Arc<Shaped>]) -> bool {
-        let live: HashSet<[u32; 4]> = self
+        let live: HashSet<(u16, [u16; 4])> = self
             .used
             .values()
             .flatten()
             .chain(current)
             .flat_map(|run| &run.glyphs)
             .filter_map(|g| g.slot)
-            .map(|s| s.uv.map(f32::to_bits))
+            .map(|s| (s.layer, s.uv))
             .collect();
         let cached = self.cache.values().filter(|s| s.is_some()).count();
         live.len() * 4 < cached * 3
@@ -398,10 +398,10 @@ impl TextEngine {
                 img.pixels[((ay + y) * ATLAS_SIZE + ax + x) as usize] = (c.clamp(0.0, 1.0) * 255.0).round() as u8;
             }
         });
-        let s = ATLAS_SIZE as f32;
         let inv = 1.0 / self.scale; // bitmap is physical px, the slot is logical
         Ok(Some(Slot {
-            uv: [ax as f32 / s, ay as f32 / s, (ax + w) as f32 / s, (ay + h) as f32 / s],
+            uv: [ax, ay, ax + w, ay + h].map(|v| v as u16),
+            layer: 0,
             w: w as f32 * inv,
             h: h as f32 * inv,
             left: b.min.x * inv,

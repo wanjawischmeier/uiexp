@@ -60,7 +60,7 @@ pub struct RegionLayout {
     pub epoch: u64,        // of the atlas the glyph UVs refer to
     pub nodes: Vec<ContentNode>, // preorder, [0] is the region node itself
     pub rects: Vec<Rect>,        // parallel to `nodes`
-    pub glyphs: GlyphList, // batches index into `rects`
+    pub glyphs: GlyphList, // runs index into `rects`
 }
 
 pub struct RegionResult {

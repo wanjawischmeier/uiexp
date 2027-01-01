@@ -1,12 +1,12 @@
 //! Builds the draw list: scaffold boxes, with each region's content moved into its box and
 //! clipped to it, or the region's fallback. Paint and visibility come from the newest scene,
-//! so they don't wait for the worker. Cost is bounded by MAX_RECTS rects and MAX_GLYPHS quads.
+//! so they don't wait for the worker. Cost is bounded by MAX_RECTS rects and MAX_GLYPHS glyphs.
 
 use super::{ladder::Rung, RegionCache};
-use crate::gfx::{Rect, MAX_RECTS, NO_CLIP};
+use crate::gfx::{rgba8, Entry, Instance, Rect, MAX_ENTRIES, MAX_QUADS, MAX_RECTS, NO_CLIP};
 use crate::layout::{intersect, Clip, Placed, Scaffold};
 use crate::scene::{Edits, Handle, SceneVersion};
-use crate::text::{Batch, GlyphInst, GlyphList, MAX_GLYPHS};
+use crate::text::{Glyph, GlyphList, TextRun, MAX_GLYPHS};
 use crate::worker::RegionLayout;
 use proto::{
     caps::{MAX_DEPTH, MAX_NODES, MAX_TEXTS},
@@ -50,17 +50,16 @@ struct Ease {
     pass: u64,
 }
 
-/// The composed frame: every node in its slot, which is what input and queries see, and what
-/// gets uploaded if something is drawn elsewhere. Reused, so composing does not allocate.
+/// The composed frame: every node in its slot, which is what input and queries see, and the
+/// instances to draw, some of them elsewhere. Reused, so composing does not allocate.
 pub struct DrawList {
     pub rects: Vec<Rect>,
     pub nodes: Vec<Shown>, // parallel to `rects`
     pub glyphs: GlyphList,
     pub order: u64, // every region shows the order previews up to this revision
-    lifted: bool,   // `top_rects` and `top_glyphs` are what to draw
-    top_rects: Vec<Rect>,
-    top_glyphs: GlyphList,
-    lifts: Vec<Lift>,
+    instances: Vec<Instance>, // in paint order
+    entries: Vec<Entry>,      // the position table they refer to
+    lifts: Vec<Lift>,         // parallel to `rects`
     open: Vec<(NodeId, usize)>, // ancestors of the next node, with their index
     skeleton: Scaffold,         // scratch for solving skeletons
     eases: HashMap<Handle, Ease>,
@@ -83,16 +82,12 @@ impl DrawList {
             rects: Vec::with_capacity(MAX_RECTS),
             nodes: Vec::with_capacity(MAX_RECTS),
             glyphs: GlyphList {
-                quads: Vec::with_capacity(MAX_GLYPHS),
-                batches: Vec::with_capacity(MAX_TEXTS),
+                glyphs: Vec::with_capacity(MAX_GLYPHS),
+                runs: Vec::with_capacity(MAX_TEXTS),
             },
             order: 0,
-            lifted: false,
-            top_rects: Vec::with_capacity(MAX_RECTS),
-            top_glyphs: GlyphList {
-                quads: Vec::with_capacity(MAX_GLYPHS),
-                batches: Vec::with_capacity(MAX_TEXTS),
-            },
+            instances: Vec::with_capacity(MAX_QUADS),
+            entries: Vec::with_capacity(MAX_ENTRIES),
             lifts: Vec::with_capacity(MAX_RECTS),
         }
     }
@@ -101,10 +96,9 @@ impl DrawList {
         self.rects.clear();
         self.nodes.clear();
         self.open.clear();
-        self.glyphs.quads.clear();
-        self.glyphs.batches.clear();
+        self.glyphs.glyphs.clear();
+        self.glyphs.runs.clear();
         self.order = 0;
-        self.lifted = false;
     }
 
     /// The time the next `compose` is for. Without one, nothing moves on.
@@ -117,13 +111,9 @@ impl DrawList {
         self.moving
     }
 
-    /// The rects and glyphs to draw.
-    pub fn output(&self) -> (&[Rect], &GlyphList) {
-        if self.lifted {
-            (&self.top_rects, &self.top_glyphs)
-        } else {
-            (&self.rects, &self.glyphs)
-        }
+    /// What to draw, and the position table for it.
+    pub fn output(&self) -> (&[Instance], &[Entry]) {
+        (&self.instances, &self.entries)
     }
 
     /// Offset the children of easing containers from their slots, towards where they were.
@@ -191,23 +181,22 @@ impl DrawList {
         if dragged.is_none() && offset != (0.0, 0.0) {
             self.moving = true;
             for lift in &mut self.lifts[c..end] {
-                lift.dx += offset.0.round();
-                lift.dy += offset.1.round();
+                lift.dx += offset.0;
+                lift.dy += offset.1;
                 lift.raised |= raised;
                 lift.base.get_or_insert(slot.clip);
             }
         }
     }
 
-    /// Apply easing, translate and raise to a copy, so that slots stay as they are.
+    /// Work out where easing, translate and raise have nodes drawn. Slots stay as they are.
     fn lift(&mut self, scene: &SceneVersion, edits: &Edits) {
         self.lifts.clear();
         self.lifts.resize(self.nodes.len(), Lift::default());
         self.ease(scene, edits);
-        if !self.moving && !edits.lifts() {
+        if !edits.lifts() {
             return;
         }
-        self.lifted = true;
         // outer subtrees come first, so inner ones override them
         for (i, shown) in self.nodes.iter().enumerate() {
             let (to, raised) = (edits.position(shown.handle), edits.raised(shown.handle));
@@ -223,32 +212,29 @@ impl DrawList {
                 lift.base.get_or_insert(slot.clip);
             }
         }
-        self.top_rects.clear();
-        self.top_glyphs.quads.clear();
-        self.top_glyphs.batches.clear();
+    }
+
+    /// Write the instances: every node and then its glyphs, in paint order, raised ones last.
+    fn emit(&mut self, scale: f32) {
+        // on physical pixels, like the glyphs in their slots
+        let snap = |v: f32| if scale > 0.0 { (v * scale).round() / scale } else { v };
+        self.instances.clear();
+        self.entries.clear();
         for raised in [false, true] {
-            for (i, lift) in self.lifts.iter().enumerate() {
+            let mut runs = self.glyphs.runs.iter().peekable();
+            for (i, (rect, lift)) in self.rects.iter().zip(&self.lifts).enumerate() {
+                let run = runs.next_if(|run| run.node as usize == i);
                 if lift.raised != raised {
                     continue;
                 }
-                let mut rect = self.rects[i];
-                (rect.x, rect.y, rect.clip) = (rect.x + lift.dx, rect.y + lift.dy, moved(rect.clip, lift));
-                self.top_rects.push(rect);
-                let owner = i as u32 + 1;
-                let Ok(b) = self.glyphs.batches.binary_search_by_key(&owner, |b| b.rects_end) else { continue };
-                let batch = self.glyphs.batches[b];
-                let start = self.top_glyphs.quads.len() as u32;
-                let quads = &self.glyphs.quads[batch.glyph_start as usize..batch.glyph_end as usize];
-                self.top_glyphs.quads.extend(quads.iter().map(|q| GlyphInst {
-                    rect: [q.rect[0] + lift.dx, q.rect[1] + lift.dy, q.rect[2], q.rect[3]],
-                    clip: moved(q.clip, lift),
-                    ..*q
-                }));
-                self.top_glyphs.batches.push(Batch {
-                    rects_end: self.top_rects.len() as u32,
-                    glyph_start: start,
-                    glyph_end: self.top_glyphs.quads.len() as u32,
-                });
+                let lift = Lift { dx: snap(lift.dx), dy: snap(lift.dy), ..*lift };
+                let entry = enter(&mut self.entries, rect.clip, &lift);
+                self.instances.push(Instance::rect(rect, entry));
+                let Some(run) = run else { continue };
+                let entry = enter(&mut self.entries, run.clip, &lift);
+                let color = rgba8(run.color);
+                let glyphs = &self.glyphs.glyphs[run.start as usize..run.end as usize];
+                self.instances.extend(glyphs.iter().map(|g| Instance::glyph(g, color, entry)));
             }
         }
     }
@@ -274,6 +260,15 @@ impl DrawList {
             self.nodes[i].end = end;
         }
     }
+}
+
+/// The index of the entry for something with this lift and clip. Neighbours mostly share one.
+fn enter(entries: &mut Vec<Entry>, clip: Clip, lift: &Lift) -> usize {
+    let entry = Entry::new([lift.dx, lift.dy], moved(clip, lift));
+    if entries.last() != Some(&entry) {
+        entries.push(entry);
+    }
+    entries.len() - 1
 }
 
 /// The clip of a lifted rect. What clipped the whole subtree stays where it is, or goes if
@@ -380,6 +375,7 @@ pub fn compose(
         out.order = edits.order_rev();
     }
     out.lift(scene, edits);
+    out.emit(scale);
 }
 
 /// Add the content of the region whose own box was pushed last. It may be older than
@@ -394,7 +390,7 @@ fn append(
 ) {
     let clip = intersect(at.clip, at.rect);
     let (x, y) = (at.rect.x, at.rect.y);
-    let mut batches = content.glyphs.batches.iter().peekable();
+    let mut runs = content.glyphs.runs.iter().peekable();
     let mut i = 0;
     while i < content.nodes.len() {
         let meta = content.nodes[i];
@@ -417,25 +413,25 @@ fn append(
             }
         }
         // the node's text is painted right after its rect; skipped nodes drop theirs
-        while let Some(batch) = batches.next_if(|b| b.rects_end as usize <= i + 1) {
-            if (batch.rects_end as usize) < i + 1 || out.glyphs.batches.len() >= MAX_TEXTS {
+        while let Some(run) = runs.next_if(|run| run.node as usize <= i) {
+            if (run.node as usize) < i || out.glyphs.runs.len() >= MAX_TEXTS {
                 continue;
             }
-            let color = current
-                .and_then(|_| scene.text(meta.handle.id))
-                .map(|t| t.color.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }));
-            let start = out.glyphs.quads.len();
-            let quads = &content.glyphs.quads[batch.glyph_start as usize..batch.glyph_end as usize];
-            out.glyphs.quads.extend(quads.iter().take(MAX_GLYPHS - start).map(|q| GlyphInst {
-                rect: [q.rect[0] + x, q.rect[1] + y, q.rect[2], q.rect[3]],
-                color: color.unwrap_or(q.color),
+            let color = current.and_then(|_| scene.text(meta.handle.id)).map(|t| t.color);
+            let start = out.glyphs.glyphs.len();
+            let glyphs = &content.glyphs.glyphs[run.start as usize..run.end as usize];
+            out.glyphs.glyphs.extend(
+                glyphs
+                    .iter()
+                    .take(MAX_GLYPHS - start)
+                    .map(|g| Glyph { rect: [g.rect[0] + x, g.rect[1] + y, g.rect[2], g.rect[3]], ..*g }),
+            );
+            out.glyphs.runs.push(TextRun {
+                node: out.rects.len() as u32 - 1,
+                start: start as u32,
+                end: out.glyphs.glyphs.len() as u32,
+                color: color.unwrap_or(run.color),
                 clip,
-                ..*q
-            }));
-            out.glyphs.batches.push(Batch {
-                rects_end: out.rects.len() as u32,
-                glyph_start: start as u32,
-                glyph_end: out.glyphs.quads.len() as u32,
             });
         }
         i += 1;
@@ -483,9 +479,16 @@ mod tests {
     }
 
     fn text_of(out: &mut GlyphList, node: u32) {
-        let start = out.quads.len() as u32;
-        out.quads.push(GlyphInst { rect: [12.0, 12.0, 5.0, 5.0], ..Default::default() });
-        out.batches.push(Batch { rects_end: node + 1, glyph_start: start, glyph_end: start + 1 });
+        let start = out.glyphs.len() as u32;
+        out.glyphs.push(Glyph { rect: [12.0, 12.0, 5.0, 5.0], ..Default::default() });
+        out.runs.push(TextRun { node, start, end: start + 1, color: [1.0; 4], clip: NO_CLIP });
+    }
+
+    /// Where an instance is drawn, and its clip.
+    fn drawn(out: &DrawList, i: usize) -> ((f32, f32), Clip) {
+        let (instances, entries) = out.output();
+        let (rect, entry) = (instances[i].rect, entries[instances[i].entry()]);
+        ((rect[0] + entry.offset[0], rect[1] + entry.offset[1]), entry.clip)
     }
 
     fn composed(scene: &SceneVersion, width: f32, contents: Vec<RegionLayout>) -> DrawList {
@@ -531,7 +534,7 @@ mod tests {
         let mut edits = Edits::default();
         let start = Instant::now();
         // (width of the left node, milliseconds, where the right one is drawn)
-        for (width, ms, drawn) in [(100.0, 0, 100.0), (20.0, 0, 100.0), (20.0, 35, 60.0), (20.0, 1000, 20.0)] {
+        for (width, ms, x) in [(100.0, 0, 100.0), (20.0, 0, 100.0), (20.0, 35, 60.0), (20.0, 1000, 20.0)] {
             edits.begin_frame();
             edits.frame(scene.handle(2).unwrap(), Change::Size(width));
             solver.solve(&scene, (300.0, 50.0), 1.0, &edits);
@@ -539,7 +542,7 @@ mod tests {
             out.set_time(start + Duration::from_millis(ms));
             compose(&scene, solver.placed(), &mut cache, &edits, 1.0, true, &mut out);
             assert_eq!(out.rects[2].x, width); // the slot
-            assert_eq!(out.output().0[2].x, drawn);
+            assert_eq!(drawn(&out, 2).0 .0, x);
         }
         assert!(!out.moving());
     }
@@ -559,8 +562,10 @@ mod tests {
         assert_eq!(out.rects.len(), 4); // root, left, right, right's child
         assert_eq!((out.rects[3].x, out.rects[3].y), (110.0, 10.0));
         assert_eq!(out.rects[3].clip, [100.0, 0.0, 150.0, 50.0]);
-        assert_eq!(out.glyphs.quads[0].rect, [112.0, 12.0, 5.0, 5.0]);
-        assert_eq!(out.glyphs.batches, [Batch { rects_end: 4, glyph_start: 0, glyph_end: 1 }]);
+        // drawn after its node, with the same clip
+        assert_eq!(out.output().0.iter().map(|i| i.is_glyph()).collect::<Vec<_>>(), [false, false, false, false, true]);
+        assert_eq!(drawn(&out, 4), ((112.0, 12.0), [100.0, 0.0, 150.0, 50.0]));
+        assert_eq!(drawn(&out, 3).1, drawn(&out, 4).1);
         assert_eq!(out.nodes.iter().map(|n| n.end).collect::<Vec<_>>(), [4, 2, 4, 4]);
     }
 
@@ -596,9 +601,10 @@ mod tests {
         let out = composed(&next, 150.0, vec![old]);
         assert_eq!(out.nodes.iter().map(|n| n.handle.id).collect::<Vec<_>>(), [1, 2, 5]);
         assert_eq!(out.rects[2].color, red.color);
-        assert_eq!(out.glyphs.quads.len(), 1); // the hidden label's text is gone too
-        assert_eq!(out.glyphs.quads[0].color, lit.color);
-        assert_eq!(out.glyphs.batches, [Batch { rects_end: 3, glyph_start: 0, glyph_end: 1 }]);
+        let (instances, _) = out.output();
+        assert_eq!(instances.len(), 4); // the hidden label's text is gone too
+        assert!(instances[3].is_glyph());
+        assert_eq!(instances[3].color, rgba8(lit.color));
     }
 
     #[test]
@@ -617,8 +623,9 @@ mod tests {
         cache.update(&scene, solver.placed(), 1.0, |_| {});
         compose(&scene, solver.placed(), &mut cache, &edits, 1.0, true, &mut out);
 
-        let (drawn, _) = out.output();
-        assert_eq!((drawn.len(), drawn[2].x, drawn[2].y), (3, 100.0, 5.0));
+        // on top, and no longer clipped by its parent
+        assert_eq!(out.output().0.len(), 3);
+        assert_eq!(drawn(&out, 2), ((100.0, 5.0), NO_CLIP));
         assert_eq!(out.nodes[1].handle, card);
         assert_ne!((out.rects[1].x, out.rects[1].y), (100.0, 5.0));
     }

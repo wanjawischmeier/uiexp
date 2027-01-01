@@ -158,22 +158,22 @@ pub fn place(s: &Shaped, width: f32, mut emit: impl FnMut(f32, f32, &Slot)) {
     });
 }
 
-/// Glyph quads for a whole scene, in node (= paint) order, plus the batches that interleave
-/// them with the rects. `rects` is the absolute draw list (parallel to nodes).
+/// The glyphs of all texts, in node (= paint) order. `rects` is parallel to `texts`.
 pub fn emit_glyphs(texts: &[Option<Arc<Shaped>>], rects: &[Rect], out: &mut GlyphList) {
-    out.quads.clear();
-    out.batches.clear();
+    out.glyphs.clear();
+    out.runs.clear();
     for (i, t) in texts.iter().enumerate() {
         let Some(sh) = t else { continue };
         let Some(r) = rects.get(i) else { continue };
-        let start = out.quads.len();
+        let start = out.glyphs.len();
         place(sh, r.w, |gx, gy, slot| {
-            if out.quads.len() < MAX_GLYPHS {
-                out.quads.push(GlyphInst { rect: [r.x + gx, r.y + gy, slot.w, slot.h], uv: slot.uv, color: sh.color, clip: NO_CLIP });
+            if out.glyphs.len() < MAX_GLYPHS {
+                out.glyphs.push(Glyph { rect: [r.x + gx, r.y + gy, slot.w, slot.h], uv: slot.uv, layer: slot.layer });
             }
         });
-        if out.quads.len() > start {
-            out.batches.push(Batch { rects_end: i as u32 + 1, glyph_start: start as u32, glyph_end: out.quads.len() as u32 });
+        let (start, end) = (start as u32, out.glyphs.len() as u32);
+        if end > start {
+            out.runs.push(TextRun { node: i as u32, start, end, color: sh.color, clip: NO_CLIP });
         }
     }
 }

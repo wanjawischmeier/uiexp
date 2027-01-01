@@ -1,4 +1,4 @@
-use crate::{frame, gfx, input::Input, ipc, text::GlyphList, window::Window, worker};
+use crate::{frame, gfx, input::Input, ipc, window::Window, worker};
 use gfx::{Gfx, Rect};
 use ipc::IpcEvent;
 use log::{debug, info, warn};
@@ -81,7 +81,7 @@ impl App {
         let Some(window) = self.window.take() else { return };
         window.close(&self.layout_worker);
         if let Some(g) = self.gfx.as_mut() {
-            g.upload_client(&[], &GlyphList::default());
+            g.upload_client(&[], &[]);
         }
     }
 
@@ -205,19 +205,17 @@ impl App {
             }
             self.layout_worker.retire(worker::Retired::Atlas(atlas));
         }
-        let mut client_rects = 0;
         if let Some(w) = self.window.as_mut() {
             let composing = Instant::now();
             let composed =
                 w.compose(scene.as_deref(), settled, scale, start, &self.layout_worker, &mut self.stats);
-            let (rects, glyphs) = w.draw.output();
             if composed {
                 let uploading = Instant::now();
                 self.stats.compose.add((uploading - composing).as_micros() as u64);
-                gfx.upload_client(rects, glyphs);
+                let (instances, entries) = w.draw.output();
+                gfx.upload_client(instances, entries);
                 upload += uploading.elapsed();
             }
-            client_rects = rects.len() as u32;
         }
         if !upload.is_zero() {
             self.stats.upload.add(upload.as_micros() as u64);
@@ -249,7 +247,7 @@ impl App {
         ];
 
         // 7. draw
-        let cost = gfx.draw(surface, client_rects, &overlay, size);
+        let cost = gfx.draw(surface, &overlay, size);
         self.deadline.observe_draw(drawing.elapsed());
         self.total_frames += 1;
         self.stats.frames += 1;
@@ -285,7 +283,7 @@ impl App {
             w.shm.header().fps_milli.store((fps * 1000.0).round() as u32, Ordering::Relaxed);
         }
         let (sid, seq, pid, rects) = match &self.window {
-            Some(w) => (w.session as i64, w.seq, w.pid, w.draw.output().0.len()),
+            Some(w) => (w.session as i64, w.seq, w.pid, w.draw.rects.len()),
             None => (-1, 0, 0, 0),
         };
         info!(

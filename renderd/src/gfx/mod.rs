@@ -1,29 +1,28 @@
-//! wgpu setup and a tiny instanced-rectangle renderer.
+//! wgpu setup and the one pipeline that draws everything.
 //!
-//! Instance buffer layout: [0, MAX_RECTS) client rects, [MAX_RECTS, MAX_RECTS+MAX_OVERLAY)
-//! renderd-local overlay rects (status light, sweep bar). Client rects are only re-uploaded
-//! when a new scene generation arrives; the overlay is rewritten every frame.
+//! Instance buffer layout: [0, MAX_QUADS) client content, then OVERLAY renderd-local
+//! overlay rects (status light, sweep bar). Client content is only uploaded again when what
+//! is on screen changes; the overlay is rewritten every frame.
 
 use log::{debug, error, info, warn};
+mod instance;
 mod rect;
 mod timer;
 
+pub use instance::{rgba8, Entry, Instance, MAX_ENTRIES, MAX_QUADS};
 pub use rect::{Rect, MAX_RECTS, NO_CLIP};
+use crate::text::ATLAS_SIZE;
 use rect::drawn_area;
 use timer::GpuTimer;
 use std::{sync::Arc, time::Duration, time::Instant};
 use winit::window::Window;
 
-pub const MAX_OVERLAY: usize = 16;
-const RECT_BYTES: u64 = std::mem::size_of::<Rect>() as u64;
+const OVERLAY: usize = 3; // rects
+const INSTANCE_BYTES: u64 = std::mem::size_of::<Instance>() as u64;
+const ENTRY_BYTES: u64 = std::mem::size_of::<Entry>() as u64;
+const ATLAS_LAYERS: u32 = 1;
 
-const SHADER: &str = include_str!("rect.wgsl");
-
-use crate::text::{Batch, GlyphInst, GlyphList, ATLAS_SIZE, MAX_GLYPHS};
-
-const GLYPH_BYTES: u64 = std::mem::size_of::<GlyphInst>() as u64;
-
-const GLYPH_SHADER: &str = include_str!("glyph.wgsl");
+const SHADER: &str = include_str!("quad.wgsl");
 
 /// What a frame cost. GPU time comes later, from `Gfx::gpu_times`.
 pub struct FrameCost {
@@ -52,14 +51,11 @@ pub struct Gfx {
     bind_group: wgpu::BindGroup,
     uniform: wgpu::Buffer,
     instances: wgpu::Buffer,
+    entries: wgpu::Buffer, // the position table; the last entry is the overlay's
     atlas_tex: wgpu::Texture,
-    glyph_pipeline: wgpu::RenderPipeline,
-    glyph_bind_group: wgpu::BindGroup,
-    glyph_instances: wgpu::Buffer,
-    glyph_count: u32,
-    batches: Vec<Batch>,
-    client_area: f32, // drawn by the client's instances, logical px²
-    uploaded: u64,    // bytes since the last `draw`
+    client_count: u32, // instances
+    client_area: f32,  // drawn by the client's instances, logical px²
+    uploaded: u64,     // bytes since the last `draw`
     timer: Option<GpuTimer>,
 }
 
@@ -137,78 +133,26 @@ impl Gfx {
 
         // ---- pipeline ----
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("rects"),
+            label: Some("quads"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
         });
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("globals"),
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("globals-layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("globals-bg"),
-            layout: &bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
-        });
-        let pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("rects-layout"),
-            bind_group_layouts: &[&bgl],
-            push_constant_ranges: &[],
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("rects"),
-            layout: Some(&pl_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: RECT_BYTES,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x2, 3 => Float32x4, 4 => Float32x4],
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: config.format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-        let instances = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("instances"),
-            size: (MAX_RECTS + MAX_OVERLAY) as u64 * RECT_BYTES,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let uniform = buffer("globals", 16, wgpu::BufferUsages::UNIFORM);
+        let instances =
+            buffer("instances", (MAX_QUADS + OVERLAY) as u64 * INSTANCE_BYTES, wgpu::BufferUsages::VERTEX);
+        let entries = buffer("position-table", (MAX_ENTRIES + 1) as u64 * ENTRY_BYTES, wgpu::BufferUsages::STORAGE);
+        queue.write_buffer(&entries, MAX_ENTRIES as u64 * ENTRY_BYTES, bytemuck::bytes_of(&Entry::FIXED));
 
-        // ---- glyph pipeline ----
         let atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("glyph-atlas"),
-            size: wgpu::Extent3d { width: ATLAS_SIZE, height: ATLAS_SIZE, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d { width: ATLAS_SIZE, height: ATLAS_SIZE, depth_or_array_layers: ATLAS_LAYERS },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -216,72 +160,63 @@ impl Gfx {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let atlas_view = atlas_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let atlas_view = atlas_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array), // also with a single layer
+            ..Default::default()
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let glyph_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("glyphs"),
-            source: wgpu::ShaderSource::Wgsl(GLYPH_SHADER.into()),
-        });
-        let glyph_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("glyphs-layout"),
+
+        let binding = |binding, visibility, ty| wgpu::BindGroupLayoutEntry { binding, visibility, ty, count: None };
+        let buffer_type = |ty| wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None };
+        let atlas_type = wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2Array,
+            multisampled: false,
+        };
+        let (vertex, fragment) = (wgpu::ShaderStages::VERTEX, wgpu::ShaderStages::FRAGMENT);
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("quads-layout"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
+                binding(0, vertex, buffer_type(wgpu::BufferBindingType::Uniform)),
+                binding(1, vertex, buffer_type(wgpu::BufferBindingType::Storage { read_only: true })),
+                binding(2, fragment, atlas_type),
+                binding(3, fragment, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
             ],
         });
-        let glyph_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("glyphs-bg"),
-            layout: &glyph_bgl,
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("quads-bg"),
+            layout: &bgl,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&atlas_view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
+                wgpu::BindGroupEntry { binding: 1, resource: entries.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&atlas_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&sampler) },
             ],
         });
-        let glyph_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("glyphs-pl"),
-            bind_group_layouts: &[&glyph_bgl],
+        let pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("quads-pl"),
+            bind_group_layouts: &[&bgl],
             push_constant_ranges: &[],
         });
-        let glyph_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("glyphs"),
-            layout: Some(&glyph_layout),
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("quads"),
+            layout: Some(&pl_layout),
             vertex: wgpu::VertexState {
-                module: &glyph_shader,
+                module: &shader,
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: GLYPH_BYTES,
+                    array_stride: INSTANCE_BYTES,
                     step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Unorm8x4, 2 => Uint32x2, 3 => Uint32],
                 }],
             },
             fragment: Some(wgpu::FragmentState {
-                module: &glyph_shader,
+                module: &shader,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -295,12 +230,6 @@ impl Gfx {
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
             cache: None,
-        });
-        let glyph_instances = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("glyph-instances"),
-            size: MAX_GLYPHS as u64 * GLYPH_BYTES,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
         });
 
         let timer = GpuTimer::new(&device, &queue);
@@ -319,12 +248,9 @@ impl Gfx {
             bind_group,
             uniform,
             instances,
+            entries,
             atlas_tex,
-            glyph_pipeline,
-            glyph_bind_group,
-            glyph_instances,
-            glyph_count: 0,
-            batches: Vec::new(),
+            client_count: 0,
             client_area: 0.0,
             uploaded: 0,
             timer,
@@ -348,21 +274,18 @@ impl Gfx {
         self.window.scale_factor() as f32
     }
 
-    /// Upload the client's rects and glyph quads (only called when what is on screen changed).
-    pub fn upload_client(&mut self, rects: &[Rect], glyphs: &GlyphList) {
-        let quads = &glyphs.quads[..glyphs.quads.len().min(MAX_GLYPHS)];
-        if !rects.is_empty() {
-            self.queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(rects));
+    /// Upload the client's content (only called when what is on screen changed). The instances
+    /// refer to `entries`.
+    pub fn upload_client(&mut self, instances: &[Instance], entries: &[Entry]) {
+        debug_assert!(instances.len() <= MAX_QUADS && entries.len() <= MAX_ENTRIES);
+        if !instances.is_empty() {
+            self.queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(instances));
+            self.queue.write_buffer(&self.entries, 0, bytemuck::cast_slice(entries));
+            self.uploaded += (std::mem::size_of_val(instances) + std::mem::size_of_val(entries)) as u64;
         }
-        if !quads.is_empty() {
-            self.queue.write_buffer(&self.glyph_instances, 0, bytemuck::cast_slice(quads));
-        }
-        self.uploaded += (std::mem::size_of_val(rects) + std::mem::size_of_val(quads)) as u64;
         let size = self.logical_size();
-        self.client_area = rects.iter().map(|r| drawn_area([r.x, r.y, r.w, r.h], r.clip, size)).sum::<f32>()
-            + quads.iter().map(|q| drawn_area(q.rect, q.clip, size)).sum::<f32>();
-        self.glyph_count = quads.len() as u32;
-        self.batches.clone_from(&glyphs.batches); // reuses capacity, at most MAX_TEXTS entries
+        self.client_area = instances.iter().map(|i| i.area(entries, size)).sum();
+        self.client_count = instances.len() as u32;
     }
 
     /// Replace the whole glyph atlas (R8, ATLAS_SIZE^2). One bounded copy, only on a new atlas generation.
@@ -416,20 +339,20 @@ impl Gfx {
         Some(Frame { surface, acquire_us: t0.elapsed().as_micros() as u64 })
     }
 
-    pub fn draw(&mut self, frame: Frame, client_count: u32, overlay: &[Rect], logical: (f32, f32)) -> FrameCost {
-        debug_assert!(overlay.len() <= MAX_OVERLAY);
+    /// Draw the client's content, and `overlay` on top.
+    pub fn draw(&mut self, frame: Frame, overlay: &[Rect; OVERLAY], logical: (f32, f32)) -> FrameCost {
         let Frame { surface: frame, acquire_us } = frame;
         let t1 = Instant::now();
 
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let globals = [logical.0, logical.1, 0.0f32, 0.0f32];
+        let texel = 1.0 / ATLAS_SIZE as f32;
+        let globals = [logical.0, logical.1, texel, texel];
+        let on_top = overlay.map(|r| Instance::rect(&r, MAX_ENTRIES));
         self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&globals));
-        self.uploaded += (std::mem::size_of_val(&globals) + std::mem::size_of_val(overlay)) as u64;
-        if !overlay.is_empty() {
-            self.queue
-                .write_buffer(&self.instances, MAX_RECTS as u64 * RECT_BYTES, bytemuck::cast_slice(overlay));
-        }
+        self.queue.write_buffer(&self.instances, MAX_QUADS as u64 * INSTANCE_BYTES, bytemuck::cast_slice(&on_top));
+        self.uploaded += (std::mem::size_of_val(&globals) + std::mem::size_of_val(&on_top)) as u64;
 
+        let ranges = [0..self.client_count, MAX_QUADS as u32..(MAX_QUADS + OVERLAY) as u32];
         let mut draws = 0u32;
         let slot = self.timer.as_ref().and_then(|t| t.free_slot());
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
@@ -451,33 +374,8 @@ impl Gfx {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_vertex_buffer(0, self.instances.slice(..));
-            let mut r = 0u32;
-            for b in &self.batches {
-                let end = b.rects_end.min(client_count);
-                if end > r {
-                    pass.draw(0..6, r..end);
-                    draws += 1;
-                    r = end;
-                }
-                let (gs, ge) = (b.glyph_start, b.glyph_end.min(self.glyph_count));
-                if ge > gs {
-                    pass.set_pipeline(&self.glyph_pipeline);
-                    pass.set_bind_group(0, &self.glyph_bind_group, &[]);
-                    pass.set_vertex_buffer(0, self.glyph_instances.slice(..));
-                    pass.draw(0..6, gs..ge);
-                    draws += 1;
-                    pass.set_pipeline(&self.pipeline);
-                    pass.set_bind_group(0, &self.bind_group, &[]);
-                    pass.set_vertex_buffer(0, self.instances.slice(..));
-                }
-            }
-            if client_count > r {
-                pass.draw(0..6, r..client_count);
-                draws += 1;
-            }
-            if !overlay.is_empty() {
-                let base = MAX_RECTS as u32;
-                pass.draw(0..6, base..base + overlay.len() as u32);
+            for range in ranges.into_iter().filter(|r| !r.is_empty()) {
+                pass.draw(0..6, range);
                 draws += 1;
             }
         }
@@ -502,7 +400,7 @@ impl Gfx {
             present_us: (t3 - t2).as_micros() as u64,
             uploaded: std::mem::take(&mut self.uploaded),
             draws,
-            instances: client_count + self.glyph_count + overlay.len() as u32,
+            instances: self.client_count + OVERLAY as u32,
             area: (self.client_area + overlay_area) / (logical.0 * logical.1).max(1.0),
         }
     }
