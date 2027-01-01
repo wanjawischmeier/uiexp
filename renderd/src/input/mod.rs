@@ -1,9 +1,7 @@
 //! Input and the behaviour runtime, on the render thread. Events are handled in the order
 //! they happened, against the last composed frame. Active behaviours then run once per frame.
 
-mod hit;
-
-use crate::frame::DrawList;
+use crate::frame::View;
 use crate::scene::{Change, Edits, Handle, Reorder, SceneVersion};
 use proto::{
     caps::MAX_DEPTH,
@@ -48,7 +46,7 @@ pub fn queue(list: &mut Vec<Input>, input: Input) {
 /// What the runtime reads.
 pub struct World<'a> {
     pub scene: &'a SceneVersion,
-    pub screen: &'a DrawList, // the last composed frame
+    pub screen: &'a View, // the last composed frame
     pub shm: &'a Shm,
     pub now: Instant,
 }
@@ -88,12 +86,11 @@ impl Gate {
 }
 
 /// The position `node` had when it was first translated.
-fn grabbed(grabs: &mut Vec<(Handle, (f32, f32))>, screen: &DrawList, node: Handle) -> Option<(f32, f32)> {
+fn grabbed(grabs: &mut Vec<(Handle, (f32, f32))>, screen: &View, node: Handle) -> Option<(f32, f32)> {
     if let Some(&(_, at)) = grabs.iter().find(|g| g.0 == node) {
         return Some(at);
     }
-    let i = screen.nodes.iter().position(|n| n.handle == node)?;
-    let at = (screen.rects[i].x, screen.rects[i].y);
+    let at = screen.corner(node)?;
     grabs.push((node, at));
     Some(at)
 }
@@ -150,10 +147,7 @@ impl Host for Screen<'_> {
     }
 
     fn rect(&self, node: NodeId) -> Option<[f32; 4]> {
-        let screen = self.world.screen;
-        let handle = self.world.scene.handle(node)?;
-        let i = screen.nodes.iter().position(|n| n.live && n.handle == handle)?;
-        let r = &screen.rects[i];
+        let r = self.world.screen.rect(self.world.scene.handle(node)?)?;
         Some([r.x, r.y, r.w, r.h])
     }
 
@@ -184,31 +178,16 @@ impl Host for Screen<'_> {
     // without that.
 
     fn child_at(&self, container: NodeId, x: f32, y: f32) -> Option<NodeId> {
-        let screen = self.world.screen;
-        let handle = self.world.scene.handle(container)?;
-        let i = screen.nodes.iter().position(|n| n.live && n.handle == handle)?;
-        let (mut child, mut found) = (i + 1, None);
-        while child < screen.nodes[i].end as usize {
-            let n = &screen.nodes[child];
-            // the barrier has the region's own handle
-            if n.live && n.handle != handle && hit::contains(&screen.rects[child], x, y) {
-                found = Some(n.handle.id);
-            }
-            child = (n.end as usize).max(child + 1);
-        }
-        found
+        let container = self.world.scene.handle(container)?;
+        self.world.screen.child_at(container, x, y).map(|h| h.id)
     }
 
     fn container_at(&self, x: f32, y: f32, tag: u32) -> Option<NodeId> {
         if tag == 0 {
             return None;
         }
-        let screen = self.world.screen;
-        (0..screen.nodes.len()).rev().find_map(|i| {
-            let n = &screen.nodes[i];
-            let tagged = self.world.scene.resolve(n.handle).is_some_and(|w| w.tag == tag);
-            (tagged && n.live && hit::contains(&screen.rects[i], x, y)).then_some(n.handle.id)
-        })
+        let tagged = |h| self.world.scene.resolve(h).is_some_and(|n| n.tag == tag);
+        self.world.screen.topmost(x, y, tagged).map(|h| h.id)
     }
 
     fn can_instantiate(&self, template: NodeId) -> bool {
@@ -216,7 +195,7 @@ impl Host for Screen<'_> {
     }
 
     fn over(&self, node: NodeId) -> bool {
-        hit::path(self.world.screen, self.pointer.0, self.pointer.1).any(|h| h.id == node)
+        self.world.screen.path(self.pointer.0, self.pointer.1).any(|h| h.id == node)
     }
 
     /// Among siblings: past `over` in the direction of travel. From elsewhere: the half of
@@ -323,7 +302,7 @@ impl Runtime {
         if self.press.is_some() || !self.inside {
             return;
         }
-        let path: Vec<Handle> = hit::path(world.screen, self.pointer.0, self.pointer.1).collect();
+        let path: Vec<Handle> = world.screen.path(self.pointer.0, self.pointer.1).collect();
         let armed = find(world, &path, |b| b.trigger == TRIGGER_DRAG && b.button == button);
         let click = find(world, &path, |b| b.trigger == TRIGGER_CLICK && b.button == button);
         if armed.is_none() && click.is_none() {
@@ -363,7 +342,7 @@ impl Runtime {
             }
         }
         if let Some(click) = press.click {
-            let over = hit::path(world.screen, self.pointer.0, self.pointer.1).any(|h| h == click.pressed);
+            let over = world.screen.path(self.pointer.0, self.pointer.1).any(|h| h == click.pressed);
             let phase = if over && exists(world, &click) { Phase::Release } else { Phase::Cancel };
             self.end(click, phase, world);
         }
@@ -422,7 +401,7 @@ impl Runtime {
     fn tick_hovers(&mut self, world: &World) {
         // nothing hovers during a drag
         let path: Vec<Handle> = if self.inside && !self.dragging() {
-            hit::path(world.screen, self.pointer.0, self.pointer.1).collect()
+            world.screen.path(self.pointer.0, self.pointer.1).collect()
         } else {
             Vec::new()
         };
@@ -482,10 +461,7 @@ impl Runtime {
     fn track(&mut self, active: &mut Active, world: &World) {
         let Some(intents) = active.intents.as_mut() else { return };
         let screen = world.screen;
-        let corner_of = |handle: Handle| {
-            let i = screen.nodes.iter().position(|n| n.live && n.handle == handle)?;
-            Some((screen.rects[i].x, screen.rects[i].y))
-        };
+        let corner_of = |handle: Handle| screen.rect(handle).map(|r| (r.x, r.y));
         let (Some(origin), Some(slot)) = (corner_of(intents.container), corner_of(active.pressed)) else { return };
         let at = self.edits.position(active.pressed).unwrap_or(slot);
         let pointer = [self.pointer.0 - origin.0, self.pointer.1 - origin.1];
@@ -630,7 +606,7 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::{self, RegionCache};
+    use crate::frame::{self, DrawList, RegionCache};
     use crate::gfx::Rect;
     use crate::layout::Scaffold;
     use crate::worker::{ContentNode, Inputs, RegionLayout};
@@ -658,10 +634,11 @@ mod tests {
         patches.push(Patch::SetBehavior(Box::new(WireBehavior::new(7, 2, TRIGGER_DRAG, program))));
         let scene = SceneVersion::default().apply(&Commit { seq: 1, ack_seq: 0, patches }).unwrap();
 
-        let (mut solver, mut cache, mut screen) = (Scaffold::new(), RegionCache::new(), DrawList::new());
+        let (mut solver, mut cache, mut screen) = (Scaffold::new(), RegionCache::new(), View::new());
         solver.solve(&scene, (300.0, 50.0), 1.0, &Edits::default());
         cache.update(&scene, solver.placed(), 1.0, |_| {});
-        frame::compose(&scene, solver.placed(), &mut cache, &Edits::default(), 1.0, true, &mut screen);
+        frame::compose(&scene, solver.placed(), &mut cache, &Edits::default(), 1.0, true, &mut DrawList::new());
+        screen.update(&scene, solver.placed(), &cache, &Edits::default(), |_| {});
 
         let (shm, _fd) = Shm::create().unwrap();
         let world = World { scene: &scene, screen: &screen, shm: &shm, now: Instant::now() };
@@ -712,7 +689,7 @@ mod tests {
         patches.push(Patch::SetBehavior(Box::new(behavior)));
         let scene = SceneVersion::default().apply(&Commit { seq: 1, ack_seq: 0, patches }).unwrap();
 
-        let (mut solver, mut cache, mut screen) = (Scaffold::new(), RegionCache::new(), DrawList::new());
+        let (mut solver, mut cache, mut screen) = (Scaffold::new(), RegionCache::new(), View::new());
         solver.solve(&scene, (300.0, 50.0), 1.0, &Edits::default());
         cache.update(&scene, solver.placed(), 1.0, |_| {});
         let inputs = Inputs { rev: scene.revision(2).unwrap(), order: 0, w: 300.0, h: 50.0, scale: 1.0 };
@@ -727,8 +704,9 @@ mod tests {
         ];
         let handle = scene.handle(2).unwrap();
         let content = RegionLayout { handle, inputs, epoch: 0, nodes: nodes.to_vec(), rects, glyphs: Default::default() };
-        cache.accept(content, |_| {});
-        frame::compose(&scene, solver.placed(), &mut cache, &Edits::default(), 1.0, true, &mut screen);
+        cache.accept(content.into(), |_| {});
+        frame::compose(&scene, solver.placed(), &mut cache, &Edits::default(), 1.0, true, &mut DrawList::new());
+        screen.update(&scene, solver.placed(), &cache, &Edits::default(), |_| {});
 
         let (shm, _fd) = Shm::create().unwrap();
         let now = Instant::now();

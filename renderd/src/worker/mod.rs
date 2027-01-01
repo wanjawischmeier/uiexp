@@ -66,7 +66,7 @@ pub struct RegionLayout {
 
 pub struct RegionResult {
     pub session: u64,
-    pub layout: RegionLayout,
+    pub layout: Arc<RegionLayout>,
     pub latency: Duration, // from posting the job until it was done
 }
 
@@ -220,6 +220,7 @@ fn build(job: Job, fonts: Option<&Fonts>) -> Option<(RegionResult, Duration)> {
         let (nodes, rects, glyphs) = (Vec::new(), Vec::new(), GlyphList::default());
         RegionLayout { handle: region, inputs, epoch, nodes, rects, glyphs }
     });
+    let layout = Arc::new(layout);
     Some((RegionResult { session, layout, latency: posted.elapsed() }, waited))
 }
 
@@ -344,6 +345,14 @@ impl LayoutWorker {
     /// Block until the next result, for at most `timeout`.
     pub fn result_within(&self, timeout: Duration) -> Option<RegionResult> {
         self.rx.recv_timeout(timeout).ok()
+    }
+
+    /// Let go of a layout. Whoever holds it last sends it to a worker. Plainly dropping one
+    /// would risk freeing it on the render thread.
+    pub fn retire_layout(&self, old: Arc<RegionLayout>) {
+        if let Some(layout) = Arc::into_inner(old) {
+            self.retire(Retired::Layout(layout));
+        }
     }
 
     pub fn retire(&self, old: Retired) {

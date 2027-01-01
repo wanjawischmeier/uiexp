@@ -176,7 +176,7 @@ impl App {
         while let Some(result) = self.layout_worker.try_result() {
             match self.window.as_mut() {
                 Some(w) => w.take_result(result, &self.layout_worker, &mut self.stats),
-                None => self.layout_worker.retire(worker::Retired::Layout(result.layout)),
+                None => self.layout_worker.retire_layout(result.layout),
             }
         }
 

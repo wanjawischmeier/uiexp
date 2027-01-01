@@ -18,12 +18,11 @@ use std::{collections::HashMap, time::Instant};
 /// Drawn over old content that is clipped to a new box: it can't be interacted with.
 const BARRIER: [f32; 4] = [0.45, 0.5, 0.65, 0.3];
 
-/// What a rect of the draw list stands for. Hidden nodes are not in the list.
+/// What a rect of the draw list belongs to. Hidden nodes are not in the list.
 #[derive(Clone, Copy, Debug)]
 pub struct Shown {
     pub handle: Handle,
-    pub end: u32,   // the node and its subtree are the rects from its own index up to here
-    pub live: bool, // false for old or placeholder content, which takes no input
+    pub end: u32, // the node and its subtree are the rects from its own index up to here
 }
 
 /// How a node is drawn away from its slot.
@@ -50,13 +49,12 @@ struct Ease {
     pass: u64,
 }
 
-/// The composed frame: every node in its slot, which is what input and queries see, and the
-/// instances to draw, some of them elsewhere. Reused, so composing does not allocate.
+/// The composed frame: every node in its slot, and the instances to draw, some of them
+/// elsewhere. Input reads `View` instead. Reused, so composing does not allocate.
 pub struct DrawList {
     pub rects: Vec<Rect>,
     pub nodes: Vec<Shown>, // parallel to `rects`
     pub glyphs: GlyphList,
-    pub order: u64, // every region shows the order previews up to this revision
     instances: Vec<Instance>, // in paint order
     entries: Vec<Entry>,      // the position table they refer to
     lifts: Vec<Lift>,         // parallel to `rects`
@@ -85,7 +83,6 @@ impl DrawList {
                 glyphs: Vec::with_capacity(MAX_GLYPHS),
                 runs: Vec::with_capacity(MAX_TEXTS),
             },
-            order: 0,
             instances: Vec::with_capacity(MAX_QUADS),
             entries: Vec::with_capacity(MAX_ENTRIES),
             lifts: Vec::with_capacity(MAX_RECTS),
@@ -98,7 +95,6 @@ impl DrawList {
         self.open.clear();
         self.glyphs.glyphs.clear();
         self.glyphs.runs.clear();
-        self.order = 0;
     }
 
     /// The time the next `compose` is for. Without one, nothing moves on.
@@ -240,7 +236,7 @@ impl DrawList {
     }
 
     /// Append a node in paint order (preorder). False if the list is full.
-    fn push(&mut self, handle: Handle, parent: NodeId, rect: Rect, live: bool) -> bool {
+    fn push(&mut self, handle: Handle, parent: NodeId, rect: Rect) -> bool {
         if self.rects.len() >= MAX_RECTS {
             return false;
         }
@@ -249,7 +245,7 @@ impl DrawList {
         }
         self.open.push((handle.id, self.rects.len()));
         self.rects.push(rect);
-        self.nodes.push(Shown { handle, end: 0, live });
+        self.nodes.push(Shown { handle, end: 0 });
         true
     }
 
@@ -317,13 +313,12 @@ pub fn compose(
     out: &mut DrawList,
 ) {
     out.clear();
-    let mut stale = false; // some region does not show the newest order previews
     for at in placed {
         if !at.visible {
             continue;
         }
         let (Some(node), Some(handle)) = (scene.node(at.id), scene.handle(at.id)) else { continue };
-        if !out.push(handle, at.parent, paint(node, at, edits, handle), true) {
+        if !out.push(handle, at.parent, paint(node, at, edits, handle)) {
             break;
         }
         if !at.region {
@@ -333,21 +328,18 @@ pub fn compose(
         // what a region adds must not stay open: old content can name nodes that have moved
         let depth = out.open.len();
         let (rung, content) = cache.choose(handle, node.fallback, skeleton.is_some(), settled);
-        stale |= content.map_or(at.order != 0, |c| c.inputs.order != at.order);
         match (rung, content) {
             (rung, Some(content)) => {
-                let old = rung == Rung::ClipOld;
-                append(scene, content, at, !old, edits, out);
-                if old {
+                append(scene, content, at, edits, out);
+                if rung == Rung::ClipOld {
                     out.close(depth);
-                    // carries the region's handle: input on it goes to the region itself
                     let barrier = Rect {
                         color: BARRIER,
                         border_width: 0.0,
                         border_color: [0.0; 4],
                         ..paint(node, at, edits, handle)
                     };
-                    out.push(handle, at.id, barrier, true);
+                    out.push(handle, at.id, barrier);
                 }
             }
             (Rung::Skeleton, None) => {
@@ -361,7 +353,7 @@ pub fn compose(
                     let (Some(node), Some(handle)) = (scene.node(boxed.id), scene.handle(boxed.id)) else {
                         continue;
                     };
-                    if !out.push(handle, boxed.parent, paint(node, &boxed, edits, handle), false) {
+                    if !out.push(handle, boxed.parent, paint(node, &boxed, edits, handle)) {
                         break;
                     }
                 }
@@ -371,9 +363,6 @@ pub fn compose(
         out.close(depth);
     }
     out.close(0);
-    if !stale {
-        out.order = edits.order_rev();
-    }
     out.lift(scene, edits);
     out.emit(scale);
 }
@@ -384,7 +373,6 @@ fn append(
     scene: &SceneVersion,
     content: &RegionLayout,
     at: &Placed,
-    live: bool,
     edits: &Edits,
     out: &mut DrawList,
 ) {
@@ -408,7 +396,7 @@ fn append(
                 (rect.radius, rect.border_width) = (n.radius, n.border_width);
                 repaint(&mut rect, edits, meta.handle);
             }
-            if !out.push(meta.handle, meta.parent, rect, live && current.is_some()) {
+            if !out.push(meta.handle, meta.parent, rect) {
                 return;
             }
         }
@@ -497,7 +485,7 @@ mod tests {
         let (mut cache, mut out) = (RegionCache::new(), DrawList::new());
         cache.update(scene, solver.placed(), 1.0, |_| {});
         for c in contents {
-            cache.accept(c, |_| {});
+            cache.accept(c.into(), |_| {});
         }
         compose(scene, solver.placed(), &mut cache, &Edits::default(), 1.0, true, &mut out);
         out
@@ -514,7 +502,6 @@ mod tests {
         let out = composed(&scene, 150.0, Vec::new());
         assert_eq!(out.rects.len(), 4); // root, region, skeleton, bar
         assert_eq!((out.rects[3].w, out.rects[3].h), (150.0, 24.0));
-        assert_eq!(out.nodes.iter().map(|n| n.live).collect::<Vec<_>>(), [true, true, false, false]);
         assert_eq!(out.nodes.iter().map(|n| n.end).collect::<Vec<_>>(), [4, 4, 4, 4]);
     }
 
@@ -631,13 +618,12 @@ mod tests {
     }
 
     #[test]
-    fn clipped_old_content_is_covered_and_takes_no_input() {
+    fn clipped_old_content_is_covered() {
         let scene = scene_of(&[row_root(), WireNode::new(2, 1), WireNode::new(3, 2)]);
         let old = content(&scene, &[(2, 2), (3, 2)], 80.0); // laid out for another width
         let out = composed(&scene, 150.0, vec![old]);
         assert_eq!(out.rects.len(), 4); // root, region, child, barrier
         assert_eq!((out.rects[3].color, out.rects[3].w), (BARRIER, 150.0));
-        assert_eq!(out.nodes.iter().map(|n| n.live).collect::<Vec<_>>(), [true, true, false, true]);
         assert_eq!(out.nodes[3].handle.id, 2);
         assert_eq!(out.nodes[1].end, 4);
     }

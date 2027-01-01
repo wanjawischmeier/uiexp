@@ -30,6 +30,7 @@ pub struct Window {
     glyphs: Receiver<Upload>,     // what they added to the atlas
     early: Option<Upload>,        // taken from `glyphs`, but for content that is not there yet
     pub draw: frame::DrawList,
+    shown: frame::View, // as of the last compose, for input
     quiet: frame::Quiet,
     needs_solve: bool,  // the scene or the window changed
     needs_submit: bool, // regions need a job
@@ -66,6 +67,7 @@ impl Window {
             glyphs,
             early: None,
             draw: frame::DrawList::new(),
+            shown: frame::View::new(),
             quiet: frame::Quiet::new(),
             needs_solve: false,
             needs_submit: false,
@@ -115,10 +117,10 @@ impl Window {
     ) {
         let RegionResult { session, layout, latency } = result;
         if session != self.session {
-            return worker.retire(Retired::Layout(layout));
+            return worker.retire_layout(layout);
         }
         stats.job(latency);
-        self.cache.accept(layout, |old| worker.retire(Retired::Layout(old)));
+        self.cache.accept(layout, |old| worker.retire_layout(old));
         self.needs_submit = true; // a cleared atlas drops content
         self.needs_compose = true;
     }
@@ -160,7 +162,7 @@ impl Window {
         if let Some(scene) = &scene {
             if self.needs_solve {
                 self.scaffold.solve(scene, size, scale, &self.runtime.edits);
-                self.cache.update(scene, self.scaffold.placed(), scale, |old| worker.retire(Retired::Layout(old)));
+                self.cache.update(scene, self.scaffold.placed(), scale, |old| worker.retire_layout(old));
                 self.containers.clear();
                 self.containers.extend(
                     self.scaffold
@@ -206,11 +208,12 @@ impl Window {
         let composed = match scene {
             Some(scene) if self.needs_compose => {
                 if settled {
-                    self.cache.release(|old| worker.retire(Retired::Layout(old)));
+                    self.cache.release(|old| worker.retire_layout(old));
                 }
                 let placed = self.scaffold.placed();
                 let edits = &self.runtime.edits;
                 frame::compose(scene, placed, &mut self.cache, edits, scale, settled, &mut self.draw);
+                self.shown.update(scene, placed, &self.cache, edits, |old| worker.retire_layout(old));
                 self.needs_compose = false;
                 true
             }
@@ -237,7 +240,8 @@ impl Window {
         if let Some(mut post) = worker.post() {
             post.clear();
         }
-        self.cache.clear(|old| worker.retire(Retired::Layout(old)));
+        self.cache.clear(|old| worker.retire_layout(old));
+        self.shown.clear(|old| worker.retire_layout(old));
         // after the jobs, so that the last reference is not dropped here
         worker.retire(Retired::Text(self.text, self.glyphs, self.early));
     }
@@ -263,7 +267,7 @@ impl Window {
     /// Handle the input since the last frame, against what that frame showed.
     fn run_behaviors(&mut self, scene: Option<&SceneVersion>, now: Instant) {
         if let Some(scene) = scene {
-            let world = input::World { scene, screen: &self.draw, shm: &self.shm, now };
+            let world = input::World { scene, screen: &self.shown, shm: &self.shm, now };
             self.runtime.step(&self.inputs, &world);
             self.ingest.set_newest_drag(self.runtime.newest_drag());
             let cache = &self.cache;

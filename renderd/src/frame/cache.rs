@@ -5,14 +5,14 @@ use crate::layout::Placed;
 use crate::scene::{Handle, SceneVersion};
 use crate::worker::{Inputs, RegionLayout};
 use proto::{caps::MAX_REGIONS, program::NodeId};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 struct Region {
     wanted: Inputs,
     visible: bool,
     requested: bool, // nothing to submit: a job is under way or the content matches
-    content: Option<RegionLayout>,
-    next: Option<RegionLayout>, // arrived while old content is held on screen
+    content: Option<Arc<RegionLayout>>,
+    next: Option<Arc<RegionLayout>>, // arrived while old content is held on screen
     held: Option<Rung>,         // the fallback to stay on until input settles
     rung: Rung,                 // shown at the last compose
     pass: u64, // of the last update that saw this region
@@ -20,7 +20,15 @@ struct Region {
 
 impl Region {
     fn newest(&self) -> Option<&RegionLayout> {
-        self.next.as_ref().or(self.content.as_ref())
+        self.next.as_deref().or(self.content.as_deref())
+    }
+
+    /// What the rung draws.
+    fn on_screen(&self) -> Option<&Arc<RegionLayout>> {
+        match self.rung {
+            Rung::Final | Rung::Previous | Rung::ClipOld => self.content.as_ref(),
+            Rung::Skeleton | Rung::Blank => None,
+        }
     }
 
     fn matches(&self) -> bool {
@@ -44,7 +52,7 @@ impl RegionCache {
         self.epoch
     }
 
-    pub fn clear(&mut self, mut retire: impl FnMut(RegionLayout)) {
+    pub fn clear(&mut self, mut retire: impl FnMut(Arc<RegionLayout>)) {
         for (_, region) in self.regions.drain() {
             for content in [region.content, region.next].into_iter().flatten() {
                 retire(content);
@@ -63,7 +71,7 @@ impl RegionCache {
     }
 
     /// Input has settled: end all holds and take over what arrived meanwhile.
-    pub fn release(&mut self, mut retire: impl FnMut(RegionLayout)) {
+    pub fn release(&mut self, mut retire: impl FnMut(Arc<RegionLayout>)) {
         for region in self.regions.values_mut() {
             region.held = None;
             if let Some(next) = region.next.take() {
@@ -90,20 +98,22 @@ impl RegionCache {
         let fit = region.content.as_ref().map(|c| ladder::fit(c.inputs, region.wanted));
         let selected = ladder::select(fit, fallback, has_skeleton);
         (region.rung, region.held) = ladder::steady(selected, region.held, settled);
-        let content = match region.rung {
-            Rung::Final | Rung::Previous | Rung::ClipOld => region.content.as_ref(),
-            Rung::Skeleton | Rung::Blank => None,
-        };
-        (region.rung, content)
+        (region.rung, region.on_screen().map(|c| &**c))
+    }
+
+    /// The content a region has on screen since the last compose, and on which rung.
+    pub fn on_screen(&self, handle: Handle) -> Option<(Rung, &Arc<RegionLayout>)> {
+        let region = self.regions.get(&handle)?;
+        Some((region.rung, region.on_screen()?))
     }
 
     #[cfg(test)]
     fn content(&self, handle: Handle) -> Option<&RegionLayout> {
-        self.regions.get(&handle)?.content.as_ref()
+        self.regions.get(&handle)?.content.as_deref()
     }
 
     /// Take over the regions of a new scaffold solve. `placed` must belong to `scene`.
-    pub fn update(&mut self, scene: &SceneVersion, placed: &[Placed], scale: f32, mut retire: impl FnMut(RegionLayout)) {
+    pub fn update(&mut self, scene: &SceneVersion, placed: &[Placed], scale: f32, mut retire: impl FnMut(Arc<RegionLayout>)) {
         self.pass += 1;
         let pass = self.pass;
         for at in placed.iter().filter(|p| p.region) {
@@ -153,7 +163,7 @@ impl RegionCache {
 
     /// Take a finished layout. The results of one region must arrive in the order they were
     /// made; regions finish in any order.
-    pub fn accept(&mut self, layout: RegionLayout, mut retire: impl FnMut(RegionLayout)) {
+    pub fn accept(&mut self, layout: Arc<RegionLayout>, mut retire: impl FnMut(Arc<RegionLayout>)) {
         if layout.epoch < self.epoch {
             // shaped before the atlas was cleared: its glyphs are gone, so ask again
             if let Some(region) = self.regions.get_mut(&layout.handle) {
@@ -202,8 +212,9 @@ mod tests {
         out
     }
 
-    fn layout((handle, inputs): (Handle, Inputs), epoch: u64) -> RegionLayout {
-        RegionLayout { handle, inputs, epoch, nodes: Vec::new(), rects: Vec::new(), glyphs: GlyphList::default() }
+    fn layout((handle, inputs): (Handle, Inputs), epoch: u64) -> Arc<RegionLayout> {
+        let (nodes, rects, glyphs) = (Vec::new(), Vec::new(), GlyphList::default());
+        Arc::new(RegionLayout { handle, inputs, epoch, nodes, rects, glyphs })
     }
 
     #[test]
