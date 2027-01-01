@@ -2,8 +2,8 @@
 
 use crate::view::*;
 use sdk::{
-    on_click, on_click_child, on_drag, on_drag_child, on_hover, on_hover_child, on_key, Behavior, Button, Gesture, Node,
-    Num, Patches, Slot,
+    on_click, on_click_child, on_drag, on_drag_child, on_hover, on_hover_child, on_key, Behavior, Button, Effects,
+    Gesture, Node, Num, Patches, Slot,
 };
 use std::time::Duration;
 
@@ -81,6 +81,14 @@ fn add_card(g: &Gesture) {
     g.when(free).emit(ADD, ());
 }
 
+/// Show one page and highlight its tab, without waiting for the app.
+fn show_page(e: &Effects, shown: usize) {
+    for i in 0..PAGE.len() {
+        e.set_visible(PAGE[i], i == shown);
+        e.set_color(TABS[i], if i == shown { HIGHLIGHT } else { PANEL });
+    }
+}
+
 pub const ADD_BEHAVIORS: [u32; 3] = [ADD_KEY, ADD_HOVER, ADD_CLICK];
 
 /// Removed while the grid is full.
@@ -131,11 +139,15 @@ pub fn behaviors(p: &mut Patches, drop_timeout: Option<Duration>) {
         g.set_visible(g.pressed(), false);
         g.emit(CLOSE, (g.pressed(),));
     }));
-    p.behavior(on_key(PAGE_KEY, ROOT, ' ').on_release(|g| g.emit(FLIP, ())));
+    p.behavior(on_key(PAGE_KEY, ROOT, ' ').on_release(|g| {
+        let first = g.visible(PAGE[0]);
+        show_page(&g.when(first), 1);
+        show_page(&g.when(!first), 0);
+        g.emit(FLIP, ());
+    }));
     for i in 0..TABS.len() {
         p.behavior(on_click(TAB_CLICK[i], TABS[i]).on_release(move |g| {
-            g.set_visible(PAGE[i], true);
-            g.set_visible(PAGE[1 - i], false);
+            show_page(g, i);
             g.emit(TAB[i], ());
         }));
     }
