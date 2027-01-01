@@ -358,3 +358,10 @@ These replace the earlier op list, output table and state variables.
 - **Per container, opt-in,** for its direct children. Visual translation only: slots, hit-testing and queries see the final position.
 - **Measured relative to the container,** so moving it as a whole is not eased.
 - **A node released from a drag** starts from where it was drawn.
+
+## App-placed layout (milestone 5)
+
+- **App-placed containers** are regions. Child rects are node properties, so they are part of the scene and go through the worker like any content.
+- **One slot** carries all that the app places by: container sizes and the running drag.
+- **Stale answers** lose their rects, except in a commit that acks something new: that is the app's final word on a drop and may not be repeated.
+- **Drop timeout** is set per behaviour by the app, off by default.

@@ -1,0 +1,155 @@
+# Architecture
+
+renderd is a daemon that draws an app's UI and runs its layout and interactions. The aim:
+**an app cannot make renderd drop a frame.** A frame never waits on an app, and waits on
+layout only until a deadline. A slow app or a heavy layout makes *content* late, never the
+frame. The design is in `renderd-handoff*.md`, the reasons in `DECISIONS.md`; this file
+describes the code as it is.
+
+## Crates
+
+| Crate | Contents |
+|---|---|
+| `proto` | what both sides share: wire types, shared memory, programs and their evaluator, caps |
+| `sdk` | the app side: `Client`, `Patches`, `NodeSpec`, recording behaviours |
+| `renderd` | the daemon |
+| `demo3` | the demo app, one feature per part of the design |
+
+## Connection and IPC
+
+A UNIX socket does the handshake and, by closing, says that the other side is gone. renderd
+creates one sealed memfd per client and passes its fd over the socket. `SO_PEERCRED`
+restricts clients to renderd's user. There is one client at a time; the newest wins.
+
+| In the mapping | Direction | Semantics |
+|---|---|---|
+| header | renderd → app | window size, pointer, frame counters: plain atomics |
+| commit ring | app → renderd | SPSC, never lost; full means the app waits |
+| event ring | renderd → app | behaviour ends and drops, never lost (slot reserved up front) |
+| slot | renderd → app | `Intent`: container sizes and the running drag, latest wins |
+
+The app is woken through a futex. renderd's ingest thread polls the commit ring every 1 ms.
+Everything read from the mapping or the socket is untrusted: copied, then validated. A
+rejected commit is reported over the socket and the client is disconnected.
+
+## Scene
+
+A retained tree with app-assigned ids, changed by atomic commits of patches (insert, remove,
+move, set node, set text, set and remove behaviour, place, answer). `scene/apply.rs`
+validates a commit against the caps and produces a new immutable `SceneVersion` (chunked
+copy-on-write), which `scene/exchange.rs` hands to the render thread; newer versions
+replace unread ones.
+
+Each container says how its children are laid out:
+
+| Kind | Solved by | Rule |
+|---|---|---|
+| scaffold row, column, grid, stack | render thread | binding boxes, sizes only flow down |
+| flex | layout worker | Taffy flexbox with text |
+| app-placed | app | each child gets its rect from the app |
+
+A **region** is a flex or app-placed node (or text) whose box comes from the scaffold. It is
+the unit of worker jobs, caching, fallback and anti-flicker. Content never changes its box
+and is clipped to it. The children of an app-placed node are positioned by the worker at
+their rects; their contents are ordinary flex layout.
+
+## Threads
+
+| Thread | Does |
+|---|---|
+| render (winit, `SCHED_FIFO`) | input, behaviours, scaffold solve, compose, draw |
+| ingest, one per client | decode, validate and apply commits |
+| 3 layout workers | Taffy and text, one job per region |
+| IPC accept and watch | handshake, detach |
+
+The render thread takes no lock that another thread can hold for long, and large objects
+are freed on workers. Per client state is in `Window` (`window.rs`), in window-local
+logical px.
+
+## A frame
+
+1. Acquire the surface, then take the newest scene and the finished layout results.
+2. Handle queued input against the last composed frame, and run active behaviours.
+3. Solve the scaffold if boxes changed; post jobs for regions whose inputs changed.
+4. Wait for visible regions until the deadline (refresh period - recent draw cost - a
+   quarter period).
+5. Compose the draw list, upload, draw, present.
+6. Publish window state and the intent.
+
+## Fallbacks
+
+A region shows the first of: its final layout; the previous layout of the same box (not a
+degradation); its fallback for a changed box, which is the skeleton, the old content
+clipped and inert under a tint, or blank. It stays on a fallback until there is no gesture
+and input has been quiet for 3 frames.
+
+Workers take visible regions first. A region is on one worker at a time, and regions that
+overran the frame budget leave one worker free.
+
+## Behaviours
+
+Small programs recorded by the SDK (a closure runs once, building instructions), sent as
+part of the scene and run by renderd. Straight-line, typed, no loops; validated once; at
+most 128 instructions. Phases: start, move, release, cancel. Triggers: drag, click, key,
+hover, optionally delegated to a container's children.
+
+They never change the scene. Their effects are **pending edits** (`scene/edits.rs`) on top
+of it: colour, visibility, scaffold size, translate, raise, order previews and template
+instances. Edits from a release stay until the app acks the event and the new content is on
+screen; cancel (Escape, focus loss) drops them.
+
+## Drag and drop
+
+**In renderd** (flex lists and grids): the behaviour previews an order, the worker lays it
+out, and the app hears of it only at the drop.
+
+**In the app** (app-placed containers, behaviour marked `intents`):
+
+```text
+renderd → app   Intent { containers, drag { gesture, seq, card, pointer, card_at } }
+app → renderd   commit { answer(gesture, seq), place... }
+renderd → app   Event  { drag }                               the drop, or a cancel
+app → renderd   commit { answer, place..., ack }
+```
+
+- The program translates the card, so it follows the pointer without the app. renderd draws
+  it there whatever rect the app gives it.
+- Rects in an answer to a drag that a newer one has replaced are ignored, unless the commit
+  also acks something new.
+- After the drop the card is held where it was released until the app acks, or until the
+  behaviour's `drop_timeout`.
+- The intent also carries each app-placed container's size, so the app can place on resize.
+
+A container with `ease` lets its children glide to new positions, visually only.
+
+## Where to look in renderd
+
+| Path | Contents |
+|---|---|
+| `app.rs` | winit wiring and the frame |
+| `window.rs` | per-client state |
+| `scene/` | store, apply, ingest, edits, order previews, instances |
+| `layout/` | scaffold solve; Taffy |
+| `worker/` | the pool and its mailbox |
+| `frame/` | region cache, ladder, compose, deadline, stats |
+| `input/` | hit-testing and the behaviour runtime |
+| `text/`, `gfx/` | shaping and atlas; wgpu |
+| `ipc/`, `platform/` | socket; realtime setup and signals |
+
+## Limits
+
+Caps are in `proto/src/caps.rs` and are rough guesses. Among them: 1024 nodes, 64 regions,
+8 app-placed containers, 64 texts of 120 bytes, 64 behaviours, 8 unacked instances.
+
+Known gaps: one client and one window; hit-testing uses layout slots, so a held or easing
+node is not hit where it is drawn; a held card keeps its window position if the window is
+resized meanwhile.
+
+## Testing knobs
+
+| | |
+|---|---|
+| `RENDERD_LAYOUT_DELAY_MS`, `..._REGIONS` | slow down layout jobs (demo3: regions 61 and 70) |
+| `RENDERD_FRAME_BUDGET_MS` | replace the deadline estimate |
+| `demo3 --stall` | the app blocks for 2 s every 5 s |
+| `demo3 --drop-timeout` | dashboard drops give up after 500 ms |
