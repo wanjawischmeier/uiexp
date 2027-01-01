@@ -1,6 +1,6 @@
 use super::TextAlign;
 use proto::program::NodeId;
-use proto::scene::{Len, WireNode, WireText, LAYOUT_COLUMN, LAYOUT_GRID, LAYOUT_ROW, LAYOUT_STACK,
+use proto::scene::{Len, WireNode, WireText, LAYOUT_COLUMN, LAYOUT_GRID, LAYOUT_PLACED, LAYOUT_ROW, LAYOUT_STACK,
     NODE_KIND_TEXT, TEXT_ALIGN_MASK, TEXT_ALIGN_SHIFT, TEXT_WRAP};
 
 #[derive(Clone, Copy, Debug)]
@@ -154,6 +154,17 @@ impl NodeSpec {
     /// Every child gets the whole box, minus its `inset`. Later children paint on top.
     pub fn stack(mut self) -> Self {
         self.0.layout = LAYOUT_STACK;
+        self
+    }
+    /// The app gives every child its rect, with `place` or `Patches::place`. Only where a
+    /// region can be: at the root or inside a scaffold container.
+    pub fn app_placed(mut self) -> Self {
+        self.0.layout = LAYOUT_PLACED;
+        self
+    }
+    /// The rect inside an app-placed parent, relative to its top-left corner.
+    pub fn place(mut self, x: f32, y: f32, w: f32, h: f32) -> Self {
+        self.0.place = [x, y, w, h];
         self
     }
     /// Exactly `size` px along the parent scaffold row or column.

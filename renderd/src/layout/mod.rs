@@ -3,7 +3,7 @@
 
 use crate::scene::FlatScene;
 use crate::text::{self, Avail, Shaped};
-use proto::scene::{Len, WireNode, DIR_COLUMN};
+use proto::scene::{Len, WireNode, DIR_COLUMN, LAYOUT_PLACED};
 use std::sync::Arc;
 use taffy::prelude::*;
 use taffy::tree::NodeId as TNode;

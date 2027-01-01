@@ -448,7 +448,7 @@ impl Runtime {
         let instance = self.edits.instance_of(active.id);
         if emit.is_none() && !self.edits.holds(active.id) {
             self.events.release();
-        } else if let Some(seq) = self.events.publish(world.shm, active.behavior.id, cancelled, emit, instance) {
+        } else if let Some(seq) = self.events.publish(world.shm, active.behavior.id, cancelled, emit, instance, None) {
             self.edits.seal(active.id, seq);
         }
     }

@@ -52,6 +52,9 @@ pub const LAYOUT_ROW: u8 = 1;
 pub const LAYOUT_COLUMN: u8 = 2;
 pub const LAYOUT_GRID: u8 = 3; // uniform cells
 pub const LAYOUT_STACK: u8 = 4; // every child gets the whole box, minus its inset
+// The app gives every child its rect. Such a node is always a region, and no scaffold: each
+// child's content is flex-laid-out inside its rect.
+pub const LAYOUT_PLACED: u8 = 5;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -90,6 +93,9 @@ pub struct WireNode {
     pub cell_min_width: f32,
     pub cell_height: f32,
     pub inset: [f32; 4], // l, t, r, b inside a scaffold stack
+    // x, y, w, h of a child of an app-placed node, relative to its parent's top-left corner.
+    // Padding and the flex sizes don't apply to it.
+    pub place: [f32; 4],
 }
 
 impl WireNode {
@@ -130,6 +136,7 @@ impl WireNode {
             cell_min_width: 0.0,
             cell_height: 0.0,
             inset: [0.0; 4],
+            place: [0.0; 4],
         }
     }
 }

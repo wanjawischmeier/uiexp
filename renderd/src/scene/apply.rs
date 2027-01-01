@@ -1,9 +1,10 @@
 use super::store::{Entry, INSTANCE_GENERATION};
 use super::{Handle, SceneVersion};
 use proto::{
-    caps::{MAX_BEHAVIORS, MAX_DEPTH, MAX_NODES, MAX_PATCHES, MAX_REGIONS, MAX_SIZE, MAX_TEXTS, MAX_WEIGHT, MIN_WEIGHT, RESERVED_ID},
+    caps::{MAX_BEHAVIORS, MAX_DEPTH, MAX_NODES, MAX_PATCHES, MAX_PLACED, MAX_REGIONS, MAX_SIZE, MAX_TEXTS, MAX_WEIGHT, MIN_WEIGHT, RESERVED_ID},
     program::{validate, NodeId, Reject, NO_NODE},
-    scene::{Commit, Patch, WireNode, LAYOUT_COLUMN, LAYOUT_FLEX, LAYOUT_GRID, LAYOUT_ROW, LAYOUT_STACK,
+    scene::{Commit, Patch, WireNode, LAYOUT_COLUMN, LAYOUT_FLEX, LAYOUT_GRID, LAYOUT_PLACED,
+        LAYOUT_ROW, LAYOUT_STACK,
         NODE_KIND_BOX, NODE_KIND_TEXT, FALLBACK_AUTO, FALLBACK_BLANK, FLAG_SKELETON, FLAG_TEMPLATE, WireText,
         WireBehavior, BEHAVIOR_DELEGATED, TRIGGER_HOVER},
 };
@@ -125,6 +126,15 @@ impl SceneVersion {
                     next.set_behavior(behavior)?;
                     listening.push(behavior.id);
                 }
+                Patch::Place { node, rect } => {
+                    let entry = next.entry_mut(node).ok_or(ApplyError::Missing(node))?;
+                    if entry.node.place != rect {
+                        entry.node.place = rect;
+                        dirty.push((node, false));
+                    }
+                }
+                // nothing to check it against until renderd sends drags
+                Patch::Answer { .. } => {}
                 Patch::RemoveBehavior { id } => {
                     if next.behaviors.iter().any(|b| b.id == id) {
                         Arc::make_mut(&mut next.behaviors).retain(|b| b.id != id);
@@ -134,6 +144,7 @@ impl SceneVersion {
         }
         let mut texts = 0;
         let mut regions = 0;
+        let mut placed = 0;
         for &id in next.index.keys() {
             let entry = next.entry(id).ok_or(ApplyError::Missing(id))?;
             match (entry.node.kind, entry.text) {
@@ -173,6 +184,10 @@ impl SceneVersion {
                 return Err(ApplyError::Layout(id));
             }
             if region { regions += 1; }
+            if entry.node.layout == LAYOUT_PLACED {
+                if !region { return Err(ApplyError::Layout(id)); }
+                placed += 1;
+            }
             let mut cur = id;
             let mut depth = 0;
             while cur != NO_NODE {
@@ -181,7 +196,7 @@ impl SceneVersion {
                 depth += 1;
             }
         }
-        if texts > MAX_TEXTS || regions > MAX_REGIONS { return Err(ApplyError::Capacity); }
+        if texts > MAX_TEXTS || regions > MAX_REGIONS || placed > MAX_PLACED { return Err(ApplyError::Capacity); }
         // a behaviour lives as long as its node; a new one must have it by now
         let orphaned = |b: &Arc<WireBehavior>| !next.index.contains_key(&b.node);
         if let Some(b) = next.behaviors.iter().find(|b| listening.contains(&b.id) && orphaned(b)) {
@@ -299,11 +314,11 @@ fn valid_layout(n: &WireNode, in_scaffold: bool) -> bool {
     let length = |v: f32| (0.0..=MAX_SIZE).contains(&v);
     let weight = n.weight == 0.0 || (MIN_WEIGHT..=MAX_WEIGHT).contains(&n.weight);
     let item = weight && length(n.min_size) && length(n.max_size) && n.min_size <= n.max_size
-        && n.inset.iter().all(|&v| length(v));
+        && n.inset.iter().chain(&n.place).all(|&v| length(v));
     let container = n.kind == NODE_KIND_BOX && in_scaffold;
     item && match n.layout {
         LAYOUT_FLEX => true,
-        LAYOUT_ROW | LAYOUT_COLUMN | LAYOUT_STACK => container,
+        LAYOUT_ROW | LAYOUT_COLUMN | LAYOUT_STACK | LAYOUT_PLACED => container,
         LAYOUT_GRID => container && (1.0..=MAX_SIZE).contains(&n.cell_min_width) && length(n.cell_height),
         _ => false,
     }
@@ -507,6 +522,30 @@ mod validation_tests {
         assert_eq!(reject(vec![put(1, NO_NODE, |n| n.flags = FLAG_SKELETON)]), Some(ApplyError::Skeleton(1)));
         let odd = put(1, NO_NODE, |n| (n.layout, n.fallback) = (LAYOUT_COLUMN, FALLBACK_BLANK));
         assert_eq!(reject(vec![odd]), Some(ApplyError::Layout(1)));
+    }
+
+    #[test]
+    fn app_placed_containers_are_regions() {
+        let column = put(1, NO_NODE, |n| n.layout = LAYOUT_COLUMN);
+        let placed = |id, parent| put(id, parent, |n| n.layout = LAYOUT_PLACED);
+        let good = vec![column.clone(), placed(2, 1), insert(3, 2)];
+        let scene = SceneVersion::default().apply(&Commit { seq: 1, ack_seq: 0, patches: good }).unwrap();
+        assert!(scene.is_region(2) && !scene.is_region(3));
+
+        let place = |rect| Commit { seq: 2, ack_seq: 0, patches: vec![Patch::Place { node: 3, rect }] };
+        let moved = scene.apply(&place([10.0, 0.0, 5.0, 5.0])).unwrap();
+        assert_eq!((scene.revision(2), moved.revision(2)), (Some(1), Some(2)));
+        assert_eq!(scene.apply(&place([0.0; 4])).unwrap().revision(2), Some(1)); // unchanged
+        assert_eq!(scene.apply(&place([f32::NAN, 0.0, 1.0, 1.0])).err(), Some(ApplyError::Layout(3)));
+
+        // only where a region can be
+        assert_eq!(reject(vec![insert(1, NO_NODE), placed(2, 1)]), Some(ApplyError::Layout(2)));
+        let many = |n: usize| {
+            let containers = (2..n as NodeId + 2).map(|id| placed(id, 1));
+            reject([column.clone()].into_iter().chain(containers).collect())
+        };
+        assert_eq!(many(MAX_PLACED), None);
+        assert_eq!(many(MAX_PLACED + 1), Some(ApplyError::Capacity));
     }
 
     #[test]

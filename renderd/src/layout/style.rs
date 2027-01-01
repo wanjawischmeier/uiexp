@@ -28,6 +28,17 @@ fn lp(v: f32) -> LengthPercentage {
     LengthPercentage::length(sane(v))
 }
 
+/// A child of an app-placed node: exactly its rect, whatever its siblings and content are.
+pub(super) fn placed_style(s: &mut Style, place: [f32; 4]) {
+    let [x, y, w, h] = place.map(sane);
+    let auto = LengthPercentageAuto::auto;
+    s.position = Position::Absolute;
+    s.inset = Rect { left: LengthPercentageAuto::length(x), top: LengthPercentageAuto::length(y), right: auto(), bottom: auto() };
+    s.size = Size { width: Dimension::length(w), height: Dimension::length(h) };
+    s.min_size = Size { width: auto(), height: auto() };
+    s.max_size = Size { width: auto(), height: auto() };
+}
+
 pub(super) fn base_style(nd: &WireNode) -> Style {
     let mut s = Style {
         display: Display::Flex,
@@ -48,6 +59,9 @@ pub(super) fn base_style(nd: &WireNode) -> Style {
         },
         ..Default::default()
     };
+    if nd.layout == LAYOUT_PLACED {
+        s.position = Position::Relative; // the containing block of its children
+    }
     s.align_items = match nd.align_items {
         1 => AlignItems::START,
         2 => AlignItems::CENTER,

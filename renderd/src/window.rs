@@ -10,7 +10,7 @@ use crate::scene::{Ingest, SceneInbox, SceneVersion};
 use crate::text::AtlasImage;
 use crate::worker::{Job, LayoutWorker, RegionResult, Retired};
 use log::debug;
-use proto::Shm;
+use proto::{caps::MAX_PLACED, scene::LAYOUT_PLACED, ContainerBox, IntentWriter, Shm};
 use std::{
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
@@ -35,6 +35,8 @@ pub struct Window {
     inputs: Vec<Input>, // since the last frame
     runtime: input::Runtime,
     dragging: bool,
+    containers: Vec<ContainerBox>, // app-placed ones, of the last scaffold solve
+    intents: IntentWriter,
 }
 
 impl Window {
@@ -58,6 +60,8 @@ impl Window {
             inputs: Vec::new(),
             runtime: input::Runtime::default(),
             dragging: false,
+            containers: Vec::with_capacity(MAX_PLACED),
+            intents: IntentWriter::default(),
         }
     }
 
@@ -140,6 +144,14 @@ impl Window {
             if self.needs_solve {
                 self.scaffold.solve(scene, size, scale, &self.runtime.edits);
                 self.cache.update(scene, self.scaffold.placed(), scale, |old| worker.retire(Retired::Layout(old)));
+                self.containers.clear();
+                self.containers.extend(
+                    self.scaffold
+                        .placed()
+                        .iter()
+                        .filter(|p| p.region && scene.node(p.id).is_some_and(|n| n.layout == LAYOUT_PLACED))
+                        .map(|p| ContainerBox { node: p.id, w: p.rect.w, h: p.rect.h }),
+                );
                 self.needs_solve = false;
                 self.needs_submit = true;
                 self.needs_compose = true;
@@ -194,7 +206,8 @@ impl Window {
     }
 
     /// renderd -> client state. `pointer` is relative to the window.
-    pub fn publish(&self, size: (f32, f32), pointer: (f32, f32), buttons: u32, frames: u64, dropped: u64) {
+    pub fn publish(&mut self, size: (f32, f32), pointer: (f32, f32), buttons: u32, frames: u64, dropped: u64) {
+        self.intents.publish(&self.shm, &self.containers, None);
         self.shm.set_window(size.0 as u32, size.1 as u32);
         self.shm.set_mouse(pointer.0, pointer.1, buttons);
         self.shm.header().frames_presented.store(frames, Ordering::Relaxed);

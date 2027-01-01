@@ -21,6 +21,7 @@ pub const MAX_DEPTH: usize = 64;
 pub const MAX_TEXTS: usize = 64;
 pub const MAX_TEXT_BYTES: usize = 120;
 pub const MAX_REGIONS: usize = 64;
+pub const MAX_PLACED: usize = 8; // app-placed containers
 
 // scaffold
 pub const MAX_SIZE: f32 = 1.0e6; // any length, logical px

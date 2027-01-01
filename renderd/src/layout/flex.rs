@@ -74,6 +74,8 @@ pub fn layout_region(
             style.size = Size { width: Dimension::length(rw), height: Dimension::length(rh) };
             style.min_size = Size { width: LengthPercentageAuto::auto(), height: LengthPercentageAuto::auto() };
             style.max_size = Size { width: LengthPercentageAuto::auto(), height: LengthPercentageAuto::auto() };
+        } else if scene.parent[i].is_some_and(|p| scene.nodes[p].layout == LAYOUT_PLACED) {
+            placed_style(&mut style, nd.place);
         }
         tn[i] = Some(match texts.get(i).and_then(|t| t.clone()) {
             Some(sh) if scene.children[i].is_empty() => tree.new_leaf_with_context(style, sh).map_err(te)?,

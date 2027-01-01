@@ -8,6 +8,9 @@ pub const TRIGGER_HOVER: u8 = 3; // active while the pointer is over the node
 
 /// The behaviour covers the node's children: the one under the pointer is `pressed`.
 pub const BEHAVIOR_DELEGATED: u8 = 1;
+/// A drag that moves a child of an app-placed container: renderd tells the app where it is
+/// (see `Drag`), and the app places the children.
+pub const BEHAVIOR_INTENTS: u8 = 2;
 
 /// Recorded by the SDK and sent with a commit.
 #[repr(C)]

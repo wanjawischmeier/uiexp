@@ -1,6 +1,6 @@
 use crate::{record::tape, Gesture, SdkError};
 use proto::program::{validate, Instr, NodeId, Phase, Reject, Type, WireProgram, MAX_SLOTS};
-use proto::scene::{WireBehavior, BEHAVIOR_DELEGATED, TRIGGER_CLICK, TRIGGER_DRAG, TRIGGER_HOVER, TRIGGER_KEY};
+use proto::scene::{WireBehavior, BEHAVIOR_DELEGATED, BEHAVIOR_INTENTS, TRIGGER_CLICK, TRIGGER_DRAG, TRIGGER_HOVER, TRIGGER_KEY};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Button {
@@ -72,6 +72,13 @@ impl Behavior {
     /// Pointer movement before a drag starts, logical px.
     pub fn slop(mut self, px: f32) -> Self {
         self.wire.slop_px = px;
+        self
+    }
+
+    /// For a drag that moves a child of an app-placed container: renderd reports where it
+    /// is (`Client::intent`), and its event carries the drop.
+    pub fn intents(mut self) -> Self {
+        self.wire.flags |= BEHAVIOR_INTENTS;
         self
     }
 

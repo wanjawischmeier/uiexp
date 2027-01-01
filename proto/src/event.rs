@@ -14,6 +14,23 @@ use std::{mem::size_of, ptr, sync::atomic::Ordering, time::Duration};
 
 const CANCELLED: u8 = 1;
 const EMITTED: u8 = 2; // `tag` and the arguments are set
+const DRAGGED: u8 = 4; // `drag` is set
+
+/// A drag with intents over an app-placed container: in the latest-wins slot while it runs,
+/// and in the event that ends it. Positions are logical px relative to the container's
+/// top-left corner.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct Drag {
+    pub gesture: u64,
+    /// Counts up with every value renderd sends. A commit that answers one names it.
+    pub seq: u64,
+    pub container: NodeId,
+    pub card: NodeId,
+    pub pointer: [f32; 2],
+    pub card_at: [f32; 2], // the top-left corner of the card as it is drawn
+}
+const _: () = assert!(size_of::<Drag>() == 40);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Pod, Zeroable)]
@@ -26,8 +43,10 @@ pub(crate) struct WireEvent {
     flags: u8,
     instance: u32, // NO_NODE without one
     _reserved: u32,
+    drag: Drag,
 }
-const _: () = assert!(size_of::<WireEvent>() == 40);
+const WORDS: usize = 10;
+const _: () = assert!(size_of::<WireEvent>() == WORDS * 8);
 
 /// A behaviour ended. `seq` counts from 1; acknowledge it to let the app's values show
 /// again over what the behaviour changed.
@@ -40,6 +59,8 @@ pub struct Event {
     /// The root of the template instance the behaviour made. It stays on screen until the
     /// event is acked; the app keeps it by inserting these ids in the commit with the ack.
     pub instance: Option<NodeId>,
+    /// The drop of a drag with intents, or where it was when it was cancelled.
+    pub drag: Option<Drag>,
 }
 
 fn encode(v: Value) -> (u8, u32) {
@@ -98,6 +119,7 @@ impl EventWriter {
         cancelled: bool,
         emit: Option<(u32, [Value; 3])>,
         instance: Option<NodeId>,
+        drag: Option<Drag>,
     ) -> Option<u64> {
         if self.reserved == 0 {
             return None;
@@ -116,17 +138,26 @@ impl EventWriter {
                 (event.arg_types[i], event.args[i]) = encode(v);
             }
         }
+        if let Some(drag) = drag {
+            event.flags |= DRAGGED;
+            event.drag = drag;
+        }
         shm.write_event(&event);
-        let h = shm.header();
-        h.event_head.store(self.head, Ordering::Release);
-        h.event_signal.fetch_add(1, Ordering::Release);
-        // SAFETY: the word lives as long as the mapping; waking does not block.
-        unsafe { libc::syscall(libc::SYS_futex, h.event_signal.as_ptr(), libc::FUTEX_WAKE, i32::MAX) };
+        shm.header().event_head.store(self.head, Ordering::Release);
+        shm.wake_app();
         Some(self.head)
     }
 }
 
 impl Shm {
+    /// Wake the app from `wait_events`. Does not block.
+    pub(crate) fn wake_app(&self) {
+        let h = self.header();
+        h.event_signal.fetch_add(1, Ordering::Release);
+        // SAFETY: the word lives as long as the mapping.
+        unsafe { libc::syscall(libc::SYS_futex, h.event_signal.as_ptr(), libc::FUTEX_WAKE, i32::MAX) };
+    }
+
     fn event_slot(&self, seq: u64) -> *mut u64 {
         let i = (seq % EVENT_CAPACITY as u64) as usize;
         // SAFETY: inside the event area of the mapping.
@@ -134,14 +165,14 @@ impl Shm {
     }
 
     fn write_event(&self, event: &WireEvent) {
-        let words: [u64; 5] = bytemuck::cast(*event);
+        let words: [u64; WORDS] = bytemuck::cast(*event);
         for (i, word) in words.into_iter().enumerate() {
             unsafe { ptr::write_volatile(self.event_slot(event.seq).add(i), word) };
         }
     }
 
     fn read_event(&self, seq: u64) -> Event {
-        let mut words = [0u64; 5];
+        let mut words = [0u64; WORDS];
         for (i, word) in words.iter_mut().enumerate() {
             *word = unsafe { ptr::read_volatile(self.event_slot(seq).add(i)) };
         }
@@ -153,6 +184,7 @@ impl Shm {
             cancelled: w.flags & CANCELLED != 0,
             emit: (w.flags & EMITTED != 0).then_some((w.tag, args)),
             instance: (w.instance != NO_NODE).then_some(w.instance),
+            drag: (w.flags & DRAGGED != 0).then_some(w.drag),
         }
     }
 
@@ -167,12 +199,15 @@ impl Shm {
         events
     }
 
-    /// The app's side: sleep until there is an event to take, at most for `timeout`. It may
-    /// return early.
-    pub fn wait_events(&self, timeout: Duration) {
+    /// The app's side: sleep until there is an event to take or the latest-wins slot changes,
+    /// at most for `timeout`. It may return early. `waited` is the caller's, 0 at first: a
+    /// value of the slot ends one wait only, whether or not it gets read.
+    pub fn wait_events(&self, timeout: Duration, waited: &mut u64) {
         let h = self.header();
         let seen = h.event_signal.load(Ordering::Acquire);
-        if h.event_head.load(Ordering::Acquire) != h.event_tail.load(Ordering::Relaxed) {
+        let pending = h.event_head.load(Ordering::Acquire) != h.event_tail.load(Ordering::Relaxed);
+        if pending || self.intent_version() != *waited {
+            *waited = self.intent_version();
             return;
         }
         let timeout = libc::timespec { tv_sec: timeout.as_secs() as _, tv_nsec: timeout.subsec_nanos() as _ };
@@ -186,6 +221,7 @@ impl Shm {
                 &timeout as *const libc::timespec,
             )
         };
+        *waited = self.intent_version();
     }
 }
 
@@ -205,17 +241,18 @@ mod tests {
         assert!(writer.reserve(&shm));
 
         let args = [Value::Node(Some(7)), Value::Num(2.5), Value::Bool(true)];
-        assert_eq!(writer.publish(&shm, 4, false, Some((9, args)), Some(12)), Some(1));
-        while writer.publish(&shm, 5, true, None, None).is_some() {}
+        assert_eq!(writer.publish(&shm, 4, false, Some((9, args)), Some(12), None), Some(1));
+        let drag = Drag { gesture: 3, seq: 8, container: 1, card: 2, pointer: [4.0, 5.0], card_at: [6.0, 7.0] };
+        while writer.publish(&shm, 5, true, None, None, Some(drag)).is_some() {}
         assert!(!writer.reserve(&shm)); // full until the app reads
 
-        shm.wait_events(Duration::from_secs(60)); // returns at once
+        shm.wait_events(Duration::from_secs(60), &mut 0); // returns at once
         let events = shm.take_events();
         assert_eq!(events.len(), EVENT_CAPACITY);
-        assert_eq!(events[0], Event { seq: 1, behavior: 4, cancelled: false, emit: Some((9, args)), instance: Some(12) });
-        assert_eq!(events[1], Event { seq: 2, behavior: 5, cancelled: true, emit: None, instance: None });
+        assert_eq!(events[0], Event { seq: 1, behavior: 4, cancelled: false, emit: Some((9, args)), instance: Some(12), drag: None });
+        assert_eq!(events[1], Event { seq: 2, behavior: 5, cancelled: true, emit: None, instance: None, drag: Some(drag) });
         assert!(shm.take_events().is_empty());
         assert!(writer.reserve(&shm));
-        shm.wait_events(Duration::from_millis(1));
+        shm.wait_events(Duration::from_millis(1), &mut 0);
     }
 }

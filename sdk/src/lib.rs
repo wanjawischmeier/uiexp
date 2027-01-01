@@ -15,7 +15,7 @@ pub use record::{Bool, Effects, EmitArgs, Gesture, Handle, Node, Num, Slot};
 pub use scene::*;
 pub use proto::program::{NodeId, Reject, Side, Value, NO_NODE};
 pub use proto::scene::Len;
-pub use proto::Event;
+pub use proto::{ContainerBox, Drag, Event, Intent};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SdkError {

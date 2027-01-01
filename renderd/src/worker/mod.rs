@@ -365,7 +365,7 @@ impl LayoutWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proto::{program::NO_NODE, scene::{Commit, Len, Patch, WireNode, LAYOUT_ROW}};
+    use proto::{program::NO_NODE, scene::{Commit, Len, Patch, WireNode, LAYOUT_PLACED, LAYOUT_ROW}};
 
     fn job(region: u64, visible: bool, w: f32) -> Job {
         Job {
@@ -414,6 +414,29 @@ mod tests {
         assert_eq!(order, [1, 2, 4]); // 3 is slow too, and has to wait
         slot.done(first, false);
         assert_eq!(taken(&mut slot), Some(3));
+    }
+
+    #[test]
+    fn children_of_an_app_placed_region_get_their_rects() {
+        let mut root = WireNode::new(1, NO_NODE);
+        root.layout = LAYOUT_ROW;
+        let mut region = WireNode::new(2, 1);
+        (region.layout, region.padding) = (LAYOUT_PLACED, [10.0; 4]); // the padding is ignored
+        let mut first = WireNode::new(3, 2);
+        (first.place, first.width) = ([20.0, 30.0, 50.0, 40.0], Len::px(500.0));
+        let mut second = WireNode::new(4, 2);
+        second.place = [100.0, 5.0, 10.0, 10.0];
+        let mut inner = WireNode::new(5, 3);
+        (inner.width, inner.height) = (Len::px(8.0), Len::px(8.0));
+        let patches = [root, region, first, second, inner].map(|node| Patch::Insert { node, before: None, text: None });
+        let scene = SceneVersion::default().apply(&Commit { seq: 1, ack_seq: 0, patches: patches.to_vec() }).unwrap();
+
+        let inputs = Inputs { rev: 1, order: 0, w: 300.0, h: 200.0, scale: 1.0 };
+        let job = Job { session: 1, region: scene.handle(2).unwrap(), inputs, visible: true, budget: Duration::ZERO, scene: Arc::new(scene), reorders: Default::default(), posted: Instant::now() };
+        let (out, _) = build(job, None).unwrap();
+        let rects: Vec<_> = out.layout.rects.iter().map(|r| (r.x, r.y, r.w, r.h)).collect();
+        // preorder: the region, the first child and what is in it, the second child
+        assert_eq!(rects, [(0.0, 0.0, 300.0, 200.0), (20.0, 30.0, 50.0, 40.0), (20.0, 30.0, 8.0, 8.0), (100.0, 5.0, 10.0, 10.0)]);
     }
 
     #[test]

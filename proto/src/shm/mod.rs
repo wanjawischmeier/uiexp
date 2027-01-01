@@ -2,9 +2,11 @@
 
 mod header;
 mod ring;
+mod slot;
 
 pub use header::Header;
 pub use ring::{CommitConsumer, CommitProducer, RingError};
+pub use slot::{ContainerBox, Intent, IntentWriter};
 
 use crate::{event::WireEvent, EVENT_CAPACITY, MAGIC, VERSION};
 use log::debug;
@@ -21,7 +23,8 @@ use std::{
 
 pub const HEADER_SIZE: usize = size_of::<Header>();
 pub const EVENT_OFFSET: usize = HEADER_SIZE;
-pub const COMMIT_OFFSET: usize = (EVENT_OFFSET + EVENT_CAPACITY * size_of::<WireEvent>() + 63) & !63;
+pub const SLOT_OFFSET: usize = (EVENT_OFFSET + EVENT_CAPACITY * size_of::<WireEvent>() + 63) & !63;
+pub const COMMIT_OFFSET: usize = (SLOT_OFFSET + slot::SLOT_BYTES + 63) & !63;
 pub const REGION_SIZE: usize = COMMIT_OFFSET + ring::RING_BYTES;
 
 pub struct Shm {

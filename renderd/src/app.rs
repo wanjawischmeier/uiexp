@@ -215,7 +215,7 @@ impl App {
 
         // 5. renderd -> client state; the window is at the surface's origin
         let (lw, lh) = size;
-        if let Some(w) = &self.window {
+        if let Some(w) = self.window.as_mut() {
             w.publish(size, self.pointer, self.buttons, self.total_frames, self.dropped_frames);
         }
 

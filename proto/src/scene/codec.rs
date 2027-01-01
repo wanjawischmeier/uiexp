@@ -57,6 +57,16 @@ pub fn encode_commit(commit: &Commit, out: &mut Vec<u8>) -> Result<(), CodecErro
             }
             Patch::SetBehavior(ref behavior) => { out.push(5); put(out, &**behavior); }
             Patch::RemoveBehavior { id } => { out.push(6); put(out, &id); }
+            Patch::Place { node, rect } => {
+                out.push(7);
+                put(out, &node);
+                put(out, &rect);
+            }
+            Patch::Answer { gesture, seq } => {
+                out.push(8);
+                put(out, &gesture);
+                put(out, &seq);
+            }
         }
         if out.len() > COMMIT_SLOT_BYTES {
             out.clear();
@@ -104,6 +114,8 @@ pub fn decode_commit(bytes: &[u8]) -> Result<Commit, CodecError> {
             4 => Patch::SetText { node: r.take()?, text: r.optional()? },
             5 => Patch::SetBehavior(Box::new(r.take::<WireBehavior>()?)),
             6 => Patch::RemoveBehavior { id: r.take()? },
+            7 => Patch::Place { node: r.take()?, rect: r.take()? },
+            8 => Patch::Answer { gesture: r.take()?, seq: r.take()? },
             _ => return Err(CodecError::Tag),
         });
     }
@@ -129,12 +141,14 @@ mod tests {
                 Patch::Remove { node: 2 },
                 Patch::SetBehavior(Box::new(WireBehavior::new(3, 1, 0, WireProgram::from_parts([&[], &[], &[], &[]], &[]).unwrap()))),
                 Patch::RemoveBehavior { id: 3 },
+                Patch::Place { node: 2, rect: [1.0, 2.0, 3.0, 4.0] },
+                Patch::Answer { gesture: 5, seq: 6 },
             ],
         };
         let mut bytes = Vec::new();
         encode_commit(&commit, &mut bytes).unwrap();
         let decoded = decode_commit(&bytes).unwrap();
-        assert_eq!((decoded.seq, decoded.ack_seq, decoded.patches.len()), (12, 4, 7));
+        assert_eq!((decoded.seq, decoded.ack_seq, decoded.patches.len()), (12, 4, 9));
         let mut again = Vec::new();
         encode_commit(&decoded, &mut again).unwrap();
         assert_eq!(bytes, again);

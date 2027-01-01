@@ -3,7 +3,7 @@
 mod commit;
 
 use proto::scene::CodecError;
-use proto::{Event, RingError, Shm};
+use proto::{Event, Intent, RingError, Shm};
 use std::{
     io::{self, ErrorKind, Read},
     os::unix::net::UnixStream,
@@ -36,6 +36,8 @@ pub struct Client {
     ack: u64,          // events up to this seq are dealt with
     bytes: Vec<u8>,    // encode buffer, reused
     rejected: Vec<u8>, // what renderd said before it closed the connection
+    intent_seen: u64,   // version of the latest-wins slot last read
+    intent_waited: u64, // and the one that last ended a wait
 }
 
 const MAX_REASON: usize = 512;
@@ -55,7 +57,7 @@ impl Client {
         let shm = Shm::from_fd(fd)?;
         stream.set_nonblocking(true)?;
         let session = hello.session_id;
-        Ok(Client { stream, shm, session, next_seq: 1, ack: 0, bytes: Vec::new(), rejected: Vec::new() })
+        Ok(Client { stream, shm, session, next_seq: 1, ack: 0, bytes: Vec::new(), rejected: Vec::new(), intent_seen: 0, intent_waited: 0 })
     }
 
     pub fn session(&self) -> u64 {
@@ -72,9 +74,16 @@ impl Client {
         self.shm.take_events()
     }
 
-    /// Like `events`, but waits up to `timeout` for one. It may return early with none.
+    /// What there is to place, if that changed since the last call. Only the latest value is
+    /// kept. Never blocks.
+    pub fn intent(&mut self) -> Option<Intent> {
+        self.shm.read_intent(&mut self.intent_seen)
+    }
+
+    /// Like `events`, but waits up to `timeout` for one, or for a new `intent`. It may return
+    /// early with none.
     pub fn wait_events(&mut self, timeout: Duration) -> Vec<Event> {
-        self.shm.wait_events(timeout);
+        self.shm.wait_events(timeout, &mut self.intent_waited);
         self.shm.take_events()
     }
 

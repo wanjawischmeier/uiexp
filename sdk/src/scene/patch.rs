@@ -1,5 +1,5 @@
 use super::NodeSpec;
-use crate::{Behavior, SdkError};
+use crate::{Behavior, Drag, SdkError};
 use proto::program::NodeId;
 use proto::scene::Patch;
 
@@ -44,6 +44,19 @@ impl Patches {
     /// Move a node in front of `before`, or to the end of `parent`.
     pub fn move_to(&mut self, node: NodeId, parent: NodeId, before: Option<NodeId>) -> &mut Self {
         self.list.push(Patch::Move { node, parent, before });
+        self
+    }
+
+    /// Set the rect of a child of an app-placed node: x, y, w, h relative to its parent.
+    pub fn place(&mut self, node: NodeId, rect: [f32; 4]) -> &mut Self {
+        self.list.push(Patch::Place { node, rect });
+        self
+    }
+
+    /// The `place` calls of this commit answer `drag`. renderd ignores them if the drag is
+    /// outdated by then, so place everything that it may have moved.
+    pub fn answer(&mut self, drag: &Drag) -> &mut Self {
+        self.list.push(Patch::Answer { gesture: drag.gesture, seq: drag.seq });
         self
     }
 
