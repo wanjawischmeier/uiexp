@@ -7,6 +7,7 @@ mod layout;
 mod platform;
 mod scene;
 mod text;
+mod window;
 mod worker;
 
 use platform::{elevate, rt};

@@ -117,12 +117,6 @@ impl DrawList {
         self.moving
     }
 
-    /// Ease nothing from where it is now: the scene is another one.
-    pub fn forget(&mut self) {
-        self.eases.clear();
-        self.moving = false;
-    }
-
     /// The rects and glyphs to draw.
     pub fn output(&self) -> (&[Rect], &GlyphList) {
         if self.lifted {

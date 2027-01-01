@@ -250,10 +250,9 @@ fn exists(world: &World, a: &Active) -> bool {
 }
 
 impl Runtime {
-    /// Forget everything about the client. The pointer stays.
-    pub fn reset(&mut self) {
-        let (pointer, inside) = (self.pointer, self.inside);
-        *self = Runtime { pointer, inside, ..Runtime::default() };
+    /// Set where the pointer is, without an event.
+    pub fn place(&mut self, pointer: (f32, f32), inside: bool) {
+        (self.pointer, self.inside) = (pointer, inside);
     }
 
     pub fn dragging(&self) -> bool {

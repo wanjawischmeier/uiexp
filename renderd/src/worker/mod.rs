@@ -34,7 +34,7 @@ const WORKERS: usize = 3;
 const MAX_SLOW: usize = WORKERS - 1; // workers that slow regions may hold at once
 
 pub struct Job {
-    pub generation: u64, // of the session; results of older ones are dropped
+    pub session: u64, // of the window that asked; it takes the result
     pub region: Handle,
     pub inputs: Inputs,
     pub visible: bool, // visible regions go first
@@ -64,7 +64,7 @@ pub struct RegionLayout {
 }
 
 pub struct RegionResult {
-    pub generation: u64,
+    pub session: u64,
     pub layout: RegionLayout,
     pub atlas: Arc<AtlasImage>, // holds everything this and all earlier results refer to
     pub latency: Duration,      // from posting the job until it was done
@@ -199,12 +199,12 @@ impl Delay {
 /// The text engine as the workers share it.
 struct Text {
     engine: TextEngine,
-    newest: (u64, u64), // (generation, seq) of the newest scene shaped from
+    newest: (u64, u64), // (session, seq) of the newest scene shaped from
 }
 
 /// The result, and how long the job waited for the text engine. None if the region is gone.
 fn build(job: Job, text: Option<&Mutex<Text>>) -> Option<(RegionResult, Duration)> {
-    let Job { generation, region, inputs, scene, reorders, posted, .. } = job;
+    let Job { session, region, inputs, scene, reorders, posted, .. } = job;
     scene.resolve(region)?;
     let flat = scene.flatten_with(region.id, &reorders);
     let mut waited = Duration::ZERO;
@@ -214,8 +214,8 @@ fn build(job: Job, text: Option<&Mutex<Text>>) -> Option<(RegionResult, Duration
             let mut text = text.lock().unwrap();
             waited = locking.elapsed();
             // an older scene than another worker's must not forget the newer one's regions
-            if (generation, scene.seq()) >= text.newest {
-                text.newest = (generation, scene.seq());
+            if (session, scene.seq()) >= text.newest {
+                text.newest = (session, scene.seq());
                 text.engine.retain_regions(|h| scene.resolve(h).is_some() && scene.is_region(h.id));
             }
             let shaped = text.engine.shape_texts(region, &flat.texts, inputs.scale);
@@ -229,7 +229,7 @@ fn build(job: Job, text: Option<&Mutex<Text>>) -> Option<(RegionResult, Duration
         let (nodes, rects, glyphs) = (Vec::new(), Vec::new(), GlyphList::default());
         RegionLayout { handle: region, inputs, epoch: atlas.epoch, nodes, rects, glyphs }
     });
-    Some((RegionResult { generation, layout, atlas, latency: posted.elapsed() }, waited))
+    Some((RegionResult { session, layout, atlas, latency: posted.elapsed() }, waited))
 }
 
 fn run_worker(
@@ -369,7 +369,7 @@ mod tests {
 
     fn job(region: u64, visible: bool, w: f32) -> Job {
         Job {
-            generation: 1,
+            session: 1,
             region: Handle { id: region as NodeId, generation: region },
             inputs: Inputs { rev: 1, order: 0, w, h: 1.0, scale: 1.0 },
             visible,
@@ -428,9 +428,9 @@ mod tests {
         let scene = SceneVersion::default().apply(&Commit { seq: 1, ack_seq: 0, patches: patches.to_vec() }).unwrap();
 
         let inputs = Inputs { rev: 1, order: 0, w: 300.0, h: 200.0, scale: 1.0 };
-        let job = Job { generation: 7, region: scene.handle(2).unwrap(), inputs, visible: true, budget: Duration::ZERO, scene: Arc::new(scene), reorders: Default::default(), posted: Instant::now() };
+        let job = Job { session: 7, region: scene.handle(2).unwrap(), inputs, visible: true, budget: Duration::ZERO, scene: Arc::new(scene), reorders: Default::default(), posted: Instant::now() };
         let (out, _) = build(job, None).unwrap();
-        assert_eq!((out.generation, out.layout.inputs), (7, inputs));
+        assert_eq!((out.session, out.layout.inputs), (7, inputs));
         let rects: Vec<_> = out.layout.rects.iter().map(|r| (r.x, r.y, r.w, r.h)).collect();
         assert_eq!(rects, [(0.0, 0.0, 300.0, 200.0), (10.0, 10.0, 50.0, 20.0)]);
         let nodes: Vec<_> = out.layout.nodes.iter().map(|n| (n.handle.id, n.parent, n.end)).collect();

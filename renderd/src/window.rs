@@ -1,0 +1,272 @@
+//! Everything renderd keeps for one client. All coordinates in here are logical px relative
+//! to the window's top-left corner: input, behaviours, the scaffold solve and the draw list.
+//! The accept thread builds a window, so that attaching allocates nothing on the render
+//! thread, which owns it from then on.
+
+use crate::frame::{self, Stats};
+use crate::input::{self, Input};
+use crate::layout::Scaffold;
+use crate::scene::{Ingest, SceneInbox, SceneVersion};
+use crate::text::AtlasImage;
+use crate::worker::{Job, LayoutWorker, RegionResult, Retired};
+use log::debug;
+use proto::Shm;
+use std::{
+    sync::{atomic::Ordering, Arc},
+    time::{Duration, Instant},
+};
+
+pub struct Window {
+    pub session: u64, // unique, so it also tells layout results of older clients apart
+    pub pid: i32,
+    pub shm: Arc<Shm>,
+    pub seq: u64, // newest scene seen by the render thread
+    pub last_update: Option<Instant>,
+    _ingest: Ingest,
+    inbox: SceneInbox,
+    scaffold: Scaffold,        // boxes of the current scene version
+    cache: frame::RegionCache, // newest region contents
+    pub draw: frame::DrawList,
+    quiet: frame::Quiet,
+    needs_solve: bool,  // the scene or the window changed
+    needs_submit: bool, // regions need a job
+    needs_compose: bool,
+    view: Option<(u64, u64, Arc<SceneVersion>)>, // with instances: of this scene seq and instance revision
+    inputs: Vec<Input>, // since the last frame
+    runtime: input::Runtime,
+    dragging: bool,
+}
+
+impl Window {
+    pub fn new(session: u64, pid: i32, shm: Arc<Shm>, ingest: Ingest, inbox: SceneInbox) -> Window {
+        Window {
+            session,
+            pid,
+            shm,
+            seq: 0,
+            last_update: None,
+            _ingest: ingest,
+            inbox,
+            scaffold: Scaffold::new(),
+            cache: frame::RegionCache::new(),
+            draw: frame::DrawList::new(),
+            quiet: frame::Quiet::new(),
+            needs_solve: false,
+            needs_submit: false,
+            needs_compose: false,
+            view: None,
+            inputs: Vec::new(),
+            runtime: input::Runtime::default(),
+            dragging: false,
+        }
+    }
+
+    /// Where the pointer is when the window appears.
+    pub fn place_pointer(&mut self, pointer: (f32, f32), inside: bool) {
+        self.runtime.place(pointer, inside);
+    }
+
+    /// Queue an event for the next frame.
+    pub fn input(&mut self, event: Input) {
+        input::queue(&mut self.inputs, event);
+    }
+
+    /// The size or the scale of the window changed.
+    pub fn resized(&mut self) {
+        self.needs_solve = true;
+        self.quiet.input();
+    }
+
+    /// Take over the newest retained scene, published by ingest.
+    pub fn begin_frame(&mut self, now: Instant, stats: &mut Stats) {
+        self.quiet.frame();
+        if self.inbox.poll() {
+            self.seq = self.inbox.current().map_or(0, |v| v.seq());
+            self.last_update = Some(now);
+            self.needs_solve = true;
+            stats.updates += 1;
+            debug!("retained scene published: session {} seq {}", self.session, self.seq);
+        }
+    }
+
+    pub fn take_result(
+        &mut self,
+        result: RegionResult,
+        worker: &LayoutWorker,
+        stats: &mut Stats,
+        atlas: &mut Option<Arc<AtlasImage>>,
+    ) {
+        let RegionResult { session, layout, atlas: used, latency } = result;
+        if session != self.session {
+            worker.retire(Retired::Layout(layout));
+            worker.retire(Retired::Atlas(used));
+            return;
+        }
+        stats.job(latency);
+        self.cache.accept(layout, |old| worker.retire(Retired::Layout(old)));
+        // results arrive in any order; a higher revision holds all that a lower one does
+        let outdated = atlas.as_ref().is_some_and(|kept| kept.rev >= used.rev);
+        let unused = if outdated { Some(used) } else { atlas.replace(used) };
+        if let Some(unused) = unused {
+            worker.retire(Retired::Atlas(unused));
+        }
+        self.needs_submit = true; // a cleared atlas drops content
+        self.needs_compose = true;
+    }
+
+    /// Run behaviours, solve the scaffold, post jobs and wait for them until `start + budget`.
+    /// Returns the scene to compose, with whether input has settled.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout(
+        &mut self,
+        size: (f32, f32),
+        scale: f32,
+        start: Instant,
+        budget: Duration,
+        worker: &LayoutWorker,
+        stats: &mut Stats,
+        atlas: &mut Option<Arc<AtlasImage>>,
+    ) -> (Option<Arc<SceneVersion>>, bool) {
+        let app_scene = self.inbox.current_arc();
+        let scene = app_scene.as_ref().map(|s| self.with_instances(s));
+        self.run_behaviors(scene.as_deref(), start);
+        // behaviours may have added or dropped instances
+        let scene = app_scene.as_ref().map(|s| self.with_instances(s));
+        let settled = self.quiet.settled();
+        if settled && self.cache.holding() {
+            self.needs_compose = true;
+        }
+        if let Some(scene) = &scene {
+            if self.needs_solve {
+                self.scaffold.solve(scene, size, scale, &self.runtime.edits);
+                self.cache.update(scene, self.scaffold.placed(), scale, |old| worker.retire(Retired::Layout(old)));
+                self.needs_solve = false;
+                self.needs_submit = true;
+                self.needs_compose = true;
+            }
+            self.post_jobs(scene, budget, worker);
+            // block while visible regions have jobs under way, but never past the deadline
+            let until = start + budget;
+            while self.cache.pending(settled) {
+                let left = until.saturating_duration_since(Instant::now());
+                let result = if left.is_zero() { None } else { worker.result_within(left) };
+                let Some(result) = result else {
+                    stats.missed_deadlines += 1;
+                    break;
+                };
+                self.take_result(result, worker, stats, atlas);
+                self.post_jobs(scene, budget, worker);
+            }
+        }
+        (scene, settled)
+    }
+
+    /// The boxes of this scene version, with the best content there is. True if the draw list
+    /// changed and has to be uploaded.
+    pub fn compose(
+        &mut self,
+        scene: Option<&SceneVersion>,
+        settled: bool,
+        scale: f32,
+        now: Instant,
+        worker: &LayoutWorker,
+        stats: &mut Stats,
+    ) -> bool {
+        self.draw.set_time(now);
+        self.needs_compose |= self.draw.moving();
+        let composed = match scene {
+            Some(scene) if self.needs_compose => {
+                if settled {
+                    self.cache.release(|old| worker.retire(Retired::Layout(old)));
+                }
+                let placed = self.scaffold.placed();
+                let edits = &self.runtime.edits;
+                frame::compose(scene, placed, &mut self.cache, edits, scale, settled, &mut self.draw);
+                self.needs_compose = false;
+                true
+            }
+            _ => false,
+        };
+        for (id, rung) in self.cache.shown() {
+            stats.rung(id, rung);
+        }
+        composed
+    }
+
+    /// renderd -> client state. `pointer` is relative to the window.
+    pub fn publish(&self, size: (f32, f32), pointer: (f32, f32), buttons: u32, frames: u64, dropped: u64) {
+        self.shm.set_window(size.0 as u32, size.1 as u32);
+        self.shm.set_mouse(pointer.0, pointer.1, buttons);
+        self.shm.header().frames_presented.store(frames, Ordering::Relaxed);
+        self.shm.header().dropped_frames.store(dropped.min(u32::MAX as u64) as u32, Ordering::Relaxed);
+    }
+
+    /// Cancel the pending jobs and free the region contents on a worker.
+    pub fn close(mut self, worker: &LayoutWorker) {
+        // if the mailbox is busy, the jobs run and their results are dropped
+        if let Some(mut post) = worker.post() {
+            post.clear();
+        }
+        self.cache.clear(|old| worker.retire(Retired::Layout(old)));
+    }
+
+    /// The app's scene with the pending template instances in it.
+    fn with_instances(&mut self, scene: &Arc<SceneVersion>) -> Arc<SceneVersion> {
+        let instances = self.runtime.edits.instances();
+        if instances.len() == 0 {
+            self.view = None;
+            return scene.clone();
+        }
+        let key = (scene.seq(), self.runtime.edits.instance_rev());
+        match &self.view {
+            Some((seq, rev, view)) if (*seq, *rev) == key => view.clone(),
+            _ => {
+                let view = Arc::new(scene.with_instances(instances));
+                self.view = Some((key.0, key.1, view.clone()));
+                view
+            }
+        }
+    }
+
+    /// Handle the input since the last frame, against what that frame showed.
+    fn run_behaviors(&mut self, scene: Option<&SceneVersion>, now: Instant) {
+        if let Some(scene) = scene {
+            let world = input::World { scene, screen: &self.draw, shm: &self.shm, now };
+            self.runtime.step(&self.inputs, &world);
+            let cache = &self.cache;
+            self.runtime.edits.settle(scene, |region| cache.content_rev(region));
+        } else {
+            self.runtime.idle(&self.inputs);
+        }
+        self.inputs.clear();
+        if self.runtime.dragging() != self.dragging {
+            self.dragging = !self.dragging;
+            if self.dragging {
+                self.quiet.begin_gesture();
+            } else {
+                self.quiet.end_gesture();
+            }
+        }
+        let (boxes, any) = self.runtime.edits.changes();
+        self.needs_solve |= boxes;
+        self.needs_compose |= any;
+    }
+
+    /// A busy mailbox is retried next time.
+    fn post_jobs(&mut self, scene: &Arc<SceneVersion>, budget: Duration, worker: &LayoutWorker) {
+        if !self.needs_submit {
+            return;
+        }
+        if let Some(mut post) = worker.post() {
+            let session = self.session;
+            let reorders = self.runtime.edits.reorders();
+            self.cache.requests(scene, self.scaffold.placed(), |region, inputs, visible| {
+                let posted = Instant::now();
+                let scene = scene.clone();
+                let reorders = reorders.clone();
+                post.add(Job { session, region, inputs, visible, budget, scene, reorders, posted });
+            });
+            self.needs_submit = false;
+        }
+    }
+}
