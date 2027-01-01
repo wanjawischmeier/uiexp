@@ -39,6 +39,11 @@ impl RegionCache {
         RegionCache { regions: HashMap::with_capacity(2 * MAX_REGIONS), epoch: 0, pass: 0 }
     }
 
+    /// Of the newest content. There is none from an earlier one.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     pub fn clear(&mut self, mut retire: impl FnMut(RegionLayout)) {
         for (_, region) in self.regions.drain() {
             for content in [region.content, region.next].into_iter().flatten() {

@@ -1,12 +1,13 @@
-//! Text: shaping (rustybuzz, a HarfBuzz port), rasterization (ab_glyph) into one CPU atlas,
+//! Text: shaping (rustybuzz, a HarfBuzz port), rasterization (ab_glyph) into atlas pages,
 //! greedy line breaking, bidi reordering, measurement and glyph placement.
 //!
-//! Thread split:
-//! - `TextEngine` is shared by the layout workers, one at a time. It splits every text node into runs
-//!   (bidi level x font), shapes each run, makes sure each glyph is in the atlas, and hands
-//!   out `Arc<Shaped>`. Unchanged runs come from a cache.
-//!   It also breaks lines and emits region-local glyph quads; the render thread only moves
-//!   and clips those quads.
+//! All of it runs on the layout workers:
+//! - `Fonts` are shared by all windows and never change.
+//! - `WindowText` belongs to one window. It splits every text node into runs (bidi level x
+//!   font), shapes each run, makes sure each glyph is in the window's atlas pages, and hands
+//!   out `Arc<Shaped>`. Unchanged runs come from a cache. One worker at a time may use it.
+//! - Breaking lines and emitting region-local glyphs needs neither. The render thread only
+//!   uploads new bitmaps, and moves and clips glyphs.
 //!
 //! Units: advances, metrics and slots are in logical px. Bitmaps are rasterized at
 //! `size * scale` (physical px) and glyph origins are snapped to the physical pixel grid.
@@ -22,19 +23,22 @@ use crate::gfx::{Rect, NO_CLIP};
 use std::{collections::HashMap, ops::Range, sync::Arc};
 use unicode_bidi::BidiInfo;
 
-pub const ATLAS_SIZE: u32 = 1024;
 pub const MAX_GLYPHS: usize = 8192; // of a window
 pub const MAX_RUN_GLYPHS: usize = 256; // glyphs per text node (shaping output is truncated)
 const MAX_FONTS: usize = 6;
 const _: () = assert!(MAX_GLYPHS >= MAX_TEXTS * MAX_TEXT_BYTES);
 const WRAP_EPS: f32 = 0.05; // float slack so a measured width never re-wraps itself
 
+mod atlas;
 mod data;
 mod engine;
+mod fonts;
 mod linebreak;
 
+pub use atlas::{Bitmap, PagePool, Upload, PAGE_SIZE, POOL_PAGES};
 pub use data::*;
 pub use engine::*;
+pub use fonts::Fonts;
 pub use linebreak::*;
 #[cfg(test)]
 use linebreak::reorder;

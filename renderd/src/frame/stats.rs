@@ -42,7 +42,7 @@ pub struct Stats {
     pub compose: Series, // frames that composed
     pub upload: Series,  // frames that uploaded client content
     pub gpu: Series,     // frames whose GPU time has arrived
-    pub atlas_uploads: u32,
+    pub atlas_uploads: u32, // pieces
     pub uploaded_sum: u64, // bytes
     pub uploaded_max: u64, // of one frame, as all below
     pub draws_max: u32,

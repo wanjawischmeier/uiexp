@@ -72,16 +72,3 @@ pub struct GlyphList {
     pub glyphs: Vec<Glyph>,
     pub runs: Vec<TextRun>, // in paint order
 }
-
-#[derive(Clone)]
-pub struct AtlasImage {
-    pub epoch: u64,      // bumped when the atlas is cleared: earlier UVs are invalid
-    pub rev: u64,        // bumped on every change; 0 = nothing to upload
-    pub pixels: Vec<u8>, // ATLAS_SIZE^2, R8; empty when there is no font
-}
-impl AtlasImage {
-    pub fn empty() -> AtlasImage {
-        AtlasImage { epoch: 0, rev: 0, pixels: Vec::new() }
-    }
-}
-

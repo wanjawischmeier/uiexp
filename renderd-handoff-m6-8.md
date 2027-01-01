@@ -225,7 +225,12 @@ One window per connection through M8, so the wire needs no window id.
   keeps creating regions could hold all workers.
 - **Waiting and anti-flicker** become per window. A frame waits only for the interacted window.
 - **Update budget** as in section 2, counted in nodes.
-- **Free whole windows off the render thread.** A detach can free a scene there today.
+- **Free whole windows off the render thread.** A detach can free a scene there today. Workers
+  also free what is retired only when they take a job, so after the last window closes, its
+  memory and atlas pages stay taken until the next job.
+- **Atlas pool.** `POOL_PAGES` (64 of 256 KB, allocated up front) is less than a page for each of
+  100 windows, and a window without a page shows no text. Settle the size, at most 256 layers,
+  and what a window gets when the pool is empty.
 - **Stress test:** several `demo3 --stress`, one with slow layout, one with `--stall`, clients
   attaching and detaching, while dragging in another.
 

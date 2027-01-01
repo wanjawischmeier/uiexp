@@ -40,7 +40,6 @@ pub(crate) struct App {
     window: Option<Box<Window>>, // of the client; it fills the surface
     layout_worker: worker::LayoutWorker,
     deadline: frame::Deadline,
-    atlas_rev: u64, // of the uploaded atlas
     stats: frame::Stats,
     pub(crate) total_frames: u64,
     dropped_frames: u64,
@@ -62,7 +61,6 @@ impl App {
             window: None,
             layout_worker: worker::LayoutWorker::new(),
             deadline: frame::Deadline::new(),
-            atlas_rev: 0,
             stats: frame::Stats::default(),
             total_frames: 0,
             dropped_frames: 0,
@@ -175,38 +173,34 @@ impl App {
         }
 
         // 2. layout results that are already there
-        let mut atlas = None;
         while let Some(result) = self.layout_worker.try_result() {
             match self.window.as_mut() {
-                Some(w) => w.take_result(result, &self.layout_worker, &mut self.stats, &mut atlas),
-                None => {
-                    self.layout_worker.retire(worker::Retired::Layout(result.layout));
-                    self.layout_worker.retire(worker::Retired::Atlas(result.atlas));
-                }
+                Some(w) => w.take_result(result, &self.layout_worker, &mut self.stats),
+                None => self.layout_worker.retire(worker::Retired::Layout(result.layout)),
             }
         }
 
         // 3. behaviours, scaffold, jobs and the wait for them
         let budget = self.deadline.budget();
         let (scene, settled) = match self.window.as_mut() {
-            Some(w) => w.layout(size, scale, start, budget, &self.layout_worker, &mut self.stats, &mut atlas),
+            Some(w) => w.layout(size, scale, start, budget, &self.layout_worker, &mut self.stats),
             None => (None, true),
         };
 
         // 4. compose
         let drawing = Instant::now();
         let mut upload = Duration::ZERO;
-        if let Some(atlas) = atlas {
-            if atlas.rev > self.atlas_rev && !atlas.pixels.is_empty() {
-                gfx.upload_atlas(&atlas.pixels);
-                upload += drawing.elapsed();
-                self.stats.atlas_uploads += 1;
-                self.atlas_rev = atlas.rev;
-            }
-            self.layout_worker.retire(worker::Retired::Atlas(atlas));
-        }
+        let uploads_before = self.stats.atlas_uploads;
         if let Some(w) = self.window.as_mut() {
+            let stats = &mut self.stats;
+            w.take_glyphs(&self.layout_worker, |bitmap| {
+                gfx.upload_glyphs(bitmap);
+                stats.atlas_uploads += 1;
+            });
             let composing = Instant::now();
+            if stats.atlas_uploads > uploads_before {
+                upload += composing - drawing;
+            }
             let composed =
                 w.compose(scene.as_deref(), settled, scale, start, &self.layout_worker, &mut self.stats);
             if composed {

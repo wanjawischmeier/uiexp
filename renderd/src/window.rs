@@ -7,12 +7,12 @@ use crate::frame::{self, Stats};
 use crate::input::{self, Input};
 use crate::layout::Scaffold;
 use crate::scene::{Ingest, SceneInbox, SceneVersion};
-use crate::text::AtlasImage;
+use crate::text::{Bitmap, PagePool, Upload, WindowText};
 use crate::worker::{Job, LayoutWorker, RegionResult, Retired};
 use log::debug;
 use proto::{caps::MAX_PLACED, scene::LAYOUT_PLACED, ContainerBox, IntentWriter, Shm};
 use std::{
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, mpsc::Receiver, Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -26,6 +26,9 @@ pub struct Window {
     inbox: SceneInbox,
     scaffold: Scaffold,        // boxes of the current scene version
     cache: frame::RegionCache, // newest region contents
+    text: Arc<Mutex<WindowText>>, // only workers lock it
+    glyphs: Receiver<Upload>,     // what they added to the atlas
+    early: Option<Upload>,        // taken from `glyphs`, but for content that is not there yet
     pub draw: frame::DrawList,
     quiet: frame::Quiet,
     needs_solve: bool,  // the scene or the window changed
@@ -40,7 +43,15 @@ pub struct Window {
 }
 
 impl Window {
-    pub fn new(session: u64, pid: i32, shm: Arc<Shm>, ingest: Ingest, inbox: SceneInbox) -> Window {
+    pub fn new(
+        session: u64,
+        pid: i32,
+        shm: Arc<Shm>,
+        ingest: Ingest,
+        inbox: SceneInbox,
+        pages: &Arc<PagePool>,
+    ) -> Window {
+        let (text, glyphs) = WindowText::new(pages);
         Window {
             session,
             pid,
@@ -51,6 +62,9 @@ impl Window {
             inbox,
             scaffold: Scaffold::new(),
             cache: frame::RegionCache::new(),
+            text: Arc::new(Mutex::new(text)),
+            glyphs,
+            early: None,
             draw: frame::DrawList::new(),
             quiet: frame::Quiet::new(),
             needs_solve: false,
@@ -98,29 +112,33 @@ impl Window {
         result: RegionResult,
         worker: &LayoutWorker,
         stats: &mut Stats,
-        atlas: &mut Option<Arc<AtlasImage>>,
     ) {
-        let RegionResult { session, layout, atlas: used, latency } = result;
+        let RegionResult { session, layout, latency } = result;
         if session != self.session {
-            worker.retire(Retired::Layout(layout));
-            worker.retire(Retired::Atlas(used));
-            return;
+            return worker.retire(Retired::Layout(layout));
         }
         stats.job(latency);
         self.cache.accept(layout, |old| worker.retire(Retired::Layout(old)));
-        // results arrive in any order; a higher revision holds all that a lower one does
-        let outdated = atlas.as_ref().is_some_and(|kept| kept.rev >= used.rev);
-        let unused = if outdated { Some(used) } else { atlas.replace(used) };
-        if let Some(unused) = unused {
-            worker.retire(Retired::Atlas(unused));
-        }
         self.needs_submit = true; // a cleared atlas drops content
         self.needs_compose = true;
     }
 
+    /// Pass on the new glyphs, before drawing content that refers to them. They arrive before
+    /// that content does. After the atlas was cleared they have to wait for it, because they
+    /// replace glyphs that are still on screen.
+    pub fn take_glyphs(&mut self, worker: &LayoutWorker, mut upload: impl FnMut(&Bitmap)) {
+        while let Some(next) = self.early.take().or_else(|| self.glyphs.try_recv().ok()) {
+            if next.epoch > self.cache.epoch() {
+                self.early = Some(next);
+                break;
+            }
+            next.bitmaps.iter().for_each(&mut upload);
+            worker.retire(Retired::Glyphs(next));
+        }
+    }
+
     /// Run behaviours, solve the scaffold, post jobs and wait for them until `start + budget`.
     /// Returns the scene to compose, with whether input has settled.
-    #[allow(clippy::too_many_arguments)]
     pub fn layout(
         &mut self,
         size: (f32, f32),
@@ -129,7 +147,6 @@ impl Window {
         budget: Duration,
         worker: &LayoutWorker,
         stats: &mut Stats,
-        atlas: &mut Option<Arc<AtlasImage>>,
     ) -> (Option<Arc<SceneVersion>>, bool) {
         let app_scene = self.inbox.current_arc();
         let scene = app_scene.as_ref().map(|s| self.with_instances(s));
@@ -166,7 +183,7 @@ impl Window {
                     stats.missed_deadlines += 1;
                     break;
                 };
-                self.take_result(result, worker, stats, atlas);
+                self.take_result(result, worker, stats);
                 self.post_jobs(scene, budget, worker);
             }
         }
@@ -221,6 +238,8 @@ impl Window {
             post.clear();
         }
         self.cache.clear(|old| worker.retire(Retired::Layout(old)));
+        // after the jobs, so that the last reference is not dropped here
+        worker.retire(Retired::Text(self.text, self.glyphs, self.early));
     }
 
     /// The app's scene with the pending template instances in it.
@@ -272,13 +291,14 @@ impl Window {
             return;
         }
         if let Some(mut post) = worker.post() {
-            let session = self.session;
+            let (session, text) = (self.session, &self.text);
             let reorders = self.runtime.edits.reorders();
             self.cache.requests(scene, self.scaffold.placed(), |region, inputs, visible| {
                 let posted = Instant::now();
                 let scene = scene.clone();
                 let reorders = reorders.clone();
-                post.add(Job { session, region, inputs, visible, budget, scene, reorders, posted });
+                let text = text.clone();
+                post.add(Job { session, text, region, inputs, visible, budget, scene, reorders, posted });
             });
             self.needs_submit = false;
         }

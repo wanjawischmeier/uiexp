@@ -3,7 +3,7 @@
 //! The render thread polls that channel with `try_recv`, so it never blocks on IPC.
 
 use log::{debug, error, info, warn};
-use crate::{platform::rt::log_memory, scene::Ingest, window::Window};
+use crate::{platform::rt::log_memory, scene::Ingest, text::PagePool, window::Window};
 use proto::{Hello, Shm};
 use std::{
     fs, io,
@@ -54,6 +54,7 @@ pub fn cleanup() {
 fn accept_loop(listener: UnixListener, tx: Sender<IpcEvent>) {
     let mut next_session = 1u64;
     let mut current: Option<UnixStream> = None;
+    let pages = PagePool::new();
     let my_uid = unsafe { libc::getuid() };
 
     for conn in listener.incoming() {
@@ -100,7 +101,7 @@ fn accept_loop(listener: UnixListener, tx: Sender<IpcEvent>) {
                     }
                 };
                 current = stream.try_clone().ok();
-                let window = Box::new(Window::new(session, pid, shm, ingest, inbox));
+                let window = Box::new(Window::new(session, pid, shm, ingest, inbox, &pages));
                 if tx.send(IpcEvent::Attached(window)).is_err() {
                     error!("ipc: render thread is gone, stopping accept loop");
                     return;

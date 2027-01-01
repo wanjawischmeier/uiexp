@@ -11,7 +11,7 @@ mod timer;
 
 pub use instance::{rgba8, Entry, Instance, MAX_ENTRIES, MAX_QUADS};
 pub use rect::{Rect, MAX_RECTS, NO_CLIP};
-use crate::text::ATLAS_SIZE;
+use crate::text::{Bitmap, PAGE_SIZE, POOL_PAGES};
 use rect::drawn_area;
 use timer::GpuTimer;
 use std::{sync::Arc, time::Duration, time::Instant};
@@ -20,7 +20,6 @@ use winit::window::Window;
 const OVERLAY: usize = 3; // rects
 const INSTANCE_BYTES: u64 = std::mem::size_of::<Instance>() as u64;
 const ENTRY_BYTES: u64 = std::mem::size_of::<Entry>() as u64;
-const ATLAS_LAYERS: u32 = 1;
 
 const SHADER: &str = include_str!("quad.wgsl");
 
@@ -152,7 +151,7 @@ impl Gfx {
 
         let atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("glyph-atlas"),
-            size: wgpu::Extent3d { width: ATLAS_SIZE, height: ATLAS_SIZE, depth_or_array_layers: ATLAS_LAYERS },
+            size: wgpu::Extent3d { width: PAGE_SIZE, height: PAGE_SIZE, depth_or_array_layers: POOL_PAGES },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -161,7 +160,7 @@ impl Gfx {
             view_formats: &[],
         });
         let atlas_view = atlas_tex.create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::D2Array), // also with a single layer
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -288,23 +287,20 @@ impl Gfx {
         self.client_count = instances.len() as u32;
     }
 
-    /// Replace the whole glyph atlas (R8, ATLAS_SIZE^2). One bounded copy, only on a new atlas generation.
-    pub fn upload_atlas(&mut self, pixels: &[u8]) {
-        if pixels.len() != (ATLAS_SIZE * ATLAS_SIZE) as usize {
-            return;
-        }
+    /// Put new glyphs into the atlas.
+    pub fn upload_glyphs(&mut self, b: &Bitmap) {
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.atlas_tex,
                 mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
+                origin: wgpu::Origin3d { x: b.x, y: b.y, z: b.layer as u32 },
                 aspect: wgpu::TextureAspect::All,
             },
-            pixels,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(ATLAS_SIZE), rows_per_image: Some(ATLAS_SIZE) },
-            wgpu::Extent3d { width: ATLAS_SIZE, height: ATLAS_SIZE, depth_or_array_layers: 1 },
+            &b.pixels,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(b.w), rows_per_image: Some(b.h) },
+            wgpu::Extent3d { width: b.w, height: b.h, depth_or_array_layers: 1 },
         );
-        self.uploaded += pixels.len() as u64;
+        self.uploaded += b.pixels.len() as u64;
     }
 
     /// GPU microseconds of frames that have finished since the last call.
@@ -345,7 +341,7 @@ impl Gfx {
         let t1 = Instant::now();
 
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let texel = 1.0 / ATLAS_SIZE as f32;
+        let texel = 1.0 / PAGE_SIZE as f32;
         let globals = [logical.0, logical.1, texel, texel];
         let on_top = overlay.map(|r| Instance::rect(&r, MAX_ENTRIES));
         self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&globals));
