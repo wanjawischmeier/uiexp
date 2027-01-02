@@ -1,18 +1,19 @@
 //! wgpu setup and the one pipeline that draws everything.
 //!
-//! Instance buffer layout: [0, MAX_QUADS) client content, then OVERLAY renderd-local
-//! overlay rects (status light, sweep bar). Client content is only uploaded again when what
-//! is on screen changes; the overlay is rewritten every frame.
+//! Client content is in pages (see `pages`) and only uploaded where it changes. The overlay
+//! has a small buffer of its own, rewritten every frame.
 
 use log::{debug, error, info, warn};
 mod instance;
+mod pages;
 mod rect;
 mod timer;
 
-pub use instance::{rgba8, Entry, Instance, MAX_ENTRIES, MAX_QUADS};
-pub use rect::{Rect, MAX_RECTS, NO_CLIP};
+pub use instance::{rgba8, Entry, Instance, MAX_ENTRIES, MAX_SLOTS};
+pub use pages::{Draw, Range, Ranges};
+pub use rect::{drawn_area, Rect, MAX_RECTS, NO_CLIP};
 use crate::text::{Bitmap, PAGE_SIZE, POOL_PAGES};
-use rect::drawn_area;
+use pages::Pages;
 use timer::GpuTimer;
 use std::{sync::Arc, time::Duration, time::Instant};
 use winit::window::Window;
@@ -22,6 +23,21 @@ const INSTANCE_BYTES: u64 = std::mem::size_of::<Instance>() as u64;
 const ENTRY_BYTES: u64 = std::mem::size_of::<Entry>() as u64;
 
 const SHADER: &str = include_str!("quad.wgsl");
+
+/// Instances to be copied to this place in a page.
+pub struct Write {
+    pub page: u32,
+    pub start: u32,
+    pub instances: std::ops::Range<usize>, // of `Uploads::instances`
+}
+
+/// What composing a window changed. Scratch, shared by all windows.
+#[derive(Default)]
+pub struct Uploads {
+    pub instances: Vec<Instance>,
+    pub writes: Vec<Write>,
+    pub boxes: Vec<Entry>, // from MAX_SLOTS on
+}
 
 /// What a frame cost. GPU time comes later, from `Gfx::gpu_times`.
 pub struct FrameCost {
@@ -49,12 +65,12 @@ pub struct Gfx {
     pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
     uniform: wgpu::Buffer,
-    instances: wgpu::Buffer,
+    pages: Pages,
+    pub ranges: Ranges, // what is free in them
+    overlay: wgpu::Buffer,
     entries: wgpu::Buffer, // the position table; the last entry is the overlay's
     atlas_tex: wgpu::Texture,
-    client_count: u32, // instances
-    client_area: f32,  // drawn by the client's instances, logical px²
-    uploaded: u64,     // bytes since the last `draw`
+    uploaded: u64, // bytes since the last `draw`
     timer: Option<GpuTimer>,
 }
 
@@ -144,8 +160,9 @@ impl Gfx {
             })
         };
         let uniform = buffer("globals", 16, wgpu::BufferUsages::UNIFORM);
-        let instances =
-            buffer("instances", (MAX_QUADS + OVERLAY) as u64 * INSTANCE_BYTES, wgpu::BufferUsages::VERTEX);
+        let overlay = buffer("overlay", OVERLAY as u64 * INSTANCE_BYTES, wgpu::BufferUsages::VERTEX);
+        let mut ranges = Ranges::default();
+        let pages = Pages::new(&device, &mut ranges);
         let entries = buffer("position-table", (MAX_ENTRIES + 1) as u64 * ENTRY_BYTES, wgpu::BufferUsages::STORAGE);
         queue.write_buffer(&entries, MAX_ENTRIES as u64 * ENTRY_BYTES, bytemuck::bytes_of(&Entry::FIXED));
 
@@ -246,11 +263,11 @@ impl Gfx {
             pipeline,
             bind_group,
             uniform,
-            instances,
+            pages,
+            ranges,
+            overlay,
             entries,
             atlas_tex,
-            client_count: 0,
-            client_area: 0.0,
             uploaded: 0,
             timer,
         }
@@ -273,18 +290,26 @@ impl Gfx {
         self.window.scale_factor() as f32
     }
 
-    /// Upload the client's content (only called when what is on screen changed). The instances
-    /// refer to `entries`.
-    pub fn upload_client(&mut self, instances: &[Instance], entries: &[Entry]) {
-        debug_assert!(instances.len() <= MAX_QUADS && entries.len() <= MAX_ENTRIES);
-        if !instances.is_empty() {
-            self.queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(instances));
-            self.queue.write_buffer(&self.entries, 0, bytemuck::cast_slice(entries));
-            self.uploaded += (std::mem::size_of_val(instances) + std::mem::size_of_val(entries)) as u64;
+    /// Once per frame, before composing.
+    pub fn tend_pages(&mut self) {
+        self.pages.tend(&mut self.ranges);
+    }
+
+    /// Upload what composing changed. `slots` is the first part of the position table.
+    pub fn upload(&mut self, uploads: &Uploads, slots: &[Entry]) {
+        for write in &uploads.writes {
+            let Some(page) = self.pages.buffer(write.page) else { continue };
+            let bytes: &[u8] = bytemuck::cast_slice(&uploads.instances[write.instances.clone()]);
+            self.queue.write_buffer(page, write.start as u64 * INSTANCE_BYTES, bytes);
+            self.uploaded += bytes.len() as u64;
         }
-        let size = self.logical_size();
-        self.client_area = instances.iter().map(|i| i.area(entries, size)).sum();
-        self.client_count = instances.len() as u32;
+        for (first, entries) in [(0, slots), (MAX_SLOTS, &uploads.boxes[..])] {
+            let bytes: &[u8] = bytemuck::cast_slice(entries);
+            if !bytes.is_empty() {
+                self.queue.write_buffer(&self.entries, first as u64 * ENTRY_BYTES, bytes);
+                self.uploaded += bytes.len() as u64;
+            }
+        }
     }
 
     /// Put new glyphs into the atlas.
@@ -335,8 +360,15 @@ impl Gfx {
         Some(Frame { surface, acquire_us: t0.elapsed().as_micros() as u64 })
     }
 
-    /// Draw the client's content, and `overlay` on top.
-    pub fn draw(&mut self, frame: Frame, overlay: &[Rect; OVERLAY], logical: (f32, f32)) -> FrameCost {
+    /// Draw the client's content, which covers `area` px², and `overlay` on top.
+    pub fn draw(
+        &mut self,
+        frame: Frame,
+        content: &[Draw],
+        area: f32,
+        overlay: &[Rect; OVERLAY],
+        logical: (f32, f32),
+    ) -> FrameCost {
         let Frame { surface: frame, acquire_us } = frame;
         let t1 = Instant::now();
 
@@ -345,11 +377,10 @@ impl Gfx {
         let globals = [logical.0, logical.1, texel, texel];
         let on_top = overlay.map(|r| Instance::rect(&r, MAX_ENTRIES));
         self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&globals));
-        self.queue.write_buffer(&self.instances, MAX_QUADS as u64 * INSTANCE_BYTES, bytemuck::cast_slice(&on_top));
+        self.queue.write_buffer(&self.overlay, 0, bytemuck::cast_slice(&on_top));
         self.uploaded += (std::mem::size_of_val(&globals) + std::mem::size_of_val(&on_top)) as u64;
 
-        let ranges = [0..self.client_count, MAX_QUADS as u32..(MAX_QUADS + OVERLAY) as u32];
-        let mut draws = 0u32;
+        let (mut draws, mut instances) = (1, OVERLAY as u32);
         let slot = self.timer.as_ref().and_then(|t| t.free_slot());
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         {
@@ -369,11 +400,19 @@ impl Gfx {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.set_vertex_buffer(0, self.instances.slice(..));
-            for range in ranges.into_iter().filter(|r| !r.is_empty()) {
-                pass.draw(0..6, range);
+            let mut bound = None;
+            for draw in content {
+                let Some(buffer) = self.pages.buffer(draw.page) else { continue };
+                if bound != Some(draw.page) {
+                    bound = Some(draw.page);
+                    pass.set_vertex_buffer(0, buffer.slice(..));
+                }
+                pass.draw(0..6, draw.start..draw.end);
                 draws += 1;
+                instances += draw.end - draw.start;
             }
+            pass.set_vertex_buffer(0, self.overlay.slice(..));
+            pass.draw(0..6, 0..OVERLAY as u32);
         }
         if let Some((timer, slot)) = self.timer.as_ref().zip(slot) {
             timer.resolve(&mut enc, slot);
@@ -396,8 +435,8 @@ impl Gfx {
             present_us: (t3 - t2).as_micros() as u64,
             uploaded: std::mem::take(&mut self.uploaded),
             draws,
-            instances: self.client_count + OVERLAY as u32,
-            area: (self.client_area + overlay_area) / (logical.0 * logical.1).max(1.0),
+            instances,
+            area: (area + overlay_area) / (logical.0 * logical.1).max(1.0),
         }
     }
 

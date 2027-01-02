@@ -7,7 +7,7 @@ mod instance;
 mod order;
 mod store;
 
-pub use edits::{Change, Edits};
+pub use edits::{channels, Change, Edits};
 pub use exchange::{scene_exchange, SceneInbox};
 pub use flat::FlatScene;
 pub use ingest::Ingest;

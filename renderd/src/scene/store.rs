@@ -21,7 +21,8 @@ pub(super) struct Entry {
     pub node: WireNode,
     pub text: Option<WireText>,
     pub children: Arc<Vec<NodeId>>,
-    pub rev: u64, // of the content, kept up to date for regions only
+    pub rev: u64,   // of the content, kept up to date for regions only
+    pub paint: u64, // of changes that need no new layout, likewise
 }
 
 /// Cloning shares storage until a patch changes it.
@@ -102,6 +103,10 @@ impl SceneVersion {
     /// Changes whenever the content of this region does. Only meaningful for regions.
     pub fn revision(&self, id: NodeId) -> Option<u64> {
         Some(self.entry(id)?.rev)
+    }
+    /// Changes whenever the content of this region looks different. Only for regions.
+    pub fn paint_revision(&self, id: NodeId) -> Option<u64> {
+        self.entry(id).map(|e| e.rev.max(e.paint))
     }
     pub(super) fn entry(&self, id: NodeId) -> Option<&Entry> {
         let slot = *self.index.get(&id)?;

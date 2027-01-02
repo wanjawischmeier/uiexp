@@ -606,9 +606,8 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::{self, DrawList, RegionCache};
+    use crate::frame::stage::Stage;
     use crate::gfx::Rect;
-    use crate::layout::Scaffold;
     use crate::worker::{ContentNode, Inputs, RegionLayout};
     use proto::{
         program::{Instr, Op, WireProgram, NO_NODE},
@@ -634,14 +633,11 @@ mod tests {
         patches.push(Patch::SetBehavior(Box::new(WireBehavior::new(7, 2, TRIGGER_DRAG, program))));
         let scene = SceneVersion::default().apply(&Commit { seq: 1, ack_seq: 0, patches }).unwrap();
 
-        let (mut solver, mut cache, mut screen) = (Scaffold::new(), RegionCache::new(), View::new());
-        solver.solve(&scene, (300.0, 50.0), 1.0, &Edits::default());
-        cache.update(&scene, solver.placed(), 1.0, |_| {});
-        frame::compose(&scene, solver.placed(), &mut cache, &Edits::default(), 1.0, true, &mut DrawList::new());
-        screen.update(&scene, solver.placed(), &cache, &Edits::default(), |_| {});
+        let mut stage = Stage::new();
+        stage.show(&scene, (300.0, 50.0), &Edits::default());
 
         let (shm, _fd) = Shm::create().unwrap();
-        let world = World { scene: &scene, screen: &screen, shm: &shm, now: Instant::now() };
+        let world = World { scene: &scene, screen: &stage.view, shm: &shm, now: Instant::now() };
         let mut runtime = Runtime::default();
         let node = scene.handle(2).unwrap();
         let press = Input::Button { button: 0, down: true };
@@ -689,9 +685,8 @@ mod tests {
         patches.push(Patch::SetBehavior(Box::new(behavior)));
         let scene = SceneVersion::default().apply(&Commit { seq: 1, ack_seq: 0, patches }).unwrap();
 
-        let (mut solver, mut cache, mut screen) = (Scaffold::new(), RegionCache::new(), View::new());
-        solver.solve(&scene, (300.0, 50.0), 1.0, &Edits::default());
-        cache.update(&scene, solver.placed(), 1.0, |_| {});
+        let mut stage = Stage::new();
+        stage.show(&scene, (300.0, 50.0), &Edits::default());
         let inputs = Inputs { rev: scene.revision(2).unwrap(), order: 0, w: 300.0, h: 50.0, scale: 1.0 };
         let nodes = [2, 3].map(|id| ContentNode {
             handle: scene.handle(id).unwrap(),
@@ -703,14 +698,13 @@ mod tests {
             Rect { x: 10.0, y: 10.0, w: 50.0, h: 20.0, ..Rect::default() },
         ];
         let handle = scene.handle(2).unwrap();
-        let content = RegionLayout { handle, inputs, epoch: 0, nodes: nodes.to_vec(), rects, glyphs: Default::default() };
-        cache.accept(content.into(), |_| {});
-        frame::compose(&scene, solver.placed(), &mut cache, &Edits::default(), 1.0, true, &mut DrawList::new());
-        screen.update(&scene, solver.placed(), &cache, &Edits::default(), |_| {});
+        let content = RegionLayout::new(handle, inputs, 0, nodes.to_vec(), rects, Default::default());
+        stage.cache.accept(content.into(), |_| {});
+        stage.show(&scene, (300.0, 50.0), &Edits::default());
 
         let (shm, _fd) = Shm::create().unwrap();
         let now = Instant::now();
-        let world = World { scene: &scene, screen: &screen, shm: &shm, now };
+        let world = World { scene: &scene, screen: &stage.view, shm: &shm, now };
         let mut runtime = Runtime::default();
         let node = scene.handle(3).unwrap();
         let press = Input::Button { button: 0, down: true };
@@ -735,7 +729,7 @@ mod tests {
 
         // dropped again, and never acked
         runtime.step(&[Input::Move(15.0, 15.0), press, Input::Move(115.0, 25.0), release], &world);
-        let later = World { scene: &scene, screen: &screen, shm: &shm, now: now + Duration::from_millis(99) };
+        let later = World { scene: &scene, screen: &stage.view, shm: &shm, now: now + Duration::from_millis(99) };
         runtime.step(&[], &later);
         assert!(runtime.edits.position(node).is_some());
         let later = World { now: now + Duration::from_millis(100), ..later };

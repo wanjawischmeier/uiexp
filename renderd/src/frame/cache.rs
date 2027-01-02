@@ -214,7 +214,7 @@ mod tests {
 
     fn layout((handle, inputs): (Handle, Inputs), epoch: u64) -> Arc<RegionLayout> {
         let (nodes, rects, glyphs) = (Vec::new(), Vec::new(), GlyphList::default());
-        Arc::new(RegionLayout { handle, inputs, epoch, nodes, rects, glyphs })
+        Arc::new(RegionLayout::new(handle, inputs, epoch, nodes, rects, glyphs))
     }
 
     #[test]

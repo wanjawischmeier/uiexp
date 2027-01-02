@@ -1,14 +1,17 @@
 //! What the GPU reads, as in quad.wgsl: one instance per rect or glyph, drawn in order, and
 //! the position table. Moving or clipping something only takes another entry.
 
-use super::rect::{drawn_area, Rect, MAX_RECTS, NO_CLIP};
+use super::rect::{Rect, MAX_RECTS, NO_CLIP};
 use crate::text::{Glyph, MAX_GLYPHS};
 use bytemuck::{Pod, Zeroable};
 
-/// Capacity for client content.
+/// Most instances of a window.
 pub const MAX_QUADS: usize = MAX_RECTS + MAX_GLYPHS;
-/// A node needs at most one for itself and one for its glyphs.
-pub const MAX_ENTRIES: usize = 2 * MAX_RECTS;
+/// The position table of a window: first the slots, each for a region's content or for a node
+/// drawn away from its place in it, then the entries of the boxes, which are all new in every
+/// composed frame.
+pub const MAX_SLOTS: usize = MAX_RECTS;
+pub const MAX_ENTRIES: usize = MAX_SLOTS + MAX_RECTS;
 
 const ENTRY_BITS: u32 = 20;
 const GLYPH: u32 = 1 << 31; // the bits in between are the atlas layer
@@ -51,6 +54,9 @@ fn halves(low: u16, high: u16) -> u32 {
 }
 
 impl Instance {
+    /// Draws nothing, but takes its place.
+    pub const EMPTY: Instance = Instance { rect: [0.0; 4], color: [0; 4], extra: [0; 2], refs: 0 };
+
     /// The rect's own clip is not used.
     pub fn rect(r: &Rect, entry: usize) -> Instance {
         let sixteenths = |px: f32| (px * 16.0).round() as u16; // saturates, NaN becomes 0
@@ -75,6 +81,7 @@ impl Instance {
         }
     }
 
+    #[cfg(test)]
     pub fn entry(&self) -> usize {
         (self.refs & ((1 << ENTRY_BITS) - 1)) as usize
     }
@@ -84,12 +91,6 @@ impl Instance {
         self.refs & GLYPH != 0
     }
 
-    /// How much of the surface it covers, in logical px².
-    pub fn area(&self, entries: &[Entry], surface: (f32, f32)) -> f32 {
-        let Entry { clip, offset, .. } = entries[self.entry()];
-        let [x, y, w, h] = self.rect;
-        drawn_area([x + offset[0], y + offset[1], w, h], clip, surface)
-    }
 }
 
 #[cfg(test)]

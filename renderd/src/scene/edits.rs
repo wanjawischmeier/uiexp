@@ -66,7 +66,7 @@ pub struct Edits {
     ids_used: u32, // of the reserved range; never reused
 }
 
-fn channels(c: [u8; 4]) -> [f32; 4] {
+pub fn channels(c: [u8; 4]) -> [f32; 4] {
     c.map(|v| v as f32 / 255.0)
 }
 
@@ -302,18 +302,9 @@ impl Edits {
         frame.chain(kept).filter(|e| e.0 == node).find_map(|e| pick(e.1))
     }
 
-    pub fn color(&self, node: Handle) -> Option<[f32; 4]> {
-        self.find(node, |c| match c {
-            Change::Color(v) => Some(channels(v)),
-            _ => None,
-        })
-    }
-
-    pub fn border_color(&self, node: Handle) -> Option<[f32; 4]> {
-        self.find(node, |c| match c {
-            Change::Border(v) => Some(channels(v)),
-            _ => None,
-        })
+    /// All changes. Of two of the same kind for one node, the later one counts.
+    pub fn each(&self) -> impl Iterator<Item = (Handle, Change)> + '_ {
+        self.kept.iter().map(|e| (e.0, e.1)).chain(self.frame.iter().copied())
     }
 
     pub fn visible(&self, node: Handle) -> Option<bool> {
@@ -332,13 +323,6 @@ impl Edits {
 
     pub fn raised(&self, node: Handle) -> bool {
         self.find(node, |c| (c == Change::Raise).then_some(())).is_some()
-    }
-
-    /// Whether anything is drawn away from its slot or out of order.
-    pub fn lifts(&self) -> bool {
-        let kept = self.kept.iter().map(|e| &e.1);
-        let mut changes = self.frame.iter().map(|e| &e.1).chain(kept);
-        changes.any(|c| matches!(c, Change::At(..) | Change::Raise))
     }
 
     pub fn size(&self, node: Handle) -> Option<f32> {

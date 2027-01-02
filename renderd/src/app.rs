@@ -40,6 +40,7 @@ pub(crate) struct App {
     window: Option<Box<Window>>, // of the client; it fills the surface
     layout_worker: worker::LayoutWorker,
     deadline: frame::Deadline,
+    scratch: frame::Scratch,
     stats: frame::Stats,
     pub(crate) total_frames: u64,
     dropped_frames: u64,
@@ -61,6 +62,7 @@ impl App {
             window: None,
             layout_worker: worker::LayoutWorker::new(),
             deadline: frame::Deadline::new(),
+            scratch: frame::Scratch::new(),
             stats: frame::Stats::default(),
             total_frames: 0,
             dropped_frames: 0,
@@ -77,10 +79,9 @@ impl App {
     /// Take the client's content off screen.
     fn close_window(&mut self) {
         let Some(window) = self.window.take() else { return };
-        window.close(&self.layout_worker);
-        if let Some(g) = self.gfx.as_mut() {
-            g.upload_client(&[], &[]);
-        }
+        // without a surface, nothing has been composed yet
+        let mut none = gfx::Ranges::default();
+        window.close(&self.layout_worker, self.gfx.as_mut().map_or(&mut none, |g| &mut g.ranges));
     }
 
     fn input(&mut self, event: Input) {
@@ -183,12 +184,13 @@ impl App {
         // 3. behaviours, scaffold, jobs and the wait for them
         let budget = self.deadline.budget();
         let (scene, settled) = match self.window.as_mut() {
-            Some(w) => w.layout(size, scale, start, budget, &self.layout_worker, &mut self.stats),
+            Some(w) => w.layout(size, scale, start, budget, &mut self.scratch.solver, &self.layout_worker, &mut self.stats),
             None => (None, true),
         };
 
         // 4. compose
         let drawing = Instant::now();
+        gfx.tend_pages();
         let mut upload = Duration::ZERO;
         let uploads_before = self.stats.atlas_uploads;
         if let Some(w) = self.window.as_mut() {
@@ -201,13 +203,13 @@ impl App {
             if stats.atlas_uploads > uploads_before {
                 upload += composing - drawing;
             }
-            let composed =
-                w.compose(scene.as_deref(), settled, scale, start, &self.layout_worker, &mut self.stats);
+            let (scratch, ranges) = (&mut self.scratch, &mut gfx.ranges);
+            let (scene, worker) = (scene.as_deref(), &self.layout_worker);
+            let composed = w.compose(scene, settled, scale, start, scratch, ranges, worker, &mut self.stats);
             if composed {
                 let uploading = Instant::now();
                 self.stats.compose.add((uploading - composing).as_micros() as u64);
-                let (instances, entries) = w.draw.output();
-                gfx.upload_client(instances, entries);
+                gfx.upload(self.scratch.uploads(), w.painted.slots());
                 upload += uploading.elapsed();
             }
         }
@@ -241,7 +243,8 @@ impl App {
         ];
 
         // 7. draw
-        let cost = gfx.draw(surface, &overlay, size);
+        let (content, area) = self.window.as_ref().map_or((&[][..], 0.0), |w| w.painted.draws());
+        let cost = gfx.draw(surface, content, area, &overlay, size);
         self.deadline.observe_draw(drawing.elapsed());
         self.total_frames += 1;
         self.stats.frames += 1;
@@ -276,12 +279,12 @@ impl App {
         if let Some(w) = &self.window {
             w.shm.header().fps_milli.store((fps * 1000.0).round() as u32, Ordering::Relaxed);
         }
-        let (sid, seq, pid, rects) = match &self.window {
-            Some(w) => (w.session as i64, w.seq, w.pid, w.draw.rects.len()),
-            None => (-1, 0, 0, 0),
+        let (sid, seq, pid) = match &self.window {
+            Some(w) => (w.session as i64, w.seq, w.pid),
+            None => (-1, 0, 0),
         };
         info!(
-            "stats: fps={:.1} frame_ms avg={:.2} max={:.2} slow={} | cpu_us work avg={} max={} | acquire_max={}us present_max={}us | client session={} pid={} seq={} rects={} updates={}",
+            "stats: fps={:.1} frame_ms avg={:.2} max={:.2} slow={} | cpu_us work avg={} max={} | acquire_max={}us present_max={}us | client session={} pid={} seq={} updates={}",
             fps,
             st.interval_sum_us as f64 / n as f64 / 1000.0,
             st.interval_max_us as f64 / 1000.0,
@@ -293,7 +296,6 @@ impl App {
             sid,
             pid,
             seq,
-            rects,
             st.updates,
         );
         info!(

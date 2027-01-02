@@ -15,7 +15,11 @@ use log::warn;
 use proto::{caps::MAX_REGIONS, program::NodeId};
 use std::{
     collections::HashSet,
-    sync::{mpsc::{self, Receiver}, Arc, Condvar, Mutex, MutexGuard, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver},
+        Arc, Condvar, Mutex, MutexGuard, OnceLock,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -56,12 +60,33 @@ pub struct ContentNode {
 /// One region's content, relative to the region's top-left corner. It holds every node,
 /// hidden or not, with its paint; compose decides what shows.
 pub struct RegionLayout {
+    pub serial: u64, // tells it apart from every other layout there ever was
     pub handle: Handle,
     pub inputs: Inputs,
     pub epoch: u64,        // of the atlas the glyph UVs refer to
     pub nodes: Vec<ContentNode>, // preorder, [0] is the region node itself
     pub rects: Vec<Rect>,        // parallel to `nodes`
     pub glyphs: GlyphList, // runs index into `rects`
+}
+
+impl RegionLayout {
+    pub fn new(
+        handle: Handle,
+        inputs: Inputs,
+        epoch: u64,
+        nodes: Vec<ContentNode>,
+        rects: Vec<Rect>,
+        glyphs: GlyphList,
+    ) -> RegionLayout {
+        static SERIAL: AtomicU64 = AtomicU64::new(1);
+        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        RegionLayout { serial, handle, inputs, epoch, nodes, rects, glyphs }
+    }
+
+    /// The index after the subtree of node `i`.
+    pub fn after(&self, i: usize) -> usize {
+        self.nodes.get(i).map_or(0, |n| n.end as usize).clamp(i + 1, self.nodes.len().max(i + 1))
+    }
 }
 
 pub struct RegionResult {
@@ -217,8 +242,7 @@ fn build(job: Job, fonts: Option<&Fonts>) -> Option<(RegionResult, Duration)> {
     // a failure is answered with empty content, so nothing waits for it again
     let layout = build_region(&scene, region, inputs, epoch, &flat, &shaped).unwrap_or_else(|e| {
         warn!("layout of region {} failed: {e}", region.id);
-        let (nodes, rects, glyphs) = (Vec::new(), Vec::new(), GlyphList::default());
-        RegionLayout { handle: region, inputs, epoch, nodes, rects, glyphs }
+        RegionLayout::new(region, inputs, epoch, Vec::new(), Vec::new(), GlyphList::default())
     });
     let layout = Arc::new(layout);
     Some((RegionResult { session, layout, latency: posted.elapsed() }, waited))
@@ -306,7 +330,7 @@ fn build_region(
 
     let mut glyphs = GlyphList::default();
     text::emit_glyphs(&solved.texts, &rects, &mut glyphs);
-    Ok(RegionLayout { handle, inputs, epoch, nodes, rects, glyphs })
+    Ok(RegionLayout::new(handle, inputs, epoch, nodes, rects, glyphs))
 }
 
 impl LayoutWorker {

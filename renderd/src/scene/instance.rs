@@ -92,7 +92,7 @@ impl SceneVersion {
             }
             entry.children = Arc::new(entry.children.iter().map(|&c| new(c)).collect());
             entry.handle = Handle { id, generation: INSTANCE_GENERATION };
-            entry.rev = 0;
+            (entry.rev, entry.paint) = (0, 0);
             self.allocate(entry);
         }
         let parent = self.entry_mut(instance.parent.id)?;

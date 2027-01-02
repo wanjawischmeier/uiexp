@@ -35,6 +35,13 @@ impl Default for Rect {
     }
 }
 
+impl Rect {
+    /// Whether there is anything to see of it.
+    pub fn shows(&self) -> bool {
+        self.color[3] > 0.0 || (self.border_width > 0.0 && self.border_color[3] > 0.0)
+    }
+}
+
 /// How much of the rect x, y, w, h is left after clipping to `clip` and to the surface.
 pub fn drawn_area([x, y, w, h]: [f32; 4], clip: [f32; 4], surface: (f32, f32)) -> f32 {
     let w = (x + w).min(clip[2]).min(surface.0) - x.max(clip[0]).max(0.0);

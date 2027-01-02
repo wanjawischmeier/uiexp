@@ -36,6 +36,8 @@ impl SceneVersion {
         let mut next = self.clone();
         // (node, only fields changed that don't matter to a region rooted at it)
         let mut dirty: Vec<(NodeId, bool)> = Vec::new();
+        // (node, whether it is its text that has another colour)
+        let mut repainted: Vec<(NodeId, bool)> = Vec::new();
         let mut listening: Vec<u32> = Vec::new(); // behaviours set by this commit
         for patch in &commit.patches {
             match *patch {
@@ -52,7 +54,7 @@ impl SceneVersion {
                     let generation = if node.id >= RESERVED_ID { INSTANCE_GENERATION } else { next.generation };
                     next.allocate(Entry {
                         handle: Handle { id: node.id, generation },
-                        node, text, children: Arc::new(Vec::new()), rev: 0,
+                        node, text, children: Arc::new(Vec::new()), rev: 0, paint: 0,
                     });
                     next.attach(node.id, node.parent, before)?;
                     dirty.push((node.id, false));
@@ -99,7 +101,11 @@ impl SceneVersion {
                     if old.parent != node.parent { return Err(ApplyError::Structure); }
                     entry.node = node;
                     // compose takes paint from the newest scene: it needs no new layout
-                    if !same_apart_from_paint(&old, &node) {
+                    if same_apart_from_paint(&old, &node) {
+                        if old != node {
+                            repainted.push((node.id, false));
+                        }
+                    } else {
                         dirty.push((node.id, same_as_region_root(&old, &node)));
                         // joining or leaving the content of the parent region
                         if (old.flags ^ node.flags) & (FLAG_SKELETON | FLAG_TEMPLATE) != 0 {
@@ -117,7 +123,9 @@ impl SceneVersion {
                         let recolored = matches!((entry.text, text),
                             (Some(a), Some(b)) if a == WireText { color: a.color, ..b });
                         entry.text = text;
-                        if !recolored {
+                        if recolored {
+                            repainted.push((node, true));
+                        } else {
                             dirty.push((node, false));
                         }
                     }
@@ -209,6 +217,9 @@ impl SceneVersion {
         for (id, root_unaffected) in dirty {
             next.stamp(id, root_unaffected, commit.seq);
         }
+        for (id, text) in repainted {
+            next.stamp_paint(id, text, commit.seq);
+        }
         next.seq = commit.seq;
         next.ack_seq = commit.ack_seq;
         Ok(next)
@@ -252,6 +263,14 @@ impl SceneVersion {
                 _ => return,
             }
         }
+    }
+
+    /// Give the region containing `id` a new paint revision. Like `stamp`, it ignores
+    /// skeletons and templates, and a region's own box, but not the text of a region.
+    fn stamp_paint(&mut self, id: NodeId, text: bool, rev: u64) {
+        if self.in_skeleton(id) || self.in_template(id) { return; }
+        let Some(region) = self.region_of(id).filter(|r| text || r.id != id) else { return };
+        if let Some(entry) = self.entry_mut(region.id) { entry.paint = rev; }
     }
 
     fn check_parent(&self, parent: NodeId, before: Option<NodeId>) -> Result<(), ApplyError> {
@@ -385,6 +404,16 @@ mod tests {
         assert_eq!(after(Patch::SetNode { node: child }), [1, 1]); // unchanged
         assert_eq!(after(Patch::Move { node: 4, parent: 3, before: None }), [2, 2]);
         assert_eq!(after(Patch::Remove { node: 4 }), [2, 1]);
+
+        // what the region's instances depend on
+        let painted = |patch| {
+            let next = first.apply(&commit(2, vec![patch])).unwrap();
+            [2, 3].map(|id| next.paint_revision(id).unwrap())
+        };
+        assert_eq!(painted(Patch::SetNode { node: lit }), [2, 1]);
+        assert_eq!(painted(Patch::SetNode { node: wide }), [2, 1]);
+        assert_eq!(painted(Patch::SetNode { node: paint }), [1, 1]); // its own box is not among them
+        assert_eq!(painted(Patch::SetNode { node: child }), [1, 1]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Scaffold solve: a box for every scaffold node and region, on the render thread. One pass in
 //! paint order. Sizes only flow downwards: no text, no measuring, and no allocation after
-//! `Scaffold::new`.
+//! `Scaffold::new`. One solver serves all windows; they copy the result.
 
 use super::{style::sane, LRect};
 use crate::scene::{Edits, SceneVersion};

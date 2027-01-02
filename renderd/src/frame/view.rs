@@ -5,14 +5,11 @@
 //! Every node is in its slot here, not where it is translated or eased to. Skeletons are left
 //! out: input on them goes to their region.
 
-use super::{ladder::Rung, RegionCache};
+use super::{compose::Key, ladder::Rung, Painted, RegionCache};
 use crate::layout::{intersect, Clip, LRect, Placed};
 use crate::scene::{Edits, Handle, SceneVersion};
 use crate::worker::RegionLayout;
-use proto::{
-    caps::{MAX_DEPTH, MAX_NODES, MAX_REGIONS},
-    program::NodeId,
-};
+use proto::program::NodeId;
 use std::{iter, sync::Arc};
 
 /// A visible scaffold node or region.
@@ -26,7 +23,8 @@ struct Boxed {
 
 struct Content {
     layout: Arc<RegionLayout>,
-    states: usize, // where those of its nodes start
+    states: Vec<State>,    // of its nodes
+    made_for: (Key, bool), // what the states depend on; whether the content is old
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -55,37 +53,31 @@ impl Spot {
     }
 }
 
+#[derive(Default)]
 pub struct View {
     boxes: Vec<Boxed>, // in paint order
-    states: Vec<State>,
     /// Every region shows the order previews up to this revision.
     pub order: u64,
-    open: Vec<(NodeId, usize)>,       // scratch: ancestors of the next box
-    replaced: Vec<Arc<RegionLayout>>, // scratch
+    open: Vec<(NodeId, usize)>,   // scratch: ancestors of the next box
+    last: Vec<(Handle, Content)>, // scratch: the content of the frame before
 }
 
 impl View {
     pub fn new() -> View {
-        View {
-            boxes: Vec::with_capacity(MAX_NODES),
-            states: Vec::with_capacity(MAX_NODES),
-            order: 0,
-            open: Vec::with_capacity(MAX_DEPTH),
-            replaced: Vec::with_capacity(MAX_REGIONS),
-        }
+        View::default()
     }
 
-    /// Take over what `compose` has just shown, called with the same arguments.
+    /// Take over what `compose` has just shown, called with what it got and made.
     pub fn update(
         &mut self,
         scene: &SceneVersion,
         placed: &[Placed],
         cache: &RegionCache,
+        painted: &Painted,
         edits: &Edits,
-        retire: impl FnMut(Arc<RegionLayout>),
+        mut retire: impl FnMut(Arc<RegionLayout>),
     ) {
-        self.replaced.extend(self.boxes.drain(..).filter_map(|b| b.content).map(|c| c.layout));
-        self.states.clear();
+        self.last.extend(self.boxes.drain(..).filter_map(|b| Some((b.handle, b.content?))));
         let mut stale = false; // some region does not show the newest order previews
         for at in placed.iter().filter(|at| at.visible) {
             let Some(handle) = scene.handle(at.id) else { continue };
@@ -96,9 +88,21 @@ impl View {
             self.open.push((at.id, index));
             let shown = if at.region { cache.on_screen(handle) } else { None };
             stale |= at.region && shown.map_or(at.order != 0, |(_, layout)| layout.inputs.order != at.order);
-            let content = shown.map(|(rung, layout)| {
-                let states = self.add_states(scene, edits, layout, rung != Rung::ClipOld);
-                Content { layout: layout.clone(), states }
+            let content = shown.zip(painted.key(handle)).map(|((rung, layout), key)| {
+                let made_for = (key, rung == Rung::ClipOld);
+                let last = self.last.iter().position(|(h, _)| *h == handle).map(|i| self.last.swap_remove(i).1);
+                match last {
+                    Some(last) if last.made_for == made_for => last,
+                    last => {
+                        let mut states = Vec::new();
+                        if let Some(last) = last {
+                            states = last.states;
+                            retire(last.layout);
+                        }
+                        find_states(scene, edits, layout, !made_for.1, &mut states);
+                        Content { layout: layout.clone(), states, made_for }
+                    }
+                }
             });
             self.boxes.push(Boxed { handle, end: 0, rect: at.rect, clip: at.clip, content });
         }
@@ -106,8 +110,7 @@ impl View {
             self.close_last();
         }
         self.order = if stale { 0 } else { edits.order_rev() };
-        // only now, as most are in use again
-        self.replaced.drain(..).for_each(retire);
+        self.last.drain(..).for_each(|(_, c)| retire(c.layout));
     }
 
     pub fn clear(&mut self, retire: impl FnMut(Arc<RegionLayout>)) {
@@ -121,23 +124,6 @@ impl View {
         }
     }
 
-    fn add_states(&mut self, scene: &SceneVersion, edits: &Edits, layout: &RegionLayout, live: bool) -> usize {
-        let first = self.states.len();
-        self.states.resize(first + layout.nodes.len(), State::Hidden);
-        let mut i = 1; // the state of the region itself is not used
-        while i < layout.nodes.len() {
-            let meta = layout.nodes[i];
-            let current = scene.resolve(meta.handle);
-            if current.is_some_and(|n| !edits.visible(meta.handle).unwrap_or(n.visible != 0)) {
-                i = after(layout, i);
-                continue;
-            }
-            self.states[first + i] = if live && current.is_some() { State::Live } else { State::Inert };
-            i += 1;
-        }
-        first
-    }
-
     fn spot(&self, boxed: usize, node: usize) -> Spot {
         let b = &self.boxes[boxed];
         match &b.content {
@@ -149,7 +135,7 @@ impl View {
                     handle: c.layout.nodes[node].handle,
                     rect: LRect { x: b.rect.x + r.x, y: b.rect.y + r.y, w: r.w, h: r.h },
                     clip: intersect(b.clip, b.rect),
-                    live: self.states[c.states + node] == State::Live,
+                    live: c.states[node] == State::Live,
                 }
             }
             _ => Spot { boxed, node: 0, handle: b.handle, rect: b.rect, clip: b.clip, live: true },
@@ -160,7 +146,7 @@ impl View {
     fn spots_of(&self, boxed: usize) -> impl Iterator<Item = Spot> + '_ {
         let content = self.boxes[boxed].content.as_ref();
         let inside = content.into_iter().flat_map(move |c| {
-            let shown = move |&i: &usize| self.states[c.states + i] != State::Hidden;
+            let shown = move |&i: &usize| c.states[i] != State::Hidden;
             (1..c.layout.nodes.len()).filter(shown)
         });
         iter::once(0).chain(inside).map(move |i| self.spot(boxed, i))
@@ -183,7 +169,7 @@ impl View {
             let (boxed, node) = (hit.boxed, hit.node);
             let inside = (1..=node).rev().filter_map(move |i| {
                 let layout = &self.boxes[boxed].content.as_ref()?.layout;
-                (after(layout, i) > node).then(|| layout.nodes[i].handle)
+                (layout.after(i) > node).then(|| layout.nodes[i].handle)
             });
             let boxes = (0..=boxed).rev().filter(move |&b| self.boxes[b].end as usize > boxed);
             inside.chain(boxes.map(move |b| self.boxes[b].handle))
@@ -201,14 +187,14 @@ impl View {
         let b = &self.boxes[boxed];
         let mut found = None;
         if let Some(c) = &b.content {
-            let end = after(&c.layout, node).min(c.layout.nodes.len());
+            let end = c.layout.after(node).min(c.layout.nodes.len());
             let mut i = node + 1;
             while i < end {
                 let child = self.spot(boxed, i);
                 if child.takes(x, y) {
                     found = Some(child.handle);
                 }
-                i = after(&c.layout, i);
+                i = c.layout.after(i);
             }
             return found;
         }
@@ -234,17 +220,28 @@ impl View {
     }
 }
 
-/// The index after the subtree of node `i`.
-fn after(layout: &RegionLayout, i: usize) -> usize {
-    layout.nodes.get(i).map_or(0, |n| n.end as usize).max(i + 1)
+/// `out` is filled for all nodes, the region itself included, whose state is not used.
+fn find_states(scene: &SceneVersion, edits: &Edits, layout: &RegionLayout, live: bool, out: &mut Vec<State>) {
+    out.clear();
+    out.resize(layout.nodes.len(), State::Hidden);
+    let mut i = 1;
+    while i < layout.nodes.len() {
+        let handle = layout.nodes[i].handle;
+        let current = scene.resolve(handle);
+        if current.is_some_and(|n| !edits.visible(handle).unwrap_or(n.visible != 0)) {
+            i = layout.after(i);
+            continue;
+        }
+        out[i] = if live && current.is_some() { State::Live } else { State::Inert };
+        i += 1;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::{compose, DrawList};
+    use crate::frame::stage::Stage;
     use crate::gfx::Rect;
-    use crate::layout::Scaffold;
     use crate::scene::Change;
     use crate::worker::{ContentNode, Inputs};
     use proto::{
@@ -281,54 +278,38 @@ mod tests {
         });
         let rects = [[0.0, 0.0, 100.0, 50.0], [10.0, 10.0, 50.0, 20.0], [20.0, 15.0, 100.0, 10.0], [x, 10.0, 30.0, 20.0]]
             .map(|[x, y, w, h]| Rect { x, y, w, h, ..Rect::default() });
-        Arc::new(RegionLayout {
-            handle: scene.handle(2).unwrap(),
-            inputs: Inputs { rev: scene.revision(2).unwrap(), order: 0, w: 100.0, h: 50.0, scale: 1.0 },
-            epoch: 0,
-            nodes: nodes.to_vec(),
-            rects: rects.to_vec(),
-            glyphs: Default::default(),
-        })
+        let inputs = Inputs { rev: scene.revision(2).unwrap(), order: 0, w: 100.0, h: 50.0, scale: 1.0 };
+        let (nodes, rects) = (nodes.to_vec(), rects.to_vec());
+        Arc::new(RegionLayout::new(scene.handle(2).unwrap(), inputs, 0, nodes, rects, Default::default()))
     }
 
-    struct Frame {
-        cache: RegionCache,
-        view: View,
+    fn show(stage: &mut Stage, scene: &SceneVersion, h: f32, edits: &Edits) {
+        stage.show(scene, (300.0, h), edits);
     }
 
-    impl Frame {
-        fn show(&mut self, scene: &SceneVersion, h: f32, edits: &Edits) {
-            let mut solver = Scaffold::new();
-            solver.solve(scene, (300.0, h), 1.0, edits);
-            self.cache.update(scene, solver.placed(), 1.0, |_| {});
-            compose(scene, solver.placed(), &mut self.cache, edits, 1.0, true, &mut DrawList::new());
-            self.view.update(scene, solver.placed(), &self.cache, edits, |_| {});
-        }
-
-        fn path(&self, x: f32, y: f32) -> Vec<NodeId> {
-            self.view.path(x, y).map(|h| h.id).collect()
-        }
+    fn path(stage: &Stage, x: f32, y: f32) -> Vec<NodeId> {
+        stage.view.path(x, y).map(|h| h.id).collect()
     }
 
-    fn shown(scene: &SceneVersion) -> Frame {
-        let mut frame = Frame { cache: RegionCache::new(), view: View::new() };
-        frame.show(scene, 50.0, &Edits::default());
-        frame.cache.accept(content(scene, 40.0), |_| {});
-        frame.show(scene, 50.0, &Edits::default());
-        frame
+    fn shown(scene: &SceneVersion) -> Stage {
+        let mut stage = Stage::new();
+        show(&mut stage, scene, 50.0, &Edits::default());
+        stage.cache.accept(content(scene, 40.0), |_| {});
+        show(&mut stage, scene, 50.0, &Edits::default());
+        stage
     }
 
     #[test]
     fn the_topmost_node_and_its_ancestors_take_input() {
         let scene = scene();
         let frame = shown(&scene);
-        assert_eq!(frame.path(15.0, 12.0), [4, 2, 1]);
-        assert_eq!(frame.path(25.0, 18.0), [6, 4, 2, 1]);
-        assert_eq!(frame.path(45.0, 18.0), [5, 2, 1]); // later in paint order than 6
-        assert_eq!(frame.path(90.0, 18.0), [6, 4, 2, 1]); // outside of 4, which does not clip
-        assert_eq!(frame.path(110.0, 18.0), [3, 1]); // 6 is clipped to its region
-        assert_eq!(frame.path(250.0, 18.0), [1]);
-        assert!(frame.path(300.0, 18.0).is_empty());
+        assert_eq!(path(&frame, 15.0, 12.0), [4, 2, 1]);
+        assert_eq!(path(&frame, 25.0, 18.0), [6, 4, 2, 1]);
+        assert_eq!(path(&frame, 45.0, 18.0), [5, 2, 1]); // later in paint order than 6
+        assert_eq!(path(&frame, 90.0, 18.0), [6, 4, 2, 1]); // outside of 4, which does not clip
+        assert_eq!(path(&frame, 110.0, 18.0), [3, 1]); // 6 is clipped to its region
+        assert_eq!(path(&frame, 250.0, 18.0), [1]);
+        assert!(path(&frame, 300.0, 18.0).is_empty());
 
         let id = |h: Option<Handle>| h.map(|h| h.id);
         let child = |container, x| id(frame.view.child_at(scene.handle(container).unwrap(), x, 18.0));
@@ -350,30 +331,30 @@ mod tests {
             edits.frame(scene.handle(id).unwrap(), Change::Visible(visible));
             edits
         };
-        frame.show(&scene, 50.0, &hide(5, false));
-        assert_eq!(frame.path(45.0, 18.0), [6, 4, 2, 1]);
-        frame.show(&scene, 50.0, &hide(4, false)); // with what is in it
-        assert_eq!(frame.path(25.0, 18.0), [2, 1]);
+        show(&mut frame, &scene, 50.0, &hide(5, false));
+        assert_eq!(path(&frame, 45.0, 18.0), [6, 4, 2, 1]);
+        show(&mut frame, &scene, 50.0, &hide(4, false)); // with what is in it
+        assert_eq!(path(&frame, 25.0, 18.0), [2, 1]);
 
         let mut node = *scene.node(5).unwrap();
         node.visible = 0;
         let hidden = next(&scene, vec![Patch::SetNode { node }]);
-        frame.show(&hidden, 50.0, &Edits::default());
-        assert_eq!(frame.path(45.0, 18.0), [6, 4, 2, 1]);
-        frame.show(&hidden, 50.0, &hide(5, true)); // an edit shows it again
-        assert_eq!(frame.path(45.0, 18.0), [5, 2, 1]);
+        show(&mut frame, &hidden, 50.0, &Edits::default());
+        assert_eq!(path(&frame, 45.0, 18.0), [6, 4, 2, 1]);
+        show(&mut frame, &hidden, 50.0, &hide(5, true)); // an edit shows it again
+        assert_eq!(path(&frame, 45.0, 18.0), [5, 2, 1]);
 
         let gone = next(&scene, vec![Patch::Remove { node: 5 }]);
-        frame.show(&gone, 50.0, &Edits::default()); // the previous layout still has it
-        assert_eq!(frame.path(45.0, 18.0), [6, 4, 2, 1]);
+        show(&mut frame, &gone, 50.0, &Edits::default()); // the previous layout still has it
+        assert_eq!(path(&frame, 45.0, 18.0), [6, 4, 2, 1]);
     }
 
     #[test]
     fn old_content_and_skeletons_leave_input_to_the_region() {
         let scene = scene();
         let mut frame = shown(&scene);
-        frame.show(&scene, 60.0, &Edits::default()); // another box: the old content, clipped
-        assert_eq!(frame.path(45.0, 18.0), [2, 1]);
+        show(&mut frame, &scene, 60.0, &Edits::default()); // another box: the old content, clipped
+        assert_eq!(path(&frame, 45.0, 18.0), [2, 1]);
         let (region, card) = (scene.handle(2).unwrap(), scene.handle(5).unwrap());
         assert_eq!((frame.view.rect(card), frame.view.corner(card)), (None, Some((40.0, 10.0))));
         assert_eq!(frame.view.child_at(region, 45.0, 18.0), None);
@@ -381,8 +362,8 @@ mod tests {
         let mut skeleton = WireNode::new(7, 3);
         (skeleton.flags, skeleton.layout) = (FLAG_SKELETON, LAYOUT_COLUMN);
         let scene = next(&scene, vec![Patch::Insert { node: skeleton, before: None, text: None }]);
-        frame.show(&scene, 50.0, &Edits::default());
-        assert_eq!(frame.path(110.0, 18.0), [3, 1]);
+        show(&mut frame, &scene, 50.0, &Edits::default());
+        assert_eq!(path(&frame, 110.0, 18.0), [3, 1]);
     }
 
     #[test]
@@ -393,9 +374,9 @@ mod tests {
         let card = scene.handle(4).unwrap();
         edits.frame(card, Change::At(150.0, 10.0));
         edits.frame(card, Change::Raise);
-        frame.show(&scene, 50.0, &edits);
-        assert_eq!(frame.path(15.0, 12.0), [4, 2, 1]);
-        assert_eq!(frame.path(155.0, 12.0), [3, 1]);
+        show(&mut frame, &scene, 50.0, &edits);
+        assert_eq!(path(&frame, 15.0, 12.0), [4, 2, 1]);
+        assert_eq!(path(&frame, 155.0, 12.0), [3, 1]);
         assert_eq!(frame.view.corner(card), Some((10.0, 10.0)));
     }
 
@@ -406,9 +387,9 @@ mod tests {
         let mut freed = 0;
         frame.cache.accept(content(&scene, 0.0), |old| freed += usize::from(Arc::into_inner(old).is_some()));
         assert_eq!(freed, 0); // still in use
-        assert_eq!(frame.path(45.0, 18.0), [5, 2, 1]);
-        frame.show(&scene, 50.0, &Edits::default());
-        assert_eq!(frame.path(45.0, 18.0), [6, 4, 2, 1]);
-        assert_eq!(frame.path(5.0, 18.0), [5, 2, 1]);
+        assert_eq!(path(&frame, 45.0, 18.0), [5, 2, 1]);
+        show(&mut frame, &scene, 50.0, &Edits::default());
+        assert_eq!(path(&frame, 45.0, 18.0), [6, 4, 2, 1]);
+        assert_eq!(path(&frame, 5.0, 18.0), [5, 2, 1]);
     }
 }

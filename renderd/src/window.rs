@@ -1,11 +1,12 @@
 //! Everything renderd keeps for one client. All coordinates in here are logical px relative
-//! to the window's top-left corner: input, behaviours, the scaffold solve and the draw list.
+//! to the window's top-left corner: input, behaviours, the scaffold solve and what is shown.
 //! The accept thread builds a window, so that attaching allocates nothing on the render
 //! thread, which owns it from then on.
 
 use crate::frame::{self, Stats};
 use crate::input::{self, Input};
-use crate::layout::Scaffold;
+use crate::gfx::Ranges;
+use crate::layout::{Placed, Scaffold};
 use crate::scene::{Ingest, SceneInbox, SceneVersion};
 use crate::text::{Bitmap, PagePool, Upload, WindowText};
 use crate::worker::{Job, LayoutWorker, RegionResult, Retired};
@@ -24,12 +25,12 @@ pub struct Window {
     pub last_update: Option<Instant>,
     ingest: Ingest,
     inbox: SceneInbox,
-    scaffold: Scaffold,        // boxes of the current scene version
+    placed: Vec<Placed>,       // boxes of the current scene version
     cache: frame::RegionCache, // newest region contents
     text: Arc<Mutex<WindowText>>, // only workers lock it
     glyphs: Receiver<Upload>,     // what they added to the atlas
     early: Option<Upload>,        // taken from `glyphs`, but for content that is not there yet
-    pub draw: frame::DrawList,
+    pub painted: frame::Painted,
     shown: frame::View, // as of the last compose, for input
     quiet: frame::Quiet,
     needs_solve: bool,  // the scene or the window changed
@@ -61,12 +62,12 @@ impl Window {
             last_update: None,
             ingest,
             inbox,
-            scaffold: Scaffold::new(),
+            placed: Vec::new(),
             cache: frame::RegionCache::new(),
             text: Arc::new(Mutex::new(text)),
             glyphs,
             early: None,
-            draw: frame::DrawList::new(),
+            painted: frame::Painted::default(),
             shown: frame::View::new(),
             quiet: frame::Quiet::new(),
             needs_solve: false,
@@ -140,13 +141,15 @@ impl Window {
     }
 
     /// Run behaviours, solve the scaffold, post jobs and wait for them until `start + budget`.
-    /// Returns the scene to compose, with whether input has settled.
+    /// Returns the scene to compose, with whether input has settled. `solver` is scratch.
+    #[allow(clippy::too_many_arguments)]
     pub fn layout(
         &mut self,
         size: (f32, f32),
         scale: f32,
         start: Instant,
         budget: Duration,
+        solver: &mut Scaffold,
         worker: &LayoutWorker,
         stats: &mut Stats,
     ) -> (Option<Arc<SceneVersion>>, bool) {
@@ -161,12 +164,13 @@ impl Window {
         }
         if let Some(scene) = &scene {
             if self.needs_solve {
-                self.scaffold.solve(scene, size, scale, &self.runtime.edits);
-                self.cache.update(scene, self.scaffold.placed(), scale, |old| worker.retire_layout(old));
+                solver.solve(scene, size, scale, &self.runtime.edits);
+                self.placed.clear();
+                self.placed.extend_from_slice(solver.placed());
+                self.cache.update(scene, &self.placed, scale, |old| worker.retire_layout(old));
                 self.containers.clear();
                 self.containers.extend(
-                    self.scaffold
-                        .placed()
+                    self.placed
                         .iter()
                         .filter(|p| p.region && scene.node(p.id).is_some_and(|n| n.layout == LAYOUT_PLACED))
                         .map(|p| ContainerBox { node: p.id, w: p.rect.w, h: p.rect.h }),
@@ -192,28 +196,30 @@ impl Window {
         (scene, settled)
     }
 
-    /// The boxes of this scene version, with the best content there is. True if the draw list
-    /// changed and has to be uploaded.
+    /// The boxes of this scene version, with the best content there is. True if anything was
+    /// composed: what `scratch` then has must be uploaded.
+    #[allow(clippy::too_many_arguments)]
     pub fn compose(
         &mut self,
         scene: Option<&SceneVersion>,
         settled: bool,
         scale: f32,
         now: Instant,
+        scratch: &mut frame::Scratch,
+        ranges: &mut Ranges,
         worker: &LayoutWorker,
         stats: &mut Stats,
     ) -> bool {
-        self.draw.set_time(now);
-        self.needs_compose |= self.draw.moving();
+        self.painted.set_time(now);
+        self.needs_compose |= self.painted.moving();
         let composed = match scene {
             Some(scene) if self.needs_compose => {
                 if settled {
                     self.cache.release(|old| worker.retire_layout(old));
                 }
-                let placed = self.scaffold.placed();
-                let edits = &self.runtime.edits;
-                frame::compose(scene, placed, &mut self.cache, edits, scale, settled, &mut self.draw);
-                self.shown.update(scene, placed, &self.cache, edits, |old| worker.retire_layout(old));
+                let (placed, edits, painted) = (&self.placed[..], &self.runtime.edits, &mut self.painted);
+                frame::compose(scene, placed, &mut self.cache, edits, scale, settled, scratch, ranges, painted);
+                self.shown.update(scene, placed, &self.cache, painted, edits, |old| worker.retire_layout(old));
                 self.needs_compose = false;
                 true
             }
@@ -234,8 +240,9 @@ impl Window {
         self.shm.header().dropped_frames.store(dropped.min(u32::MAX as u64) as u32, Ordering::Relaxed);
     }
 
-    /// Cancel the pending jobs and free the region contents on a worker.
-    pub fn close(mut self, worker: &LayoutWorker) {
+    /// Cancel the pending jobs, give back GPU memory and free the region contents on a worker.
+    pub fn close(mut self, worker: &LayoutWorker, ranges: &mut Ranges) {
+        self.painted.clear(ranges);
         // if the mailbox is busy, the jobs run and their results are dropped
         if let Some(mut post) = worker.post() {
             post.clear();
@@ -297,7 +304,7 @@ impl Window {
         if let Some(mut post) = worker.post() {
             let (session, text) = (self.session, &self.text);
             let reorders = self.runtime.edits.reorders();
-            self.cache.requests(scene, self.scaffold.placed(), |region, inputs, visible| {
+            self.cache.requests(scene, &self.placed, |region, inputs, visible| {
                 let posted = Instant::now();
                 let scene = scene.clone();
                 let reorders = reorders.clone();
