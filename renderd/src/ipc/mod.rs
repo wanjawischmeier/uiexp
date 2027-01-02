@@ -208,12 +208,6 @@ impl Server {
         let shm = handshake(&stream, session)?;
         self.epoll.add(&stream, session)?;
 
-        // Single client for now: the newest connection wins.
-        while let Some(old) = self.clients.first() {
-            warn!("ipc: session {session} replaces session {}; closing its connection", old.session);
-            self.close(0);
-        }
-
         let (ingest, inbox, newest_drag) = Ingest::new(shm.clone());
         let window = Box::new(Window::new(session, pid, shm, newest_drag, inbox, &self.pages));
         let _ = self.tx.send(IpcEvent::Attached(window));

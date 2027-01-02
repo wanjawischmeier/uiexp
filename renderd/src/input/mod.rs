@@ -20,7 +20,7 @@ use std::{
 const ESCAPE: char = '\u{1b}';
 const MAX_QUEUED: usize = 256;
 
-/// Positions are logical px.
+/// Positions are logical px, on the surface at first and then within a window.
 #[derive(Clone, Copy, Debug)]
 pub enum Input {
     Move(f32, f32),
@@ -242,11 +242,6 @@ fn exists(world: &World, a: &Active) -> bool {
 }
 
 impl Runtime {
-    /// Set where the pointer is, without an event.
-    pub fn place(&mut self, pointer: (f32, f32), inside: bool) {
-        (self.pointer, self.inside) = (pointer, inside);
-    }
-
     pub fn dragging(&self) -> bool {
         self.press.as_ref().is_some_and(|p| p.drag.is_some())
     }

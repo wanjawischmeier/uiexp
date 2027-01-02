@@ -1,6 +1,6 @@
 //! wgpu setup and the one pipeline that draws everything.
 //!
-//! Client content is in pages (see `pages`) and only uploaded where it changes. The overlay
+//! The content of the windows is in pages (see `pages`) and only uploaded where it changes. The overlay
 //! has a small buffer of its own, rewritten every frame.
 
 use log::{debug, error, info, warn};
@@ -9,7 +9,7 @@ mod pages;
 mod rect;
 mod timer;
 
-pub use instance::{rgba8, Entry, Instance, MAX_ENTRIES, MAX_SLOTS};
+pub use instance::{rgba8, Entry, Instance, MAX_SLOTS};
 pub use pages::{Draw, Range, Ranges};
 pub use rect::{drawn_area, Rect, MAX_RECTS, NO_CLIP};
 use crate::text::{Bitmap, PAGE_SIZE, POOL_PAGES};
@@ -36,7 +36,16 @@ pub struct Write {
 pub struct Uploads {
     pub instances: Vec<Instance>,
     pub writes: Vec<Write>,
-    pub boxes: Vec<Entry>, // from MAX_SLOTS on
+    pub boxes: Vec<Entry>, // the second part of the window's position table
+}
+
+/// The position table of a window, in a page.
+#[derive(Clone, Copy)]
+pub struct Table<'a> {
+    pub page: u32,
+    pub start: u32,
+    pub slots: &'a [Entry], // the first part of it, which the window keeps
+    pub boxes_at: u32,      // the index where the second part starts
 }
 
 /// What a frame cost. GPU time comes later, from `Gfx::gpu_times`.
@@ -63,12 +72,12 @@ pub struct Gfx {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
-    bind_group: wgpu::BindGroup,
+    bind_group: wgpu::BindGroup, // what is the same for all windows
     uniform: wgpu::Buffer,
     pages: Pages,
     pub ranges: Ranges, // what is free in them
-    overlay: wgpu::Buffer,
-    entries: wgpu::Buffer, // the position table; the last entry is the overlay's
+    overlay: wgpu::Buffer, // its position table, of one entry, and its instances
+    overlay_table: wgpu::BindGroup,
     atlas_tex: wgpu::Texture,
     uploaded: u64, // bytes since the last `draw`
     timer: Option<GpuTimer>,
@@ -160,11 +169,12 @@ impl Gfx {
             })
         };
         let uniform = buffer("globals", 16, wgpu::BufferUsages::UNIFORM);
-        let overlay = buffer("overlay", OVERLAY as u64 * INSTANCE_BYTES, wgpu::BufferUsages::VERTEX);
-        let mut ranges = Ranges::default();
-        let pages = Pages::new(&device, &mut ranges);
-        let entries = buffer("position-table", (MAX_ENTRIES + 1) as u64 * ENTRY_BYTES, wgpu::BufferUsages::STORAGE);
-        queue.write_buffer(&entries, MAX_ENTRIES as u64 * ENTRY_BYTES, bytemuck::bytes_of(&Entry::FIXED));
+        let overlay = buffer(
+            "overlay",
+            ENTRY_BYTES + OVERLAY as u64 * INSTANCE_BYTES,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
+        );
+        queue.write_buffer(&overlay, 0, bytemuck::bytes_of(&Entry::FIXED));
 
         let atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("glyph-atlas"),
@@ -187,7 +197,7 @@ impl Gfx {
         });
 
         let binding = |binding, visibility, ty| wgpu::BindGroupLayoutEntry { binding, visibility, ty, count: None };
-        let buffer_type = |ty| wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None };
+        let buffer_type = |ty, has_dynamic_offset| wgpu::BindingType::Buffer { ty, has_dynamic_offset, min_binding_size: None };
         let atlas_type = wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: true },
             view_dimension: wgpu::TextureViewDimension::D2Array,
@@ -197,10 +207,9 @@ impl Gfx {
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("quads-layout"),
             entries: &[
-                binding(0, vertex, buffer_type(wgpu::BufferBindingType::Uniform)),
-                binding(1, vertex, buffer_type(wgpu::BufferBindingType::Storage { read_only: true })),
-                binding(2, fragment, atlas_type),
-                binding(3, fragment, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+                binding(0, vertex, buffer_type(wgpu::BufferBindingType::Uniform, false)),
+                binding(1, fragment, atlas_type),
+                binding(2, fragment, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
             ],
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -208,14 +217,22 @@ impl Gfx {
             layout: &bgl,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: entries.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&atlas_view) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&sampler) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&atlas_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
             ],
+        });
+        let table_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("position-table-layout"),
+            entries: &[binding(0, vertex, buffer_type(wgpu::BufferBindingType::Storage { read_only: true }, true))],
+        });
+        let overlay_table = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("overlay-position-table"),
+            layout: &table_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: overlay.as_entire_binding() }],
         });
         let pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("quads-pl"),
-            bind_group_layouts: &[&bgl],
+            bind_group_layouts: &[&bgl, &table_layout],
             push_constant_ranges: &[],
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -248,6 +265,8 @@ impl Gfx {
             cache: None,
         });
 
+        let mut ranges = Ranges::default();
+        let pages = Pages::new(&device, table_layout, &mut ranges);
         let timer = GpuTimer::new(&device, &queue);
         if timer.is_none() {
             info!("gfx: no timestamp queries, GPU time is not measured");
@@ -266,7 +285,7 @@ impl Gfx {
             pages,
             ranges,
             overlay,
-            entries,
+            overlay_table,
             atlas_tex,
             uploaded: 0,
             timer,
@@ -295,20 +314,29 @@ impl Gfx {
         self.pages.tend(&mut self.ranges);
     }
 
-    /// Upload what composing changed. `slots` is the first part of the position table.
-    pub fn upload(&mut self, uploads: &Uploads, slots: &[Entry]) {
+    /// Upload what composing a window changed, and its position table.
+    pub fn upload(&mut self, uploads: &Uploads, table: Option<Table>) {
         for write in &uploads.writes {
-            let Some(page) = self.pages.buffer(write.page) else { continue };
-            let bytes: &[u8] = bytemuck::cast_slice(&uploads.instances[write.instances.clone()]);
-            self.queue.write_buffer(page, write.start as u64 * INSTANCE_BYTES, bytes);
-            self.uploaded += bytes.len() as u64;
+            let instances = &uploads.instances[write.instances.clone()];
+            self.write(write.page, write.start, bytemuck::cast_slice(instances));
         }
-        for (first, entries) in [(0, slots), (MAX_SLOTS, &uploads.boxes[..])] {
-            let bytes: &[u8] = bytemuck::cast_slice(entries);
-            if !bytes.is_empty() {
-                self.queue.write_buffer(&self.entries, first as u64 * ENTRY_BYTES, bytes);
-                self.uploaded += bytes.len() as u64;
-            }
+        if let Some(t) = table {
+            self.write(t.page, t.start, bytemuck::cast_slice(t.slots));
+            self.write(t.page, t.start + t.boxes_at, bytemuck::cast_slice(&uploads.boxes));
+        }
+    }
+
+    /// Only the place of a window on the surface has changed.
+    pub fn move_window(&mut self, table: Table) {
+        self.write(table.page, table.start, bytemuck::cast_slice(&table.slots[..1]));
+    }
+
+    /// `start` counts instances, which are as large as entries.
+    fn write(&mut self, page: u32, start: u32, bytes: &[u8]) {
+        let Some(page) = self.pages.get(page) else { return };
+        if !bytes.is_empty() {
+            self.queue.write_buffer(&page.buffer, start as u64 * INSTANCE_BYTES, bytes);
+            self.uploaded += bytes.len() as u64;
         }
     }
 
@@ -360,11 +388,11 @@ impl Gfx {
         Some(Frame { surface, acquire_us: t0.elapsed().as_micros() as u64 })
     }
 
-    /// Draw the client's content, which covers `area` px², and `overlay` on top.
-    pub fn draw(
+    /// Draw the content of each window, which together covers `area` px², and `overlay` on top.
+    pub fn draw<'a>(
         &mut self,
         frame: Frame,
-        content: &[Draw],
+        content: impl Iterator<Item = (Table<'a>, &'a [Draw])>,
         area: f32,
         overlay: &[Rect; OVERLAY],
         logical: (f32, f32),
@@ -375,9 +403,9 @@ impl Gfx {
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let texel = 1.0 / PAGE_SIZE as f32;
         let globals = [logical.0, logical.1, texel, texel];
-        let on_top = overlay.map(|r| Instance::rect(&r, MAX_ENTRIES));
+        let on_top = overlay.map(|r| Instance::rect(&r, 0));
         self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&globals));
-        self.queue.write_buffer(&self.overlay, 0, bytemuck::cast_slice(&on_top));
+        self.queue.write_buffer(&self.overlay, ENTRY_BYTES, bytemuck::cast_slice(&on_top));
         self.uploaded += (std::mem::size_of_val(&globals) + std::mem::size_of_val(&on_top)) as u64;
 
         let (mut draws, mut instances) = (1, OVERLAY as u32);
@@ -401,17 +429,22 @@ impl Gfx {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
             let mut bound = None;
-            for draw in content {
-                let Some(buffer) = self.pages.buffer(draw.page) else { continue };
-                if bound != Some(draw.page) {
-                    bound = Some(draw.page);
-                    pass.set_vertex_buffer(0, buffer.slice(..));
+            for (table, list) in content {
+                let Some(page) = self.pages.get(table.page) else { continue };
+                pass.set_bind_group(1, &page.tables, &[table.start * ENTRY_BYTES as u32]);
+                for draw in list {
+                    let Some(page) = self.pages.get(draw.page) else { continue };
+                    if bound != Some(draw.page) {
+                        bound = Some(draw.page);
+                        pass.set_vertex_buffer(0, page.buffer.slice(..));
+                    }
+                    pass.draw(0..6, draw.start..draw.end);
+                    draws += 1;
+                    instances += draw.end - draw.start;
                 }
-                pass.draw(0..6, draw.start..draw.end);
-                draws += 1;
-                instances += draw.end - draw.start;
             }
-            pass.set_vertex_buffer(0, self.overlay.slice(..));
+            pass.set_bind_group(1, &self.overlay_table, &[0]);
+            pass.set_vertex_buffer(0, self.overlay.slice(ENTRY_BYTES..));
             pass.draw(0..6, 0..OVERLAY as u32);
         }
         if let Some((timer, slot)) = self.timer.as_ref().zip(slot) {

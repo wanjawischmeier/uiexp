@@ -7,21 +7,22 @@ use bytemuck::{Pod, Zeroable};
 
 /// Most instances of a window.
 pub const MAX_QUADS: usize = MAX_RECTS + MAX_GLYPHS;
-/// The position table of a window: first the slots, each for a region's content or for a node
-/// drawn away from its place in it, then the entries of the boxes, which are all new in every
-/// composed frame.
-pub const MAX_SLOTS: usize = MAX_RECTS;
+/// The position table of a window: first the slots, of which the first is for the window itself
+/// and each other for a region's content or for a node drawn away from its place in it. Then the
+/// entries of the boxes, which are all new in every composed frame.
+pub const MAX_SLOTS: usize = 1 + MAX_RECTS;
 pub const MAX_ENTRIES: usize = MAX_SLOTS + MAX_RECTS;
 
 const ENTRY_BITS: u32 = 20;
 const GLYPH: u32 = 1 << 31; // the bits in between are the atlas layer
 const _: () = assert!(MAX_ENTRIES < 1 << ENTRY_BITS);
 
-/// An entry of the position table.
+/// An entry of the position table. The first one of a table is on the surface. It applies to
+/// all others, which are relative to the window.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct Entry {
-    pub clip: [f32; 4],   // min x, min y, max x, max y, on the surface
+    pub clip: [f32; 4],   // min x, min y, max x, max y
     pub offset: [f32; 2], // logical px; on physical pixels, or text blurs
     pad: [f32; 2],
 }
@@ -40,7 +41,7 @@ pub struct Instance {
     pub rect: [f32; 4], // x y w h, logical px, before the entry's offset
     pub color: [u8; 4],
     extra: [u32; 2], // rects: border colour, then radius and border width; glyphs: atlas corners
-    refs: u32,       // entry, atlas layer, GLYPH
+    refs: u32,       // entry in the window's table, atlas layer, GLYPH
 }
 
 const _: () = assert!(std::mem::size_of::<Instance>() == 32 && std::mem::size_of::<Entry>() == 32);
@@ -85,11 +86,15 @@ impl Instance {
         (self.refs & ((1 << ENTRY_BITS) - 1)) as usize
     }
 
+    /// Refer to the entry that comes `by` later.
+    pub fn shift_entry(&mut self, by: usize) {
+        self.refs += by as u32;
+    }
+
     #[cfg(test)]
     pub fn is_glyph(&self) -> bool {
         self.refs & GLYPH != 0
     }
-
 }
 
 #[cfg(test)]

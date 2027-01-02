@@ -1,4 +1,4 @@
-use crate::{frame, gfx, input::Input, ipc, window::Window, worker};
+use crate::{desk, frame, gfx, input::Input, ipc, window::Window, worker};
 use gfx::{Gfx, Rect};
 use ipc::IpcEvent;
 use log::{debug, info, warn};
@@ -33,24 +33,26 @@ const GREEN: [f32; 4] = [0.2, 0.9, 0.3, 1.0];
 const YELLOW: [f32; 4] = [0.95, 0.8, 0.1, 1.0];
 const RED: [f32; 4] = [0.95, 0.2, 0.2, 1.0];
 
+fn window_at(windows: &[Box<Window>], x: f32, y: f32) -> Option<u64> {
+    windows.iter().find(|w| w.contains(x, y)).map(|w| w.session)
+}
+
 /// Owns the surface and everything that is not per client.
 pub(crate) struct App {
     gfx: Option<Gfx>,
     rx: Receiver<IpcEvent>,
-    window: Option<Box<Window>>, // of the client; it fills the surface
+    windows: Vec<Box<Window>>, // one per client, oldest first
+    arranged: Option<((f32, f32), f32)>, // the surface's size and scale the windows are tiled for
+    router: desk::Router,
     layout_worker: worker::LayoutWorker,
     deadline: frame::Deadline,
     scratch: frame::Scratch,
     stats: frame::Stats,
     pub(crate) total_frames: u64,
-    dropped_frames: u64,
     start: Instant,
     last_frame: Instant,
     last_report: Instant,
     fast_frames: u32,
-    pointer: (f32, f32), // on the surface, logical px
-    inside: bool,        // the pointer is on the surface
-    buttons: u32,
 }
 
 impl App {
@@ -59,63 +61,99 @@ impl App {
         App {
             gfx: None,
             rx,
-            window: None,
+            windows: Vec::new(),
+            arranged: None,
+            router: desk::Router::default(),
             layout_worker: worker::LayoutWorker::new(),
             deadline: frame::Deadline::new(),
             scratch: frame::Scratch::new(),
             stats: frame::Stats::default(),
             total_frames: 0,
-            dropped_frames: 0,
             start: now,
             last_frame: now,
             last_report: now,
             fast_frames: 0,
-            pointer: (0.0, 0.0),
-            inside: false,
-            buttons: 0,
         }
     }
 
-    /// Take the client's content off screen.
-    fn close_window(&mut self) {
-        let Some(window) = self.window.take() else { return };
+    /// Take a window off screen.
+    fn close_window(&mut self, session: u64) {
+        let Some(i) = self.windows.iter().position(|w| w.session == session) else { return };
+        let window = self.windows.remove(i);
         // without a surface, nothing has been composed yet
         let mut none = gfx::Ranges::default();
         window.close(&self.layout_worker, self.gfx.as_mut().map_or(&mut none, |g| &mut g.ranges));
+        self.router.closed(session, self.windows.last().map(|w| w.session));
+        self.arranged = None;
     }
 
+    /// Pass input on to the window it is for.
     fn input(&mut self, event: Input) {
-        if let Some(w) = self.window.as_mut() {
-            w.input(event);
+        let inputs = self.router.handle(event, |x, y| window_at(&self.windows, x, y));
+        self.deliver(inputs);
+    }
+
+    fn deliver(&mut self, inputs: Vec<(u64, Input)>) {
+        for (session, input) in inputs {
+            if let Some(w) = self.windows.iter_mut().find(|w| w.session == session) {
+                w.input(input);
+            }
         }
     }
 
-    fn resized(&mut self) {
-        if let Some(w) = self.window.as_mut() {
-            w.resized();
+    /// Tile the windows, if anything has changed about them or the surface.
+    fn arrange(&mut self, size: (f32, f32), scale: f32) {
+        if self.arranged == Some((size, scale)) {
+            return;
         }
+        self.arranged = Some((size, scale));
+        let tiles = desk::tiles(self.windows.len(), size, scale);
+        for (w, rect) in self.windows.iter_mut().zip(tiles) {
+            debug!("session {} is at {rect:?}", w.session);
+            w.arrange(rect, scale);
+        }
+        let inputs = self.router.refresh(|x, y| window_at(&self.windows, x, y));
+        self.deliver(inputs);
     }
 
     fn poll_ipc(&mut self) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
-                IpcEvent::Attached(mut window) => {
-                    if let Some(old) = &self.window {
-                        warn!("session {} replaced by session {}", old.session, window.session);
-                    }
+                IpcEvent::Attached(window) => {
                     info!("client attached: session {}, pid {}", window.session, window.pid);
-                    self.close_window();
-                    window.place_pointer(self.pointer, self.inside);
-                    self.window = Some(window);
+                    self.router.opened(window.session);
+                    self.windows.push(window);
+                    self.arranged = None;
                 }
                 IpcEvent::Detached { session } => {
-                    if self.window.as_ref().map(|w| w.session) == Some(session) {
-                        info!("client detached: session {session}; clearing its scene");
-                        self.close_window();
-                    } else {
-                        debug!("ignoring detach of stale session {session}");
-                    }
+                    info!("client detached: session {session}; clearing its scene");
+                    self.close_window(session);
                 }
+            }
+        }
+    }
+
+    /// Hand a layout to the window it was made for, if that still exists. Returns its index.
+    fn take_result(&mut self, result: worker::RegionResult) -> Option<usize> {
+        let i = self.windows.iter().position(|w| w.session == result.session);
+        match i {
+            Some(i) => self.windows[i].take_result(result, &self.layout_worker, &mut self.stats),
+            None => self.layout_worker.retire_layout(result.layout),
+        }
+        i
+    }
+
+    /// Block while visible regions have jobs under way, but never past the deadline.
+    fn wait_for_layout(&mut self, until: Instant, budget: Duration) {
+        while self.windows.iter().any(|w| w.pending()) {
+            let left = until.saturating_duration_since(Instant::now());
+            let result = if left.is_zero() { None } else { self.layout_worker.result_within(left) };
+            let Some(result) = result else {
+                self.stats.missed_deadlines += 1;
+                break;
+            };
+            if let Some(i) = self.take_result(result) {
+                self.windows[i].post_jobs(budget, &self.layout_worker);
             }
         }
     }
@@ -146,9 +184,7 @@ impl App {
         let interval_us = interval.as_micros() as u64;
         self.stats.interval_sum_us += interval_us;
         self.stats.interval_max_us = self.stats.interval_max_us.max(interval_us);
-        let missed = self.deadline.missed(interval);
-        self.stats.slow_frames += u32::from(missed > 0);
-        self.dropped_frames += missed;
+        self.stats.slow_frames += u32::from(self.deadline.missed(interval) > 0);
 
         // attach/detach events
         self.poll_ipc();
@@ -168,68 +204,42 @@ impl App {
         let size = gfx.logical_size();
         let scale = gfx.scale();
 
-        // 1. newest retained scene
-        if let Some(w) = self.window.as_mut() {
+        self.arrange(size, scale);
+
+        // 1. newest retained scenes
+        for w in &mut self.windows {
             w.begin_frame(start, &mut self.stats);
         }
 
         // 2. layout results that are already there
         while let Some(result) = self.layout_worker.try_result() {
-            match self.window.as_mut() {
-                Some(w) => w.take_result(result, &self.layout_worker, &mut self.stats),
-                None => self.layout_worker.retire_layout(result.layout),
-            }
+            self.take_result(result);
         }
 
-        // 3. behaviours, scaffold, jobs and the wait for them
+        // 3. behaviours, scaffolds, jobs and the wait for them
         let budget = self.deadline.budget();
-        let (scene, settled) = match self.window.as_mut() {
-            Some(w) => w.layout(size, scale, start, budget, &mut self.scratch.solver, &self.layout_worker, &mut self.stats),
-            None => (None, true),
-        };
+        for w in &mut self.windows {
+            w.update(start, budget, &mut self.scratch.solver, &self.layout_worker);
+        }
+        self.wait_for_layout(start + budget, budget);
 
-        // 4. compose
+        // 4. compose, and upload what changed
         let drawing = Instant::now();
         gfx.tend_pages();
-        let mut upload = Duration::ZERO;
-        let uploads_before = self.stats.atlas_uploads;
-        if let Some(w) = self.window.as_mut() {
-            let stats = &mut self.stats;
-            w.take_glyphs(&self.layout_worker, |bitmap| {
-                gfx.upload_glyphs(bitmap);
-                stats.atlas_uploads += 1;
-            });
-            let composing = Instant::now();
-            if stats.atlas_uploads > uploads_before {
-                upload += composing - drawing;
-            }
-            let (scratch, ranges) = (&mut self.scratch, &mut gfx.ranges);
-            let (scene, worker) = (scene.as_deref(), &self.layout_worker);
-            let composed = w.compose(scene, settled, scale, start, scratch, ranges, worker, &mut self.stats);
-            if composed {
-                let uploading = Instant::now();
-                self.stats.compose.add((uploading - composing).as_micros() as u64);
-                gfx.upload(self.scratch.uploads(), w.painted.slots());
-                upload += uploading.elapsed();
-            }
-        }
-        if !upload.is_zero() {
-            self.stats.upload.add(upload.as_micros() as u64);
+        self.compose(gfx, start);
+
+        // 5. renderd -> client state
+        for w in &mut self.windows {
+            w.publish(self.router.pointer_in(w.session));
         }
 
-        // 5. renderd -> client state; the window is at the surface's origin
+        // 6. renderd-local overlay: proves the daemon keeps animating independent of the apps
         let (lw, lh) = size;
-        if let Some(w) = self.window.as_mut() {
-            w.publish(size, self.pointer, self.buttons, self.total_frames, self.dropped_frames);
-        }
-
-        // 6. renderd-local overlay: proves the daemon keeps animating independent of the app
-        let link_color = match &self.window {
-            None => RED,
-            Some(w) => match w.last_update {
-                Some(t) if t.elapsed() < Duration::from_secs(3) => GREEN,
-                _ => YELLOW,
-            },
+        let fresh = |w: &Window| w.last_update.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+        let link_color = match &self.windows[..] {
+            [] => RED,
+            windows if windows.iter().any(|w| fresh(w)) => GREEN,
+            _ => YELLOW,
         };
         let t = self.start.elapsed().as_secs_f32();
         let bar_w = 80.0f32;
@@ -243,7 +253,8 @@ impl App {
         ];
 
         // 7. draw
-        let (content, area) = self.window.as_ref().map_or((&[][..], 0.0), |w| w.painted.draws());
+        let area: f32 = self.windows.iter().map(|w| w.painted.draws().1).sum();
+        let content = self.windows.iter().filter_map(|w| Some((w.painted.table()?, w.painted.draws().0)));
         let cost = gfx.draw(surface, content, area, &overlay, size);
         self.deadline.observe_draw(drawing.elapsed());
         self.total_frames += 1;
@@ -265,6 +276,47 @@ impl App {
         });
     }
 
+    /// Compose each window and upload what that changed.
+    fn compose(&mut self, gfx: &mut Gfx, now: Instant) {
+        let stats = &mut self.stats;
+        let (mut compose, mut upload) = (Duration::ZERO, Duration::ZERO);
+        let (mut any_composed, mut any_uploaded) = (false, false);
+        for w in &mut self.windows {
+            let began = Instant::now();
+            let uploads_before = stats.atlas_uploads;
+            w.take_glyphs(&self.layout_worker, |bitmap| {
+                gfx.upload_glyphs(bitmap);
+                stats.atlas_uploads += 1;
+            });
+            let composing = Instant::now();
+            if stats.atlas_uploads > uploads_before {
+                upload += composing - began;
+                any_uploaded = true;
+            }
+            let composed = w.compose(now, &mut self.scratch, &mut gfx.ranges, &self.layout_worker, stats);
+            let uploading = Instant::now();
+            let moved = w.take_moved();
+            let table = w.painted.table();
+            if composed {
+                compose += uploading - composing;
+                gfx.upload(self.scratch.uploads(), table);
+            } else if let Some(table) = table.filter(|_| moved) {
+                gfx.move_window(table);
+            } else {
+                continue;
+            }
+            any_composed |= composed;
+            any_uploaded = true;
+            upload += uploading.elapsed();
+        }
+        if any_composed {
+            stats.compose.add(compose.as_micros() as u64);
+        }
+        if any_uploaded {
+            stats.upload.add(upload.as_micros() as u64);
+        }
+    }
+
     fn update_refresh_rate(&mut self) {
         if let Some(gfx) = &self.gfx {
             let monitor = gfx.window.current_monitor();
@@ -280,15 +332,10 @@ impl App {
         let st = &self.stats;
         let n = st.frames.max(1) as u64;
         let fps = st.frames as f64 / elapsed.as_secs_f64();
-        if let Some(w) = &self.window {
-            w.shm.header().fps_milli.store((fps * 1000.0).round() as u32, Ordering::Relaxed);
-        }
-        let (sid, seq, pid) = match &self.window {
-            Some(w) => (w.session as i64, w.seq, w.pid),
-            None => (-1, 0, 0),
-        };
+        let clients: Vec<String> =
+            self.windows.iter().map(|w| format!("{}:pid={},seq={}", w.session, w.pid, w.seq)).collect();
         info!(
-            "stats: fps={:.1} frame_ms avg={:.2} max={:.2} slow={} | cpu_us work avg={} max={} | acquire_max={}us present_max={}us | client session={} pid={} seq={} updates={}",
+            "stats: fps={:.1} frame_ms avg={:.2} max={:.2} slow={} | cpu_us work avg={} max={} | acquire_max={}us present_max={}us | updates={} clients=[{}]",
             fps,
             st.interval_sum_us as f64 / n as f64 / 1000.0,
             st.interval_max_us as f64 / 1000.0,
@@ -297,10 +344,8 @@ impl App {
             st.work_max_us,
             st.acquire_max_us,
             st.present_max_us,
-            sid,
-            pid,
-            seq,
             st.updates,
+            clients.join(" "),
         );
         info!(
             "render: compose_us {} | upload_us {} | gpu_us {} | upload_kb total={:.1} max={:.1} atlas={} | draws={} instances={} area={:.2}",
@@ -388,11 +433,9 @@ impl ApplicationHandler for App {
                 if let Some(g) = self.gfx.as_mut() {
                     g.resize(s.width, s.height);
                 }
-                self.resized();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 info!("scale factor changed to {scale_factor}");
-                self.resized(); // reshape at the new physical size
             }
             WindowEvent::Occluded(o) => info!("occluded: {o}"),
             WindowEvent::Focused(f) => {
@@ -404,28 +447,12 @@ impl ApplicationHandler for App {
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(g) = &self.gfx {
                     let sf = g.window.scale_factor();
-                    self.pointer = ((position.x / sf) as f32, (position.y / sf) as f32);
-                    self.inside = true;
-                    self.input(Input::Move(self.pointer.0, self.pointer.1));
+                    self.input(Input::Move((position.x / sf) as f32, (position.y / sf) as f32));
                 }
             }
-            WindowEvent::CursorLeft { .. } => {
-                self.inside = false;
-                self.input(Input::Leave);
-            }
+            WindowEvent::CursorLeft { .. } => self.input(Input::Leave),
             WindowEvent::MouseInput { state, button, .. } => {
-                let bit = match button {
-                    MouseButton::Left => 1,
-                    MouseButton::Right => 2,
-                    MouseButton::Middle => 4,
-                    _ => 0,
-                };
                 let down = state == ElementState::Pressed;
-                if down {
-                    self.buttons |= bit;
-                } else {
-                    self.buttons &= !bit;
-                }
                 let index = match button {
                     MouseButton::Left => Some(0),
                     MouseButton::Right => Some(1),
@@ -435,7 +462,7 @@ impl ApplicationHandler for App {
                 if let Some(button) = index {
                     self.input(Input::Button { button, down });
                 }
-                debug!("mouse {button:?} {state:?} -> buttons={:#05b}", self.buttons);
+                debug!("mouse {button:?} {state:?}");
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let key = match &event.logical_key {

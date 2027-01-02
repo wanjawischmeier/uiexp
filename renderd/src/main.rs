@@ -1,4 +1,5 @@
 mod app;
+mod desk;
 mod frame;
 mod gfx;
 mod input;

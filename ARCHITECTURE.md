@@ -19,11 +19,11 @@ describes the code as it is.
 
 A UNIX socket does the handshake and, by closing, says that the other side is gone. renderd
 creates one sealed memfd per client and passes its fd over the socket. `SO_PEERCRED`
-restricts clients to renderd's user. There is one client at a time; the newest wins.
+restricts clients to renderd's user. Each client has one window.
 
 | In the mapping | Direction | Semantics |
 |---|---|---|
-| header | renderd → app | window size, pointer, frame counters: plain atomics |
+| header | renderd → app | window size, pointer: plain atomics, written when they change |
 | commit ring | app → renderd | 64 KB byte stream, never lost; full means the app waits |
 | event ring | renderd → app | behaviour ends and drops, never lost (slot reserved up front) |
 | slot | renderd → app | `Intent`: container sizes and the running drag, latest wins |
@@ -73,24 +73,27 @@ logical px.
 
 ## A frame
 
-1. Acquire the surface, then take the newest scene and the finished layout results.
-2. Handle queued input against the last composed frame, and run active behaviours.
-3. Solve the scaffold if boxes changed; post jobs for regions whose inputs changed.
-4. Wait for visible regions until the deadline (refresh period - recent CPU and GPU cost - a
+1. Acquire the surface, then take the newest scenes and the finished layout results.
+2. In each window, handle queued input against the last composed frame, and run active
+   behaviours. Solve the scaffold if boxes changed; post jobs for regions whose inputs changed.
+3. Wait for visible regions of all windows until the deadline (refresh period - recent CPU and GPU cost - a
    quarter period).
-5. Compose, upload what changed, draw, present.
-6. Publish window state and the intent.
+4. Compose the windows that changed, upload what that changed, publish window state and intents.
+5. Draw all windows, present.
 
 ## Rendering
 
 Everything is a 32-byte **instance**, a rounded rect or a glyph, drawn by one pipeline strictly
-in paint order. An instance refers to an entry of the **position table**, which holds an offset
-and a clip.
+in paint order. An instance refers to an entry of its window's **position table**, which holds
+an offset and a clip. The first entry is the window's own and applies to all others, so
+everything else is relative to the window.
 
 - The content of each region is a range of instances in region-local coordinates, in one of a
   few fixed-size GPU **pages**. It is written again only when its layout, paint, edits or set
   of lifted nodes change. Hidden nodes keep their place with zero size.
 - The boxes the scaffold places, skeletons and barriers share one range of the window.
+- The position table is a range in the pages too. It is bound with its offset for each window,
+  so it can move and grow without any instance being written again.
 - A dragged or easing node has its own table entry, so moving it changes only that. A raised
   one is left out of its region's draw and drawn last.
 - A window draws at most `MAX_AREA` times its own area. Raised nodes come first in that count,
@@ -152,12 +155,20 @@ app → renderd   commit { answer, place..., ack }
 
 A container with `ease` lets its children glide to new positions, visually only.
 
+## Windows
+
+They are tiled over the surface in the order their clients came (`desk.rs`), with edges on
+physical pixels. The pointer belongs to the window under it, and while a button is held, to the
+one where it was pressed. Keys go to the window that was clicked last. Until there is one, the
+first window has them, and if the one that has them closes, the newest.
+
 ## Where to look in renderd
 
 | Path | Contents |
 |---|---|
 | `app.rs` | winit wiring and the frame |
 | `window.rs` | per-client state |
+| `desk.rs` | tiles, and which window gets the input |
 | `scene/` | store, apply, ingest, edits, order previews, instances |
 | `layout/` | scaffold solve; Taffy |
 | `worker/` | the pool and its mailbox |
@@ -171,7 +182,7 @@ A container with `ease` lets its children glide to new positions, visually only.
 Caps are in `proto/src/caps.rs` and are rough guesses. Among them: 2048 nodes, 64 regions,
 8 app-placed containers, 256 texts of 120 bytes, 64 behaviours, 8 unacked instances.
 
-Known gaps: one client and one window; hit-testing uses layout slots, so a held or easing
+Known gaps: windows can't be moved or overlap; hit-testing uses layout slots, so a held or easing
 node is not hit where it is drawn; a held card keeps its window position if the window is
 resized meanwhile.
 

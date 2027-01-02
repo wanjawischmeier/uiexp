@@ -1,7 +1,7 @@
 //! For tests: shows scenes as a window does, with plain memory for a GPU.
 
 use super::{compose, Painted, RegionCache, Scratch, View};
-use crate::gfx::{Entry, Instance, Ranges, MAX_ENTRIES, MAX_SLOTS};
+use crate::gfx::{Entry, Instance, Ranges};
 use crate::layout::Clip;
 use crate::scene::{Edits, SceneVersion};
 
@@ -12,7 +12,7 @@ pub struct Stage {
     pub ranges: Ranges,
     scratch: Scratch,
     page: Vec<Instance>,
-    table: Vec<Entry>,
+    table: Vec<Entry>, // of the window; where it is in the page does not matter here
 }
 
 /// An instance as the GPU draws it.
@@ -36,7 +36,7 @@ impl Stage {
             ranges,
             scratch: Scratch::new(),
             page: vec![Instance::EMPTY; 4096],
-            table: vec![Entry::FIXED; MAX_ENTRIES],
+            table: Vec::new(),
         }
     }
 
@@ -53,14 +53,18 @@ impl Stage {
             let start = write.start as usize;
             self.page[start..start + write.instances.len()].copy_from_slice(&uploads.instances[write.instances.clone()]);
         }
-        self.table[..self.painted.slots().len()].copy_from_slice(self.painted.slots());
-        self.table[MAX_SLOTS..MAX_SLOTS + uploads.boxes.len()].copy_from_slice(&uploads.boxes);
+        let table = self.painted.table().unwrap();
+        self.table.clear();
+        self.table.extend_from_slice(table.slots);
+        self.table.resize(table.boxes_at as usize, Entry::FIXED);
+        self.table.extend_from_slice(&uploads.boxes);
     }
 
     /// Instances written by the last `show`, apart from scaffold boxes.
     pub fn written_to_regions(&self) -> usize {
         let uploads = self.scratch.uploads();
-        let of_boxes = |i: &Instance| i.entry() >= MAX_SLOTS;
+        let boxes_at = self.painted.table().unwrap().boxes_at as usize;
+        let of_boxes = |i: &Instance| i.entry() >= boxes_at;
         let writes = uploads.writes.iter().map(|w| &uploads.instances[w.instances.clone()]);
         writes.filter(|w| !w.iter().any(of_boxes)).map(|w| w.len()).sum()
     }

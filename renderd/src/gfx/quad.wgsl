@@ -6,14 +6,15 @@ struct Globals {
     texel: vec2<f32>, // size of an atlas texel, in uv
 }
 struct Entry {
-    clip: vec4<f32>,   // min x, min y, max x, max y, on the surface
+    clip: vec4<f32>,   // min x, min y, max x, max y
     offset: vec2<f32>, // added to the instance's position
     pad: vec2<f32>,
 }
 @group(0) @binding(0) var<uniform> g: Globals;
-@group(0) @binding(1) var<storage, read> entries: array<Entry>;
-@group(0) @binding(2) var atlas: texture_2d_array<f32>;
-@group(0) @binding(3) var samp: sampler;
+@group(0) @binding(1) var atlas: texture_2d_array<f32>;
+@group(0) @binding(2) var samp: sampler;
+// Of one window. The first is where the window is on the surface, the others are relative to it.
+@group(1) @binding(0) var<storage, read> entries: array<Entry>;
 
 const ENTRY_MASK: u32 = 0xfffffu;
 const LAYER_SHIFT: u32 = 20u;
@@ -49,10 +50,13 @@ fn vs(v: VsIn) -> VsOut {
         vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
         vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
     );
+    let window = entries[0];
     let entry = entries[v.refs & ENTRY_MASK];
-    let origin = v.rect.xy + entry.offset;
+    let origin = v.rect.xy + entry.offset + window.offset;
+    let low = max(entry.clip.xy + window.offset, window.clip.xy);
+    let high = max(min(entry.clip.zw + window.offset, window.clip.zw), low);
     // clipping shrinks the quad; `local` still refers to the whole one
-    let p = clamp(origin + corners[v.vi] * v.rect.zw, entry.clip.xy, entry.clip.zw);
+    let p = clamp(origin + corners[v.vi] * v.rect.zw, low, high);
     var o: VsOut;
     o.pos = vec4<f32>(p.x / g.res.x * 2.0 - 1.0, 1.0 - p.y / g.res.y * 2.0, 0.0, 1.0);
     o.local = p - origin;

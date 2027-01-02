@@ -6,14 +6,14 @@
 use crate::frame::{self, Stats};
 use crate::input::{self, Input};
 use crate::gfx::Ranges;
-use crate::layout::{Placed, Scaffold};
+use crate::layout::{LRect, Placed, Scaffold};
 use crate::scene::{NewestDrag, SceneInbox, SceneVersion};
 use crate::text::{Bitmap, PagePool, Upload, WindowText};
 use crate::worker::{Job, LayoutWorker, RegionResult, Retired};
 use log::debug;
 use proto::{caps::MAX_PLACED, scene::LAYOUT_PLACED, ContainerBox, IntentWriter, Shm};
 use std::{
-    sync::{atomic::Ordering, mpsc::Receiver, Arc, Mutex},
+    sync::{mpsc::Receiver, Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -23,6 +23,9 @@ pub struct Window {
     pub shm: Arc<Shm>,
     pub seq: u64, // newest scene seen by the render thread
     pub last_update: Option<Instant>,
+    rect: LRect, // on the surface
+    scale: f32,  // 0 until the window has a place
+    moved: bool, // the surface does not show the new place yet
     newest_drag: NewestDrag,
     inbox: SceneInbox,
     placed: Vec<Placed>,       // boxes of the current scene version
@@ -36,12 +39,15 @@ pub struct Window {
     needs_solve: bool,  // the scene or the window changed
     needs_submit: bool, // regions need a job
     needs_compose: bool,
+    scene: Option<Arc<SceneVersion>>, // what this frame shows
+    settled: bool,                    // whether input has, as of this frame
     view: Option<(u64, u64, Arc<SceneVersion>)>, // with instances: of this scene seq and instance revision
     inputs: Vec<Input>, // since the last frame
     runtime: input::Runtime,
     dragging: bool,
     containers: Vec<ContainerBox>, // app-placed ones, of the last scaffold solve
     intents: IntentWriter,
+    mouse: (f32, f32, u32), // as the app knows it
 }
 
 impl Window {
@@ -60,6 +66,9 @@ impl Window {
             shm,
             seq: 0,
             last_update: None,
+            rect: LRect::default(),
+            scale: 0.0,
+            moved: false,
             newest_drag,
             inbox,
             placed: Vec::new(),
@@ -73,29 +82,51 @@ impl Window {
             needs_solve: false,
             needs_submit: false,
             needs_compose: false,
+            scene: None,
+            settled: true,
             view: None,
             inputs: Vec::new(),
             runtime: input::Runtime::default(),
             dragging: false,
             containers: Vec::with_capacity(MAX_PLACED),
             intents: IntentWriter::default(),
+            mouse: (0.0, 0.0, 0),
         }
     }
 
-    /// Where the pointer is when the window appears.
-    pub fn place_pointer(&mut self, pointer: (f32, f32), inside: bool) {
-        self.runtime.place(pointer, inside);
+    /// Whether this point of the surface is in the window.
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        let r = self.rect;
+        x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
     }
 
-    /// Queue an event for the next frame.
+    /// Queue an event for the next frame. Its position is on the surface.
     pub fn input(&mut self, event: Input) {
+        let event = match event {
+            Input::Move(x, y) => Input::Move(x - self.rect.x, y - self.rect.y),
+            other => other,
+        };
         input::queue(&mut self.inputs, event);
     }
 
-    /// The size or the scale of the window changed.
-    pub fn resized(&mut self) {
-        self.needs_solve = true;
-        self.quiet.input();
+    /// Put the window here on the surface. The edges have to be on physical pixels.
+    pub fn arrange(&mut self, rect: LRect, scale: f32) {
+        let resized = (self.rect.w, self.rect.h, self.scale) != (rect.w, rect.h, scale);
+        if resized {
+            if self.scale != 0.0 {
+                self.quiet.input(); // it was there already
+            }
+            self.needs_solve = true;
+            self.shm.set_window(rect.w as u32, rect.h as u32);
+        }
+        self.moved |= resized || rect != self.rect;
+        (self.rect, self.scale) = (rect, scale);
+        self.painted.place((rect.x, rect.y), (rect.w, rect.h));
+    }
+
+    /// Whether the window has another place than in the last frame.
+    pub fn take_moved(&mut self) -> bool {
+        std::mem::take(&mut self.moved)
     }
 
     /// Take over the newest retained scene, published by ingest.
@@ -110,18 +141,10 @@ impl Window {
         }
     }
 
-    pub fn take_result(
-        &mut self,
-        result: RegionResult,
-        worker: &LayoutWorker,
-        stats: &mut Stats,
-    ) {
-        let RegionResult { session, layout, latency } = result;
-        if session != self.session {
-            return worker.retire_layout(layout);
-        }
-        stats.job(latency);
-        self.cache.accept(layout, |old| worker.retire_layout(old));
+    /// A result of this window.
+    pub fn take_result(&mut self, result: RegionResult, worker: &LayoutWorker, stats: &mut Stats) {
+        stats.job(result.latency);
+        self.cache.accept(result.layout, |old| worker.retire_layout(old));
         self.needs_submit = true; // a cleared atlas drops content
         self.needs_compose = true;
     }
@@ -140,34 +163,23 @@ impl Window {
         }
     }
 
-    /// Run behaviours, solve the scaffold, post jobs and wait for them until `start + budget`.
-    /// Returns the scene to compose, with whether input has settled. `solver` is scratch.
-    #[allow(clippy::too_many_arguments)]
-    pub fn layout(
-        &mut self,
-        size: (f32, f32),
-        scale: f32,
-        start: Instant,
-        budget: Duration,
-        solver: &mut Scaffold,
-        worker: &LayoutWorker,
-        stats: &mut Stats,
-    ) -> (Option<Arc<SceneVersion>>, bool) {
+    /// Run behaviours, solve the scaffold and post jobs. `solver` is scratch.
+    pub fn update(&mut self, start: Instant, budget: Duration, solver: &mut Scaffold, worker: &LayoutWorker) {
         let app_scene = self.inbox.current_arc();
         let scene = app_scene.as_ref().map(|s| self.with_instances(s));
         self.run_behaviors(scene.as_deref(), start);
         // behaviours may have added or dropped instances
         let scene = app_scene.as_ref().map(|s| self.with_instances(s));
-        let settled = self.quiet.settled();
-        if settled && self.cache.holding() {
+        self.settled = self.quiet.settled();
+        if self.settled && self.cache.holding() {
             self.needs_compose = true;
         }
         if let Some(scene) = &scene {
             if self.needs_solve {
-                solver.solve(scene, size, scale, &self.runtime.edits);
+                solver.solve(scene, (self.rect.w, self.rect.h), self.scale, &self.runtime.edits);
                 self.placed.clear();
                 self.placed.extend_from_slice(solver.placed());
-                self.cache.update(scene, &self.placed, scale, |old| worker.retire_layout(old));
+                self.cache.update(scene, &self.placed, self.scale, |old| worker.retire_layout(old));
                 self.containers.clear();
                 self.containers.extend(
                     self.placed
@@ -179,31 +191,20 @@ impl Window {
                 self.needs_submit = true;
                 self.needs_compose = true;
             }
-            self.post_jobs(scene, budget, worker);
-            // block while visible regions have jobs under way, but never past the deadline
-            let until = start + budget;
-            while self.cache.pending(settled) {
-                let left = until.saturating_duration_since(Instant::now());
-                let result = if left.is_zero() { None } else { worker.result_within(left) };
-                let Some(result) = result else {
-                    stats.missed_deadlines += 1;
-                    break;
-                };
-                self.take_result(result, worker, stats);
-                self.post_jobs(scene, budget, worker);
-            }
         }
-        (scene, settled)
+        self.scene = scene;
+        self.post_jobs(budget, worker);
     }
 
-    /// The boxes of this scene version, with the best content there is. True if anything was
-    /// composed: what `scratch` then has must be uploaded.
-    #[allow(clippy::too_many_arguments)]
+    /// Whether a visible region waits for a job that is under way.
+    pub fn pending(&self) -> bool {
+        self.scene.is_some() && self.cache.pending(self.settled)
+    }
+
+    /// The boxes of the scene, with the best content there is. True if anything was composed:
+    /// what `scratch` then has must be uploaded.
     pub fn compose(
         &mut self,
-        scene: Option<&SceneVersion>,
-        settled: bool,
-        scale: f32,
         now: Instant,
         scratch: &mut frame::Scratch,
         ranges: &mut Ranges,
@@ -212,13 +213,13 @@ impl Window {
     ) -> bool {
         self.painted.set_time(now);
         self.needs_compose |= self.painted.moving();
-        let composed = match scene {
+        let composed = match &self.scene {
             Some(scene) if self.needs_compose => {
-                if settled {
+                if self.settled {
                     self.cache.release(|old| worker.retire_layout(old));
                 }
                 let (placed, edits, painted) = (&self.placed[..], &self.runtime.edits, &mut self.painted);
-                frame::compose(scene, placed, &mut self.cache, edits, scale, settled, scratch, ranges, painted);
+                frame::compose(scene, placed, &mut self.cache, edits, self.scale, self.settled, scratch, ranges, painted);
                 self.shown.update(scene, placed, &self.cache, painted, edits, |old| worker.retire_layout(old));
                 self.needs_compose = false;
                 true
@@ -231,13 +232,18 @@ impl Window {
         composed
     }
 
-    /// renderd -> client state. `pointer` is relative to the window.
-    pub fn publish(&mut self, size: (f32, f32), pointer: (f32, f32), buttons: u32, frames: u64, dropped: u64) {
+    /// Tell the app what has changed for it. `pointer` is where that is on the surface, with the
+    /// held buttons, if this window has it. Otherwise it is where it left, without any.
+    pub fn publish(&mut self, pointer: Option<((f32, f32), u32)>) {
         self.intents.publish(&self.shm, &self.containers, self.runtime.drag());
-        self.shm.set_window(size.0 as u32, size.1 as u32);
-        self.shm.set_mouse(pointer.0, pointer.1, buttons);
-        self.shm.header().frames_presented.store(frames, Ordering::Relaxed);
-        self.shm.header().dropped_frames.store(dropped.min(u32::MAX as u64) as u32, Ordering::Relaxed);
+        let mouse = match pointer {
+            Some(((x, y), buttons)) => (x - self.rect.x, y - self.rect.y, buttons),
+            None => (self.mouse.0, self.mouse.1, 0),
+        };
+        if mouse != self.mouse {
+            self.mouse = mouse;
+            self.shm.set_mouse(mouse.0, mouse.1, mouse.2);
+        }
     }
 
     /// Cancel the pending jobs, give back GPU memory and free the region contents on a worker.
@@ -293,11 +299,9 @@ impl Window {
         self.needs_compose |= any;
     }
 
-    /// A busy mailbox is retried next time.
-    fn post_jobs(&mut self, scene: &Arc<SceneVersion>, budget: Duration, worker: &LayoutWorker) {
-        if !self.needs_submit {
-            return;
-        }
+    /// Post what the last results or changes ask for. A busy mailbox is retried next time.
+    pub fn post_jobs(&mut self, budget: Duration, worker: &LayoutWorker) {
+        let Some(scene) = self.scene.as_ref().filter(|_| self.needs_submit) else { return };
         if let Some(mut post) = worker.post() {
             let (session, text) = (self.session, &self.text);
             let reorders = self.runtime.edits.reorders();

@@ -395,3 +395,7 @@ These replace the earlier op list, output table and state variables.
 - **One IPC thread** accepts clients, watches their sockets and applies their commits, each client one commit per turn. A bad commit, or a panic on one, only costs the client that sent it.
 - **The socket is the doorbell,** not an `eventfd`. There is one anyway, and its blocking mode is renderd's own; that of an `eventfd` is shared with the app, which could make renderd block on it. The app only rings if renderd has announced that it stops looking, so a busy ring needs no system calls.
 - **Old scenes are freed by the IPC thread.** It keeps a reference to each until it has the only one, and looks every 100 ms while any are left. Nothing wakes it for that.
+- **Each window has its own position table,** a range in the instance pages, as an entry is as large as an instance. Instances hold indices relative to it. So there is no table with a fixed size, and no window has to fit its block: growing it only writes the table and the scaffold's boxes again.
+- **Entry 0 is the window's place and clip,** and the shader adds it to every other entry. Moving a window writes one entry, and composing, hit-testing and behaviours only know window coordinates. Raised nodes leave their containers, but not the window.
+- **A held button keeps the pointer in its window,** or a drag that leaves the window would never hear of its release. Losing the surface's focus ends that.
+- **Frame counters are gone from the header:** no app read them, and they were written in every frame.

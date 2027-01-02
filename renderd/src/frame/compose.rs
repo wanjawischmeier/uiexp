@@ -3,14 +3,14 @@
 //!
 //! The content of each region has its own range of instances, relative to the region's corner.
 //! It is written again only if something it is made from changes; moving, easing and dragging
-//! only change the position table. The boxes the scaffold places, with skeletons and barriers,
-//! share one range of the window.
+//! only change the position table, and moving the window only its first entry. The boxes the
+//! scaffold places, with skeletons and barriers, share one range of the window.
 //!
 //! What a window may draw is limited by area, so that overlapping boxes cannot keep the GPU
 //! busy for longer than a frame.
 
 use super::{ladder::Rung, RegionCache};
-use crate::gfx::{drawn_area, rgba8, Draw, Entry, Instance, Range, Ranges, Rect, Uploads, Write, MAX_RECTS, MAX_SLOTS, NO_CLIP};
+use crate::gfx::{drawn_area, rgba8, Draw, Entry, Instance, Range, Ranges, Rect, Table, Uploads, Write, MAX_RECTS, MAX_SLOTS, NO_CLIP};
 use crate::layout::{intersect, Clip, Placed, Scaffold};
 use crate::scene::{channels, Change, Edits, Handle, SceneVersion};
 use crate::worker::RegionLayout;
@@ -36,6 +36,9 @@ const EASE_SECONDS: f32 = 0.05;
 const BOXES: u32 = u32::MAX;
 
 const NO_CONTAINER: u32 = u32::MAX;
+
+/// Room in the position table of every window. More is added by doubling.
+const MIN_SLOTS: usize = 16;
 
 fn hash(value: impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -241,11 +244,16 @@ struct Region {
     pass: u64,
 }
 
-/// The first part of the position table.
-#[derive(Default)]
+/// The first part of the position table. The first entry is the window's own.
 struct Slots {
     entries: Vec<Entry>,
     free: Vec<u32>,
+}
+
+impl Default for Slots {
+    fn default() -> Slots {
+        Slots { entries: vec![Entry::FIXED], free: Vec::new() }
+    }
 }
 
 impl Slots {
@@ -266,6 +274,8 @@ impl Slots {
 pub struct Painted {
     regions: HashMap<Handle, Region>, // hidden ones too
     slots: Slots,
+    table: Option<Range>, // the position table: room for the slots, then the entries of the boxes
+    boxes_at: u32,        // how much room that is; it only grows
     lifted: HashMap<(Handle, Handle), (u32, u64)>, // region and node in it -> slot, pass
     boxes: Option<Range>,
     boxes_written: u64, // hash
@@ -286,9 +296,15 @@ impl Painted {
         (&self.draws, self.area)
     }
 
-    /// The first part of the position table.
-    pub fn slots(&self) -> &[Entry] {
-        &self.slots.entries
+    /// None if nothing has been composed, or if there was no room.
+    pub fn table(&self) -> Option<Table<'_>> {
+        let range = self.table.as_ref()?;
+        Some(Table { page: range.page, start: range.start, slots: &self.slots.entries, boxes_at: self.boxes_at })
+    }
+
+    /// Put the window here on the surface. Its corner has to be on physical pixels.
+    pub fn place(&mut self, (x, y): (f32, f32), (w, h): (f32, f32)) {
+        self.slots.entries[0] = Entry::new([x, y], [x, y, x + w, y + h]);
     }
 
     /// The time the next `compose` is for. Without one, nothing moves on.
@@ -312,6 +328,7 @@ impl Painted {
             ranges.free(region.range);
         }
         ranges.free(self.boxes.take());
+        ranges.free(self.table.take());
         self.draws.clear();
     }
 
@@ -344,8 +361,8 @@ impl Painted {
             *pass = self.pass;
             return Some(*slot);
         }
-        // the rest is for regions
-        if self.lifted.len() >= MAX_SLOTS - MAX_REGIONS {
+        // the rest is for the window and its regions
+        if self.lifted.len() >= MAX_SLOTS - 1 - MAX_REGIONS {
             return None;
         }
         let slot = self.slots.take()?;
@@ -603,8 +620,8 @@ impl Composer<'_> {
         if entries.last() != Some(&entry) {
             entries.push(entry); // neighbours mostly share one
         }
-        let id = MAX_SLOTS + entries.len() - 1;
-        self.work.boxes.push(Instance::rect(rect, id));
+        // counted from the first box; `finish` knows where that is
+        self.work.boxes.push(Instance::rect(rect, entries.len() - 1));
         let area = covered(&[rect.x, rect.y, rect.w, rect.h], &entry, self.surface);
         self.work.draw(lift.raised, Draw { page: BOXES, start: index, end: index + 1 }, area);
     }
@@ -764,8 +781,14 @@ impl Composer<'_> {
             last == pass
         });
 
-        let fits = ranges.fit(&mut out.boxes, work.boxes.len());
-        out.starved |= !fits;
+        let slots = out.slots.entries.len();
+        if slots > out.boxes_at as usize {
+            out.boxes_at = slots.next_power_of_two().clamp(MIN_SLOTS, MAX_SLOTS) as u32;
+        }
+        let boxes_at = out.boxes_at as usize;
+        work.boxes.iter_mut().for_each(|b| b.shift_entry(boxes_at));
+        out.starved |= !ranges.fit(&mut out.table, boxes_at + work.uploads.boxes.len());
+        out.starved |= !ranges.fit(&mut out.boxes, work.boxes.len());
         if let Some(range) = &out.boxes {
             let bytes: &[u8] = bytemuck::cast_slice(&work.boxes);
             let written = hash((range.page, range.start, bytes));
@@ -788,6 +811,9 @@ impl Composer<'_> {
             warn!("a window draws more than {MAX_AREA} times its area; the rest is left out");
         }
         out.draws.clear();
+        if out.table.is_none() {
+            return;
+        }
         for piece in normal.iter().chain(raised) {
             let mut draw = piece.draw;
             if draw.page == BOXES {
@@ -883,7 +909,7 @@ impl Work {
     }
 }
 
-const _: () = assert!(MAX_SLOTS >= MAX_NODES + MAX_REGIONS);
+const _: () = assert!(MAX_SLOTS >= 1 + MAX_NODES + MAX_REGIONS);
 
 #[cfg(test)]
 mod tests {
@@ -1130,6 +1156,26 @@ mod tests {
 
         stage.show(&scene, (300.0, 50.0), &Edits::default());
         assert_eq!((stage.written(), stage.drawn()[2].at), (6, (10.0, 0.0)));
+    }
+
+    #[test]
+    fn more_slots_move_the_boxes_but_rewrite_no_region() {
+        let regions = (2..42).map(|id| fixed(id, 1, 5.0));
+        let few = scene_of(&[row_root(), fixed(50, 1, 5.0), node(51, 50)]);
+        let inside = content(&few, &[(50, 2), (51, 2)], 5.0);
+        let mut stage = composed(&few, 300.0, vec![inside]);
+        let before = stage.drawn();
+
+        let patches = regions.map(|node| Patch::Insert { node, before: None, text: None }).collect();
+        let many = few.apply(&Commit { seq: 2, ack_seq: 0, patches }).unwrap();
+        let table = |stage: &Stage| stage.painted.table().map(|t| (t.start, t.boxes_at)).unwrap();
+        let first = table(&stage);
+        stage.show(&many, (300.0, 50.0), &Edits::default());
+        assert!(first.1 == 16 && table(&stage).1 == 64 && table(&stage).0 != first.0);
+        assert_eq!(stage.written_to_regions(), 0);
+        let drawn = stage.drawn();
+        assert_eq!(drawn.len(), before.len() + 40);
+        assert_eq!(drawn[..3], before[..]); // root, region and what is in it
     }
 
     #[test]

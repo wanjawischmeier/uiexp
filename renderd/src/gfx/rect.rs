@@ -42,7 +42,7 @@ impl Rect {
     }
 }
 
-/// How much of the rect x, y, w, h is left after clipping to `clip` and to the surface.
+/// How much of the rect x, y, w, h is left after clipping to `clip` and to a surface.
 pub fn drawn_area([x, y, w, h]: [f32; 4], clip: [f32; 4], surface: (f32, f32)) -> f32 {
     let w = (x + w).min(clip[2]).min(surface.0) - x.max(clip[0]).max(0.0);
     let h = (y + h).min(clip[3]).min(surface.1) - y.max(clip[1]).max(0.0);

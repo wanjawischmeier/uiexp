@@ -1,18 +1,25 @@
 //! Instance memory: fixed-size GPU buffers, of which every region takes a range. No buffer
 //! ever grows. New ones are made on a thread of their own, ahead of need.
+//!
+//! The position table of each window is a range as well, as its entries have the size of an
+//! instance.
 
-use super::{instance::MAX_QUADS, INSTANCE_BYTES};
+use super::{instance::{MAX_ENTRIES, MAX_QUADS}, ENTRY_BYTES, INSTANCE_BYTES};
 use std::{
+    num::NonZeroU64,
     sync::mpsc::{channel, Receiver, Sender},
     thread,
 };
 
-/// The content of any region fits. All windows share the pages.
+/// The content of any region fits, and so does any position table. All windows share the pages.
 pub const PAGE_INSTANCES: u32 = 40960;
-const _: () = assert!(MAX_QUADS <= PAGE_INSTANCES as usize);
+const _: () = assert!(MAX_QUADS <= PAGE_INSTANCES as usize && MAX_ENTRIES <= PAGE_INSTANCES as usize);
 
 const MAX_EMPTY: usize = 2; // pages kept although nothing is in them
 const GRAIN: u32 = 16; // ranges are multiples of this, so that small changes fit in place
+// The GPU can only bind a table that starts at a multiple of 256 bytes.
+const _: () = assert!(GRAIN as u64 * INSTANCE_BYTES % 256 == 0 && PAGE_INSTANCES % GRAIN == 0);
+const _: () = assert!(ENTRY_BYTES == INSTANCE_BYTES);
 
 /// Instances `start..end` of a page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,59 +123,72 @@ impl Ranges {
 
 enum Order {
     Make,
-    Free(#[allow(dead_code)] wgpu::Buffer), // only to be dropped
+    Free(#[allow(dead_code)] Page), // only to be dropped
 }
 
-/// The buffers of the pages.
+pub struct Page {
+    pub buffer: wgpu::Buffer,
+    pub tables: wgpu::BindGroup, // takes the offset of a position table in the buffer
+}
+
 pub struct Pages {
-    buffers: Vec<Option<wgpu::Buffer>>, // as in `Ranges`
+    pages: Vec<Option<Page>>, // as in `Ranges`
     orders: Sender<Order>,
-    made: Receiver<wgpu::Buffer>,
+    made: Receiver<Page>,
     waiting: bool, // a page is being made
 }
 
-fn make(device: &wgpu::Device) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
+fn make(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> Page {
+    // as much is bound for every table, so there has to be something behind the last one
+    let bound = MAX_ENTRIES as u64 * ENTRY_BYTES;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("instance-page"),
-        size: PAGE_INSTANCES as u64 * INSTANCE_BYTES,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        size: PAGE_INSTANCES as u64 * INSTANCE_BYTES + bound,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
-    })
+    });
+    let binding = wgpu::BufferBinding { buffer: &buffer, offset: 0, size: NonZeroU64::new(bound) };
+    let tables = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("position-tables"),
+        layout,
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(binding) }],
+    });
+    Page { buffer, tables }
 }
 
 impl Pages {
-    /// Starts with one page, which is added to `ranges`.
-    pub fn new(device: &wgpu::Device, ranges: &mut Ranges) -> Pages {
+    /// Starts with one page, which is added to `ranges`. `layout` is that of `Page::tables`.
+    pub fn new(device: &wgpu::Device, layout: wgpu::BindGroupLayout, ranges: &mut Ranges) -> Pages {
         ranges.add_page();
         let (orders, orders_rx) = channel();
         let (made_tx, made) = channel();
-        let buffers = vec![Some(make(device))];
+        let pages = vec![Some(make(device, &layout))];
         let device = device.clone();
         thread::Builder::new()
             .name("gpu-pages".into())
             .spawn(move || {
                 for order in orders_rx {
                     match order {
-                        Order::Make if made_tx.send(make(&device)).is_err() => break,
+                        Order::Make if made_tx.send(make(&device, &layout)).is_err() => break,
                         Order::Make | Order::Free(_) => {}
                     }
                 }
             })
             .expect("spawn gpu-pages");
-        Pages { buffers, orders, made, waiting: false }
+        Pages { pages, orders, made, waiting: false }
     }
 
-    pub fn buffer(&self, page: u32) -> Option<&wgpu::Buffer> {
-        self.buffers.get(page as usize)?.as_ref()
+    pub fn get(&self, page: u32) -> Option<&Page> {
+        self.pages.get(page as usize)?.as_ref()
     }
 
     /// Once per frame: take over new pages, order one if none is empty, drop surplus ones.
     pub fn tend(&mut self, ranges: &mut Ranges) {
-        while let Ok(buffer) = self.made.try_recv() {
+        while let Ok(page) = self.made.try_recv() {
             self.waiting = false;
-            let page = ranges.add_page();
-            self.buffers.resize(self.buffers.len().max(page + 1), None);
-            self.buffers[page] = Some(buffer);
+            let i = ranges.add_page();
+            self.pages.resize_with(self.pages.len().max(i + 1), || None);
+            self.pages[i] = Some(page);
         }
         let empty = ranges.empty_pages().count();
         if empty == 0 && !self.waiting {
@@ -177,8 +197,8 @@ impl Pages {
         if empty > MAX_EMPTY {
             let Some(last) = ranges.empty_pages().last() else { return };
             ranges.pages[last] = None;
-            if let Some(buffer) = self.buffers[last].take() {
-                let _ = self.orders.send(Order::Free(buffer));
+            if let Some(page) = self.pages[last].take() {
+                let _ = self.orders.send(Order::Free(page));
             }
         }
     }
