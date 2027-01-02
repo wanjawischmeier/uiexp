@@ -6,37 +6,51 @@ use super::fonts::FontEntry;
 use super::*;
 use std::sync::Mutex;
 
-pub const PAGE_SIZE: u32 = 512;
-pub const POOL_PAGES: u32 = 64; // for all windows
-const WINDOW_PAGES: usize = 4;
+pub const PAGE_SIZE: u32 = 256;
+pub const POOL_PAGES: u32 = 256; // for all windows; 16 MB, and as many layers as wgpu promises
+const FIRST_PAGES: usize = POOL_PAGES as usize / 2; // kept for the first pages of windows
+const WINDOW_PAGES: usize = 16;
 const RING: u32 = 1; // empty texels around each bitmap, against bleeding
 const MAX_BITMAP: f32 = (PAGE_SIZE - 2 * RING - 2) as f32; // leaves room for rounding
 
-pub struct PagePool {
-    free: Mutex<Vec<u16>>, // layers
+/// Every window has a first page for as long as it lives, and grows from what is left. As some
+/// pages are kept for first ones, windows that grow don't keep new ones from opening.
+pub struct PagePool(Mutex<Pool>);
+
+struct Pool {
+    free: Vec<u16>, // layers
+    windows: usize, // that have a first page
 }
 
 impl PagePool {
     pub fn new() -> Arc<PagePool> {
-        Arc::new(PagePool { free: Mutex::new((0..POOL_PAGES as u16).rev().collect()) })
+        Arc::new(PagePool(Mutex::new(Pool { free: (0..POOL_PAGES as u16).rev().collect(), windows: 0 })))
     }
 
-    fn take(self: &Arc<PagePool>) -> Option<Page> {
-        let layer = self.free.lock().unwrap().pop()?;
-        Some(Page { layer, packer: Packer::default(), pool: self.clone() })
+    fn take(self: &Arc<PagePool>, first: bool) -> Option<Page> {
+        let mut pool = self.0.lock().unwrap();
+        if !first && pool.free.len() <= FIRST_PAGES.saturating_sub(pool.windows) {
+            return None;
+        }
+        let layer = pool.free.pop()?;
+        pool.windows += usize::from(first);
+        Some(Page { layer, first, packer: Packer::default(), pool: self.clone() })
     }
 }
 
 /// Goes back to the pool when dropped.
 struct Page {
     layer: u16,
+    first: bool, // of its window
     packer: Packer,
     pool: Arc<PagePool>,
 }
 
 impl Drop for Page {
     fn drop(&mut self) {
-        self.pool.free.lock().unwrap().push(self.layer);
+        let mut pool = self.pool.0.lock().unwrap();
+        pool.free.push(self.layer);
+        pool.windows -= usize::from(self.first);
     }
 }
 
@@ -88,8 +102,10 @@ pub(super) struct Atlas {
 }
 
 impl Atlas {
-    pub fn new(pool: Arc<PagePool>) -> Atlas {
-        Atlas { pool, pages: Vec::new(), new: Vec::new() }
+    /// None if there is no page left for another window.
+    pub fn new(pool: Arc<PagePool>) -> Option<Atlas> {
+        let pages = vec![pool.take(true)?];
+        Some(Atlas { pool, pages, new: Vec::new() })
     }
 
     /// Start over in the same pages. None goes back to the pool: older content, which is on
@@ -117,7 +133,7 @@ impl Atlas {
         if self.pages.len() >= WINDOW_PAGES {
             return None;
         }
-        let mut page = self.pool.take()?;
+        let mut page = self.pool.take(false)?;
         let at = page.packer.alloc(w, h).map(|(x, y)| (page.layer, x, y));
         self.pages.push(page);
         at
@@ -199,10 +215,10 @@ mod tests {
     #[test]
     fn a_window_grows_to_its_quota_and_gives_its_pages_back() {
         let pool = PagePool::new();
-        let free = || pool.free.lock().unwrap().len();
+        let free = || pool.0.lock().unwrap().free.len();
         let all = free();
-        let mut atlas = Atlas::new(pool.clone());
-        assert_eq!(free(), all); // none before the first glyph
+        let mut atlas = Atlas::new(pool.clone()).unwrap();
+        assert_eq!(free(), all - 1);
         let half = PAGE_SIZE / 2 + 1; // only one fits on a page
         let layers: Vec<_> = (0..WINDOW_PAGES).map(|_| atlas.alloc(half, half).unwrap().0).collect();
         assert!(layers.windows(2).all(|l| l[0] != l[1]));
@@ -216,12 +232,25 @@ mod tests {
     }
 
     #[test]
+    fn windows_that_grow_leave_first_pages_for_others() {
+        let pool = PagePool::new();
+        let mut greedy: Vec<_> = (0..FIRST_PAGES / 2).map(|_| Atlas::new(pool.clone()).unwrap()).collect();
+        for atlas in &mut greedy {
+            while atlas.alloc(PAGE_SIZE, PAGE_SIZE).is_some() {}
+        }
+        let more: Vec<_> = std::iter::from_fn(|| Atlas::new(pool.clone())).collect();
+        assert_eq!(greedy.len() + more.len(), FIRST_PAGES);
+        drop(greedy);
+        assert!(Atlas::new(pool.clone()).is_some());
+    }
+
+    #[test]
     fn a_failed_alloc_uses_nothing_up() {
         let mut packer = Packer::default();
-        assert_eq!(packer.alloc(400, 300), Some((0, 0)));
-        assert_eq!(packer.alloc(200, 300), None);
-        assert_eq!(packer.alloc(100, 300), Some((400, 0)));
-        assert_eq!(packer.alloc(200, 200), Some((0, 300)));
+        assert_eq!(packer.alloc(200, 150), Some((0, 0)));
+        assert_eq!(packer.alloc(100, 150), None);
+        assert_eq!(packer.alloc(50, 150), Some((200, 0)));
+        assert_eq!(packer.alloc(100, 100), Some((0, 150)));
     }
 
     #[test]

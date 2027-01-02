@@ -242,6 +242,12 @@ fn exists(world: &World, a: &Active) -> bool {
 }
 
 impl Runtime {
+    /// Whether anything may happen in the next frame without an event.
+    pub fn busy(&self) -> bool {
+        // content may move under a resting pointer
+        self.inside || self.press.is_some() || !self.hovers.is_empty() || !self.timeouts.is_empty() || self.edits.passing()
+    }
+
     pub fn dragging(&self) -> bool {
         self.press.as_ref().is_some_and(|p| p.drag.is_some())
     }

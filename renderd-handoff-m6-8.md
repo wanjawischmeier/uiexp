@@ -1,17 +1,17 @@
 # renderd handoff: milestones 6-8
 
-Milestones 5 and 6 are done. This file planned the renderer redesign (M6), and plans multiple
-clients (M7) and window management (M8). Section 3 is kept for reference; `ARCHITECTURE.md` and
-`DECISIONS.md` say how M6 turned out.
+Milestones 5 to 7 are done. This file planned the renderer redesign (M6) and multiple clients
+(M7), and plans window management (M8). Sections 3 and 4 are kept for reference;
+`ARCHITECTURE.md` and `DECISIONS.md` say how those milestones turned out. Where section 4 turned
+out differently, and what M8 can build on, is at its end.
 
 Repo `wanjawischmeier/uiexp`, branch **`engine-refactor`** (not `main`). `ARCHITECTURE.md`
 describes the code as it is, `DECISIONS.md` the reasons, `renderd-handoff.md` the original
 design. Where they disagree with this file, this file wins. Read `ARCHITECTURE.md` and this
 file first, then the source sections your current chunk needs.
 
-Line-level claims about the code were true when M5 was finished. Nothing has been measured on
-the target hardware yet, so the caps, the area limit and the page sizes are still guesses. Check
-before building on them.
+Nothing has been measured on the target hardware yet, so the caps, the area limit, the update
+limit (`UPDATE_NODES`) and the page sizes are still guesses. Check before building on them.
 
 ## 1. How to work with me
 
@@ -25,7 +25,7 @@ scripts: all obsolete).
   next chunk.
 - **Ask for UI checks.** End a chunk with a short list of what to try in demo3 and what I
   should see. I can also read you the `stats:` and `layout:` log lines.
-- Also provide a short concise commit title and description for when i make the git commit (title in the form "Chunk 6.x: ...")
+- Also provide a short concise commit title and description for when i make the git commit (title in the form "Chunk 8.x: ...")
 - No backwards compatibility and no legacy fallbacks. Delete what a chunk replaces.
 - Ask when an API or crate behaviour is uncertain (winit 0.30, wgpu 24, Taffy 0.17, Wayland).
 - Ask before deviating from section 2. Details marked **[proposal]** are open to better ideas.
@@ -243,18 +243,33 @@ One window per connection through M8, so the wire needs no window id.
 **Done when:** no client in that test causes missed frames or visible lag in the one being used,
 and the memory of a window is close to what it retains. Measure 100 small windows.
 
+### How it turned out
+
+- **Commits** larger than the ring go through it in pieces. An app may have a commit half sent
+  when `Client::commit` returns `Ok(false)`.
+- **The socket is the doorbell,** not an `eventfd`.
+- **Position tables** are ranges in the instance pages, one per window, bound by offset. The first
+  entry is the window's place and clip.
+- **The window in use** (`Router::active`) is the one clicked last. It goes first everywhere.
+- **Pointer capture** while a button is held already exists, in `desk.rs`.
+- **An update is all or nothing** for a window: `Window::update`, within `UPDATE_NODES`.
+
 ## 5. M8: Window management
 
 ### Chunk 8.1: Stacking and focus
 
-- Window order, raise on click, keyboard focus, pointer capture during a drag.
+- Window order and raise on click. The last clicked window already has the keys, and a held
+  button already keeps the pointer.
+- `take_turns` in `desk.rs` relies on windows being sorted by session. Keep the paint order apart
+  from that.
 - Losing focus cancels gestures, as losing the surface's focus does now.
 - **Settle with me first:** do inactive windows hover, and does the click that focuses a window
   also reach its content?
 
 ### Chunk 8.2: Moving and covering
 
-- Moving a window changes only its table entries.
+- Moving a window changes only the first entry of its table: `Window::arrange` and
+  `Gfx::move_window` do that already if the size stays the same.
 - Skip windows and regions that are fully covered by opaque content. Be conservative: rounded
   corners and translucent fills cover nothing. Covered windows are still updated, last in line,
   so that they are current when uncovered.
@@ -267,8 +282,9 @@ and the memory of a window is close to what it retains. Measure 100 small window
 
 ### Chunk 8.4: Minimizing and the memory budget
 
-- Minimize and restore as in section 2. Restoring writes the instances again and needs no layout
-  if nothing changed.
+- Minimize and restore as in section 2. Atlas pages stay, and so does the position table's slot
+  numbering, which the instances refer to. Restoring writes the instances again and needs no
+  layout if nothing changed.
 - Count retained bytes per window: scene, layouts, GPU instances, atlas pages, shared memory.
 - Over the budget, follow the table in section 2. Once the commits of a minimized window are
   no longer read, its ring fills up, `Client::commit` returns `Ok(false)` and the app retries.

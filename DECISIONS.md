@@ -399,3 +399,10 @@ These replace the earlier op list, output table and state variables.
 - **Entry 0 is the window's place and clip,** and the shader adds it to every other entry. Moving a window writes one entry, and composing, hit-testing and behaviours only know window coordinates. Raised nodes leave their containers, but not the window.
 - **A held button keeps the pointer in its window,** or a drag that leaves the window would never hear of its release. Losing the surface's focus ends that.
 - **Frame counters are gone from the header:** no app read them, and they were written in every frame.
+- **A region is unproven until a job of it was fast.** Slow and new ones together hold at most two workers, so an app can't take all three by making new regions. Within a window only one slow region runs at a time, or two of them would use up its share. A region that turns slow still has one free job.
+- **The window in use is the one that was clicked last,** not the one under the pointer, so moving across others changes no priorities.
+- **Other windows are updated within a number of nodes per frame.** An update is all or nothing: scene, input, solve and compose wait together, so input always meets the image it was meant for. The limit may be exceeded by the last one, so that every window fits.
+- **A window with nothing to do is not looked at,** apart from checking that.
+- **A thread of its own frees things,** not the workers: they only did so with the next job, which may never come.
+- **Atlas pages are 256 px,** not 512, in 256 layers. That is the same 16 MB, but enough for a page for every window. Half of them are kept for first pages, so windows that grow don't keep others from opening. Glyphs above 250 physical px are stretched.
+- **A client without a page is refused.** A window that shows no text would be worse, and harder to notice.

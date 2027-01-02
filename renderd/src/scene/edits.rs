@@ -276,6 +276,12 @@ impl Edits {
         self.sync();
     }
 
+    /// Whether the next frame may drop some of them by itself: those of this frame only, and
+    /// acked ones that wait for content to be shown.
+    pub fn passing(&self) -> bool {
+        !self.frame.is_empty() || self.kept.iter().any(|e| matches!(e.2, Life::Acked(_)))
+    }
+
     /// Since the last call: (boxes changed, anything changed).
     pub fn changes(&mut self) -> (bool, bool) {
         let reordered = self.list != self.seen_list;

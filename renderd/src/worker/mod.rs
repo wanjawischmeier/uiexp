@@ -3,20 +3,27 @@
 //! and receives one result per finished job.
 //!
 //! A region is never on two workers at once, so its results arrive in order; results of
-//! different regions arrive in any order. Regions whose last job overran the frame budget
-//! leave one worker free for the others. All windows share the pool, so a region is known by
-//! its window's session too. The workers of one window share its text state, and hold it for
-//! shaping only.
+//! different regions arrive in any order. The workers of one window share its text state, and
+//! hold it for shaping only.
+//!
+//! All windows share the pool, and none can keep the others from it:
+//! - A window has at most `PER_WINDOW` workers, and one for regions whose last job was slow,
+//!   that is, overran the frame budget.
+//! - One worker is always left for regions whose last job was fast. New regions don't count as
+//!   fast yet, or an app could hold all workers by making new ones.
+//! - The window in use goes first, then what is visible. Windows take turns.
 
 use crate::gfx::{Rect, NO_CLIP};
 use crate::layout::layout_region;
 use crate::scene::{FlatScene, Handle, Reorder, SceneVersion};
+use crate::platform::rt::log_memory;
 use crate::text::{self, Fonts, GlyphList, Shaped, Upload, WindowText};
+use crate::window::Window;
 use log::warn;
 use proto::{caps::MAX_REGIONS, program::NodeId};
 use std::{
-    cell::RefCell,
-    collections::HashSet,
+    cell::{Cell, RefCell},
+    collections::HashMap,
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver},
@@ -37,7 +44,8 @@ pub struct Inputs {
 }
 
 const WORKERS: usize = 3;
-const MAX_SLOW: usize = WORKERS - 1; // workers that slow regions may hold at once
+const PER_WINDOW: usize = WORKERS - 1;
+const MAX_UNPROVEN: usize = WORKERS - 1; // workers for regions that are slow or new
 
 /// Tells a region apart from those of other windows, whose handles may be the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -52,7 +60,7 @@ pub struct Job {
     pub region: Handle,
     pub inputs: Inputs,
     pub visible: bool, // visible regions go first
-    pub budget: Duration, // of a frame: a job that takes longer marks its region as slow
+    pub budget: Duration, // of a frame: a job that takes longer is slow
     pub scene: Arc<SceneVersion>,
     pub reorders: Arc<Vec<Reorder>>,
     pub posted: Instant,
@@ -110,96 +118,112 @@ pub struct RegionResult {
     pub latency: Duration, // from posting the job until it was done
 }
 
-/// Something the render thread is done with, to be freed on the worker.
+/// Something the render thread is done with, to be freed on a thread that nobody waits for.
 #[allow(dead_code)] // the fields only exist to be dropped
 pub enum Retired {
     Layout(RegionLayout),
     Glyphs(Upload),
-    Text(Arc<Mutex<WindowText>>, Receiver<Upload>, Option<Upload>), // of a closed window
+    Job(Job),
+    Window(Box<Window>),
+}
+
+fn free(retired: Receiver<Retired>) {
+    for old in retired {
+        if let Retired::Window(window) = old {
+            let session = window.session;
+            drop(window);
+            log_memory(&format!("after the window of session {session} is freed"));
+        }
+    }
 }
 
 /// A region on a worker.
 struct Running {
     key: Key,
-    slow: bool,   // it counted as slow when it was taken
-    closed: bool, // its window is gone
+    speed: Option<Speed>, // when it was taken
+    closed: bool,         // its window is gone
+}
+
+/// How long the last job of a region took.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Speed {
+    Fast,
+    Slow,
 }
 
 #[derive(Default)]
 struct Slot {
     jobs: Vec<Job>, // at most one per region, oldest first
     running: Vec<Running>,
-    slow: HashSet<Key>,  // regions whose last job overran its budget
-    discarded: Vec<Job>, // for the worker to drop
+    speeds: HashMap<Key, Speed>,
+    front: Option<u64>,      // session of the window in use
+    turns: HashMap<u64, u64>, // when each window had its last job taken, as counted by `taken`
+    taken: u64,
+    discarded: Vec<Job>, // to be freed elsewhere
 }
 
 impl Slot {
     fn put(&mut self, job: Job) {
         match self.jobs.iter_mut().find(|j| j.key() == job.key()) {
             // the newer job keeps the older one's place in the queue
-            Some(pending) => {
-                let old = std::mem::replace(pending, job);
-                self.discard(old);
-            }
+            Some(pending) => self.discarded.push(std::mem::replace(pending, job)),
             None => self.jobs.push(job),
         }
     }
 
-    fn discard(&mut self, job: Job) {
-        // if its scene and its window's text are already listed, dropping it frees neither
-        let listed = |last: &Job| last.session == job.session && Arc::ptr_eq(&last.scene, &job.scene);
-        if !self.discarded.last().is_some_and(listed) {
-            self.discarded.push(job);
-        }
-    }
-
-    /// Forget a window: its pending jobs, and which of its regions are slow.
+    /// Forget a window.
     fn close(&mut self, session: u64) {
         let mut i = 0;
         while i < self.jobs.len() {
             if self.jobs[i].session == session {
-                let job = self.jobs.remove(i);
-                self.discard(job);
+                self.discarded.push(self.jobs.remove(i));
             } else {
                 i += 1;
             }
         }
-        self.slow.retain(|key| key.session != session);
+        self.speeds.retain(|key, _| key.session != session);
+        self.turns.remove(&session);
         for running in self.running.iter_mut().filter(|r| r.key.session == session) {
             running.closed = true;
         }
     }
 
+    fn may_run(&self, key: Key) -> bool {
+        let count = |wanted: &dyn Fn(&Running) -> bool| self.running.iter().filter(|r| wanted(r)).count();
+        let speed = self.speeds.get(&key).copied();
+        let own = |r: &Running| r.key.session == key.session;
+        count(&|r| r.key == key) == 0
+            && count(&own) < PER_WINDOW
+            && (speed == Some(Speed::Fast) || count(&|r| r.speed != Some(Speed::Fast)) < MAX_UNPROVEN)
+            && (speed != Some(Speed::Slow) || count(&|r| own(r) && r.speed == Some(Speed::Slow)) == 0)
+    }
+
     /// The next job a worker may start. Its region stays taken until `done`.
     fn take(&mut self) -> Option<Job> {
-        let slow_running = self.running.iter().filter(|r| r.slow).count();
-        let free = |job: &Job| {
-            !self.running.iter().any(|r| r.key == job.key())
-                && (slow_running < MAX_SLOW || !self.slow.contains(&job.key()))
-        };
-        let next = self
-            .jobs
-            .iter()
-            .position(|j| j.visible && free(j))
-            .or_else(|| self.jobs.iter().position(free))?;
+        let turn = |job: &Job| self.turns.get(&job.session).copied().unwrap_or(0);
+        let free = self.jobs.iter().enumerate().filter(|(_, job)| self.may_run(job.key()));
+        // of equal ones, the first is taken
+        let (next, _) = free.min_by_key(|(_, job)| (Some(job.session) != self.front, !job.visible, turn(job)))?;
         let job = self.jobs.remove(next);
         let key = job.key();
-        self.running.push(Running { key, slow: self.slow.contains(&key), closed: false });
+        self.taken += 1;
+        self.turns.insert(job.session, self.taken);
+        self.running.push(Running { key, speed: self.speeds.get(&key).copied(), closed: false });
         Some(job)
     }
 
     fn done(&mut self, key: Key, slow: bool) {
         let closed = self.running.iter().any(|r| r.key == key && r.closed);
         self.running.retain(|r| r.key != key);
-        if !slow || closed {
-            self.slow.remove(&key);
+        if closed {
             return;
         }
-        if self.slow.iter().filter(|k| k.session == key.session).count() >= MAX_REGIONS {
+        let of_window = self.speeds.keys().filter(|k| k.session == key.session).count();
+        if of_window >= MAX_REGIONS && !self.speeds.contains_key(&key) {
             // mostly regions that are gone: start over with this window
-            self.slow.retain(|k| k.session != key.session);
+            self.speeds.retain(|k, _| k.session != key.session);
         }
-        self.slow.insert(key);
+        self.speeds.insert(key, if slow { Speed::Slow } else { Speed::Fast });
     }
 }
 
@@ -212,6 +236,7 @@ struct Mailbox {
 pub struct Post<'a> {
     slot: MutexGuard<'a, Slot>,
     wake: &'a Condvar,
+    retired: &'a mpsc::Sender<Retired>,
 }
 
 impl Post<'_> {
@@ -222,6 +247,9 @@ impl Post<'_> {
 
 impl Drop for Post<'_> {
     fn drop(&mut self) {
+        for job in self.slot.discarded.drain(..) {
+            let _ = self.retired.send(Retired::Job(job));
+        }
         self.wake.notify_all();
     }
 }
@@ -231,26 +259,30 @@ pub struct LayoutWorker {
     rx: Receiver<RegionResult>,
     retired: mpsc::Sender<Retired>,
     closing: RefCell<Vec<u64>>, // sessions the mailbox still has to forget
+    front: Cell<Option<u64>>,   // session of the window in use
 }
 
 /// Artificial layout time, for testing: `RENDERD_LAYOUT_DELAY_MS`, optionally only for the
-/// region node ids in `RENDERD_LAYOUT_DELAY_REGIONS` (comma separated).
+/// region node ids in `RENDERD_LAYOUT_DELAY_REGIONS` and the windows in
+/// `RENDERD_LAYOUT_DELAY_SESSIONS` (both comma separated).
 struct Delay {
     time: Duration,
-    only: Option<Vec<NodeId>>,
+    regions: Option<Vec<u64>>,
+    sessions: Option<Vec<u64>>,
 }
 
 impl Delay {
     fn from_env() -> Delay {
         let var = |name| std::env::var(name).ok();
         let ms = var("RENDERD_LAYOUT_DELAY_MS").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-        let only = var("RENDERD_LAYOUT_DELAY_REGIONS")
-            .map(|v| v.split(',').filter_map(|id| id.trim().parse().ok()).collect());
-        Delay { time: Duration::from_millis(ms), only }
+        let list = |name| var(name).map(|v| v.split(',').filter_map(|id| id.trim().parse().ok()).collect());
+        let (regions, sessions) = (list("RENDERD_LAYOUT_DELAY_REGIONS"), list("RENDERD_LAYOUT_DELAY_SESSIONS"));
+        Delay { time: Duration::from_millis(ms), regions, sessions }
     }
 
-    fn of(&self, region: NodeId) -> Duration {
-        if self.only.as_ref().map_or(true, |ids| ids.contains(&region)) {
+    fn of(&self, key: Key) -> Duration {
+        let listed = |list: &Option<Vec<u64>>, id| list.as_ref().is_none_or(|ids| ids.contains(&id));
+        if listed(&self.regions, key.region.id.into()) && listed(&self.sessions, key.session) {
             self.time
         } else {
             Duration::ZERO
@@ -288,32 +320,23 @@ fn run_worker(
     mailbox: &Mailbox,
     fonts: &OnceLock<Option<Fonts>>,
     done: mpsc::Sender<RegionResult>,
-    retired: &Mutex<Receiver<Retired>>,
 ) {
     let delay = Delay::from_env();
     // the first worker loads the fonts, the others wait for it
     let fonts = fonts.get_or_init(Fonts::load).as_ref();
-    let mut garbage = Vec::with_capacity(MAX_REGIONS);
     loop {
         let job = {
             let mut slot = mailbox.slot.lock().unwrap();
             loop {
                 if let Some(job) = slot.take() {
-                    std::mem::swap(&mut slot.discarded, &mut garbage);
                     break job;
                 }
                 slot = mailbox.wake.wait(slot).unwrap();
             }
         };
-        garbage.clear(); // outside the lock
-        if let Ok(retired) = retired.try_lock() {
-            while let Ok(old) = retired.try_recv() {
-                drop(old);
-            }
-        }
         let (key, budget) = (job.key(), job.budget);
         let started = Instant::now();
-        thread::sleep(delay.of(key.region.id));
+        thread::sleep(delay.of(key));
         let mut waited = Duration::ZERO;
         if let Some((result, lock_wait)) = build(job, fonts) {
             waited = lock_wait;
@@ -374,22 +397,27 @@ impl LayoutWorker {
         let slot = Slot {
             jobs: Vec::with_capacity(MAX_REGIONS),
             running: Vec::with_capacity(WORKERS),
-            slow: HashSet::with_capacity(MAX_REGIONS),
             discarded: Vec::with_capacity(MAX_REGIONS),
+            ..Slot::default()
         };
         let mailbox = Arc::new(Mailbox { slot: Mutex::new(slot), wake: Condvar::new() });
         let (done, rx) = mpsc::channel();
         let (retired, retired_rx) = mpsc::channel::<Retired>();
-        let retired_rx = Arc::new(Mutex::new(retired_rx));
+        // on a thread of its own, or this would wait for the next job
+        thread::Builder::new()
+            .name("free".into())
+            .stack_size(256 * 1024)
+            .spawn(move || free(retired_rx))
+            .expect("spawn free");
         let fonts = Arc::new(OnceLock::new());
         for i in 0..WORKERS {
-            let (mailbox, fonts, done, retired) = (mailbox.clone(), fonts.clone(), done.clone(), retired_rx.clone());
+            let (mailbox, fonts, done) = (mailbox.clone(), fonts.clone(), done.clone());
             thread::Builder::new()
                 .name(format!("layout-worker-{i}"))
-                .spawn(move || run_worker(&mailbox, &fonts, done, &retired))
+                .spawn(move || run_worker(&mailbox, &fonts, done))
                 .expect("spawn layout worker");
         }
-        Self { mailbox, rx, retired, closing: RefCell::default() }
+        Self { mailbox, rx, retired, closing: RefCell::default(), front: Cell::new(None) }
     }
 
     /// Never blocks. None if the mailbox is busy; the caller retries next frame.
@@ -398,7 +426,16 @@ impl LayoutWorker {
         for session in self.closing.borrow_mut().drain(..) {
             slot.close(session);
         }
-        Some(Post { slot, wake: &self.mailbox.wake })
+        slot.front = self.front.get();
+        Some(Post { slot, wake: &self.mailbox.wake, retired: &self.retired })
+    }
+
+    /// The jobs of this window go first from now on. Never blocks: if the mailbox is busy,
+    /// it hears of it with the next `post`.
+    pub fn set_front(&self, session: Option<u64>) {
+        if self.front.replace(session) != session {
+            drop(self.post());
+        }
     }
 
     /// Cancel the pending jobs of a window that is gone. Never blocks: if the mailbox is busy,
@@ -417,7 +454,7 @@ impl LayoutWorker {
         self.rx.recv_timeout(timeout).ok()
     }
 
-    /// Let go of a layout. Whoever holds it last sends it to a worker. Plainly dropping one
+    /// Let go of a layout. Whoever holds it last has it freed elsewhere. Plainly dropping one
     /// would risk freeing it on the render thread.
     pub fn retire_layout(&self, old: Arc<RegionLayout>) {
         if let Some(layout) = Arc::into_inner(old) {
@@ -436,7 +473,7 @@ mod tests {
     use proto::{program::NO_NODE, scene::{Commit, Len, Patch, WireNode, LAYOUT_PLACED, LAYOUT_ROW}};
 
     fn text() -> Arc<Mutex<WindowText>> {
-        Arc::new(Mutex::new(WindowText::new(&text::PagePool::new()).0))
+        Arc::new(Mutex::new(WindowText::new(&text::PagePool::new()).unwrap().0))
     }
 
     fn job(region: u64, visible: bool, w: f32) -> Job {
@@ -464,53 +501,91 @@ mod tests {
         assert_eq!(order, [2.0, 3.0]);
     }
 
-    #[test]
-    fn a_region_is_on_one_worker_and_slow_regions_leave_one_free() {
-        let mut slot = Slot::default();
-        let taken = |slot: &mut Slot| slot.take().map(|j| j.region.id);
-        slot.put(job(1, true, 1.0));
-        assert_eq!(taken(&mut slot), Some(1));
-        slot.put(job(1, true, 2.0));
-        assert_eq!(taken(&mut slot), None); // still on a worker
-        let first = job(1, true, 0.0).key();
-        slot.done(first, true);
-        assert_eq!(taken(&mut slot), Some(1));
-        slot.done(first, true);
+    fn of(session: u64, region: u64) -> Job {
+        Job { session, ..job(region, true, 1.0) }
+    }
 
-        for region in 2..4 {
-            slot.done(job(region, true, 0.0).key(), true);
+    fn taken(slot: &mut Slot) -> Vec<(u64, NodeId)> {
+        std::iter::from_fn(|| slot.take()).map(|j| (j.session, j.region.id)).collect()
+    }
+
+    /// Let these regions have finished a job.
+    fn ran(slot: &mut Slot, session: u64, regions: impl IntoIterator<Item = u64>, slow: bool) {
+        for region in regions {
+            slot.done(of(session, region).key(), slow);
         }
-        for region in 1..5 {
-            slot.put(job(region, true, 1.0));
-        }
-        let order: Vec<_> = std::iter::from_fn(|| taken(&mut slot)).collect();
-        assert_eq!(order, [1, 2, 4]); // 3 is slow too, and has to wait
-        slot.done(first, false);
-        assert_eq!(taken(&mut slot), Some(3));
     }
 
     #[test]
-    fn windows_with_the_same_handles_are_kept_apart() {
-        let of = |session, w| Job { session, ..job(1, true, w) };
-        let taken = |slot: &mut Slot| slot.take().map(|j| (j.session, j.inputs.w));
+    fn a_region_is_on_one_worker_and_a_slow_one_leaves_one_to_its_window() {
         let mut slot = Slot::default();
-        for j in [of(1, 1.0), of(2, 2.0), of(1, 3.0)] {
-            slot.put(j);
+        slot.put(of(1, 1));
+        assert_eq!(taken(&mut slot), [(1, 1)]);
+        slot.put(of(1, 1));
+        assert_eq!(taken(&mut slot), []); // still on a worker
+        ran(&mut slot, 1, [1, 2], true);
+        ran(&mut slot, 1, [3, 4], false);
+        for region in 2..5 {
+            slot.put(of(1, region));
         }
-        // neither replaces the other's job, and both run at once
-        assert_eq!(taken(&mut slot), Some((1, 3.0)));
-        assert_eq!(taken(&mut slot), Some((2, 2.0)));
-        slot.done(of(2, 0.0).key(), true);
-        assert!(!slot.slow.contains(&of(1, 0.0).key()));
+        // 2 is slow too and has to wait, and 4 would be the third
+        assert_eq!(taken(&mut slot), [(1, 1), (1, 3)]);
+        ran(&mut slot, 1, [3], false);
+        assert_eq!(taken(&mut slot), [(1, 4)]);
+        ran(&mut slot, 1, [1], false);
+        assert_eq!(taken(&mut slot), [(1, 2)]);
+    }
 
-        // closing one leaves the other's job and slow mark
-        slot.put(of(1, 4.0));
-        slot.put(of(2, 5.0));
+    #[test]
+    fn regions_that_are_slow_or_new_leave_a_worker_to_the_others() {
+        let mut slot = Slot::default();
+        ran(&mut slot, 1, [1], true);
+        ran(&mut slot, 3, [1], false);
+        for (session, region) in [(1, 1), (1, 2), (2, 1), (2, 2), (3, 1)] {
+            slot.put(of(session, region));
+        }
+        assert_eq!(taken(&mut slot), [(1, 1), (2, 1), (3, 1)]);
+        ran(&mut slot, 3, [1], false);
+        assert_eq!(taken(&mut slot), []); // the others are all new
+        ran(&mut slot, 2, [1], true);
+        assert_eq!(taken(&mut slot), [(1, 2)]); // window 2 had its turn later
+    }
+
+    #[test]
+    fn the_window_in_use_goes_first_and_the_others_take_turns() {
+        let mut slot = Slot { front: Some(3), ..Slot::default() };
+        for session in 1..4 {
+            ran(&mut slot, session, 1..5, false);
+            for region in 1..5 {
+                // the last one is hidden
+                slot.put(Job { visible: region != 4, ..of(session, region) });
+            }
+        }
+        let mut order = Vec::new();
+        while let Some(job) = slot.take() {
+            order.push((job.session, job.region.id));
+            slot.done(job.key(), false);
+        }
+        let expected = [
+            (3, 1), (3, 2), (3, 3), (3, 4), (1, 1), (2, 1), (1, 2), (2, 2), (1, 3), (2, 3), (1, 4), (2, 4),
+        ];
+        assert_eq!(order, expected);
+    }
+
+    #[test]
+    fn closing_a_window_leaves_the_others_alone() {
+        let mut slot = Slot::default();
+        slot.put(of(1, 1));
+        slot.put(of(2, 1));
+        assert_eq!(taken(&mut slot), [(1, 1), (2, 1)]); // the same handle, but no conflict
+        ran(&mut slot, 2, [1], true);
+        slot.put(of(1, 1));
+        slot.put(of(2, 1));
         slot.close(1);
-        slot.done(of(1, 0.0).key(), true); // was still on a worker
-        assert_eq!(slot.slow.iter().copied().collect::<Vec<_>>(), [of(2, 0.0).key()]);
-        assert_eq!(taken(&mut slot), Some((2, 5.0)));
-        assert_eq!(taken(&mut slot), None);
+        ran(&mut slot, 1, [1], true); // was still on a worker
+        assert_eq!(slot.speeds.keys().copied().collect::<Vec<_>>(), [of(2, 1).key()]);
+        assert_eq!(slot.discarded.len(), 1);
+        assert_eq!(taken(&mut slot), [(2, 1)]);
     }
 
     #[test]

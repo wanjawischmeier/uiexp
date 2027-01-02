@@ -6,15 +6,17 @@
 //! tabs or space, and toggle an overlay with `o`. On the dashboard, drag widgets: the app
 //! computes where the others go. Escape cancels a drag.
 //!
-//! usage: demo3 [--stall] [--drop-timeout] [--stress]
+//! usage: demo3 [--stall] [--drop-timeout] [--stress | --small]
 //!   --stall          every 10th tick, block for 2 s before committing
 //!   --drop-timeout   a dropped widget goes back if the app does not answer within 500 ms
 //!   --stress         instead of all that, a page that fills the caps; `o` toggles large
 //!                    overlapping boxes
+//!   --small          likewise, a window with little in it
 
 mod behaviors;
 mod compact;
 mod model;
+mod small;
 mod stress;
 mod view;
 
@@ -95,7 +97,7 @@ fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let flag = |name: &str| std::env::args().any(|a| a == name);
     let stall = flag("--stall");
-    let stress = flag("--stress");
+    let (stress, small) = (flag("--stress"), flag("--small"));
     let drop_timeout = flag("--drop-timeout").then_some(DROP_TIMEOUT);
 
     let mut announced = false;
@@ -104,8 +106,13 @@ fn main() {
             Ok(mut client) => {
                 announced = false;
                 info!("attached: session {}", client.session());
-                let mut demo: Box<dyn Demo> =
-                    if stress { Box::new(stress::Stress) } else { Box::new(model::Model::new(drop_timeout)) };
+                let mut demo: Box<dyn Demo> = if stress {
+                    Box::new(stress::Stress)
+                } else if small {
+                    Box::new(small::Small)
+                } else {
+                    Box::new(model::Model::new(drop_timeout))
+                };
                 if let Err(e) = run(&mut client, &mut *demo, stall) {
                     warn!("session failed: {e:?}");
                 }

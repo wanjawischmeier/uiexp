@@ -40,21 +40,22 @@ pub struct WindowText {
 }
 
 impl WindowText {
-    /// The receiver gets the glyphs that results refer to, always before the result.
-    pub fn new(pool: &Arc<PagePool>) -> (WindowText, Receiver<Upload>) {
+    /// The receiver gets the glyphs that results refer to, always before the result. None if
+    /// the atlas has no room for another window.
+    pub fn new(pool: &Arc<PagePool>) -> Option<(WindowText, Receiver<Upload>)> {
         let (uploads, rx) = channel();
         let text = WindowText {
             slots: HashMap::new(),
             shapes: HashMap::new(),
             used: HashMap::new(),
-            atlas: Atlas::new(pool.clone()),
+            atlas: Atlas::new(pool.clone())?,
             epoch: 0,
             scale: 1.0,
             full: false,
             newest: 0,
             uploads,
         };
-        (text, rx)
+        Some((text, rx))
     }
 
     /// Changes when the atlas is cleared: everything shaped before is then invalid.
@@ -269,7 +270,7 @@ mod tests {
     #[test]
     fn regions_keep_their_own_runs() {
         let Some(fonts) = Fonts::load() else { return }; // needs a system font
-        let (mut window, uploads) = WindowText::new(&PagePool::new());
+        let (mut window, uploads) = WindowText::new(&PagePool::new()).unwrap();
         let (a, b) = (WireText::new(1, "alpha", 14.0).0, WireText::new(2, "beta", 14.0).0);
         let mut shape = |id, text: &WireText| {
             window.shape_texts(&fonts, Handle { id, generation: 1 }, &[Some(text)], 1.0)[0].clone().unwrap()
@@ -288,7 +289,7 @@ mod tests {
     #[test]
     fn large_glyphs_are_stretched_and_a_new_scale_starts_over() {
         let Some(fonts) = Fonts::load() else { return }; // needs a system font
-        let (mut window, uploads) = WindowText::new(&PagePool::new());
+        let (mut window, uploads) = WindowText::new(&PagePool::new()).unwrap();
         let text = WireText::new(1, "W", 200.0).0;
         let mut slot = |scale| {
             let run = window.shape_texts(&fonts, Handle { id: 1, generation: 1 }, &[Some(&text)], scale)[0].clone();

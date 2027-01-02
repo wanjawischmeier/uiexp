@@ -4,7 +4,7 @@ use super::ladder::{self, Rung};
 use crate::layout::Placed;
 use crate::scene::{Handle, SceneVersion};
 use crate::worker::{Inputs, RegionLayout};
-use proto::{caps::MAX_REGIONS, program::NodeId};
+use proto::program::NodeId;
 use std::{collections::HashMap, sync::Arc};
 
 struct Region {
@@ -44,20 +44,12 @@ pub struct RegionCache {
 
 impl RegionCache {
     pub fn new() -> RegionCache {
-        RegionCache { regions: HashMap::with_capacity(2 * MAX_REGIONS), epoch: 0, pass: 0 }
+        RegionCache { regions: HashMap::new(), epoch: 0, pass: 0 }
     }
 
     /// Of the newest content. There is none from an earlier one.
     pub fn epoch(&self) -> u64 {
         self.epoch
-    }
-
-    pub fn clear(&mut self, mut retire: impl FnMut(Arc<RegionLayout>)) {
-        for (_, region) in self.regions.drain() {
-            for content in [region.content, region.next].into_iter().flatten() {
-                retire(content);
-            }
-        }
     }
 
     /// Whether a visible region is waiting for a result that it would show.

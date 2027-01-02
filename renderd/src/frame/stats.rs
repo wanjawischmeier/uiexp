@@ -49,11 +49,12 @@ pub struct Stats {
     pub instances_max: u32,
     pub area_max: f32,
     pub updates: u32,
+    pub waited: u32, // updates of windows that were put off to the next frame
     pub missed_deadlines: u32,
     pub jobs: u32,
     pub latency_sum_us: u64,
     pub latency_max_us: u64,
-    pub rungs: Vec<((u64, NodeId), [u32; RUNGS.len()])>, // frames shown on each rung, per session and region
+    pub rungs: Vec<((u64, NodeId), [u32; RUNGS.len()])>, // updates shown on each rung, per session and region
 }
 
 impl Stats {
@@ -64,7 +65,7 @@ impl Stats {
         self.latency_max_us = self.latency_max_us.max(us);
     }
 
-    /// One frame of a window's region on this rung.
+    /// A window's region was on this rung after an update.
     pub fn rung(&mut self, session: u64, region: NodeId, rung: Rung) {
         let key = (session, region);
         let i = self.rungs.iter().position(|r| r.0 == key).unwrap_or_else(|| {

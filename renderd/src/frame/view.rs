@@ -113,10 +113,6 @@ impl View {
         self.last.drain(..).for_each(|(_, c)| retire(c.layout));
     }
 
-    pub fn clear(&mut self, retire: impl FnMut(Arc<RegionLayout>)) {
-        self.boxes.drain(..).filter_map(|b| b.content).map(|c| c.layout).for_each(retire);
-    }
-
     /// End the subtree of the innermost open box.
     fn close_last(&mut self) {
         if let Some((_, i)) = self.open.pop() {

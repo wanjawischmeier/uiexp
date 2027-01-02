@@ -29,6 +29,12 @@ pub(crate) extern "C" fn on_signal(_sig: libc::c_int) {
     }
 }
 
+/// Nodes of windows that are updated in a frame, besides the window in use. The last one may
+/// exceed it. A guess.
+const UPDATE_NODES: usize = 4096;
+
+const LISTED: usize = 8; // clients in the log
+
 const GREEN: [f32; 4] = [0.2, 0.9, 0.3, 1.0];
 const YELLOW: [f32; 4] = [0.95, 0.8, 0.1, 1.0];
 const RED: [f32; 4] = [0.95, 0.2, 0.2, 1.0];
@@ -44,6 +50,7 @@ pub(crate) struct App {
     windows: Vec<Box<Window>>, // one per client, oldest first
     arranged: Option<((f32, f32), f32)>, // the surface's size and scale the windows are tiled for
     router: desk::Router,
+    turn: u64, // session of the window whose update comes first, after the one in use
     layout_worker: worker::LayoutWorker,
     deadline: frame::Deadline,
     scratch: frame::Scratch,
@@ -64,6 +71,7 @@ impl App {
             windows: Vec::new(),
             arranged: None,
             router: desk::Router::default(),
+            turn: 0,
             layout_worker: worker::LayoutWorker::new(),
             deadline: frame::Deadline::new(),
             scratch: frame::Scratch::new(),
@@ -143,9 +151,39 @@ impl App {
         i
     }
 
-    /// Block while visible regions have jobs under way, but never past the deadline.
+    /// Update the window in use, and as many others as fit into a frame.
+    fn update(&mut self, start: Instant, budget: Duration) {
+        let active = self.router.active();
+        self.layout_worker.set_front(active);
+        let (windows, solver) = (&mut self.windows, &mut self.scratch.solver);
+        let (worker, stats) = (&self.layout_worker, &mut self.stats);
+        for w in windows.iter_mut() {
+            w.begin_frame();
+            if Some(w.session) == active {
+                w.update(start, budget, solver, worker, stats);
+            }
+        }
+        // sessions only grow, so the windows are sorted by them
+        let first = windows.iter().position(|w| w.session >= self.turn).unwrap_or(0);
+        let (next, waited) = desk::take_turns(first, windows.len(), UPDATE_NODES, |i, may| {
+            let w = &mut windows[i];
+            if Some(w.session) == active || !w.wants_update() {
+                return None;
+            }
+            Some(if may { w.update(start, budget, solver, worker, stats) } else { 0 })
+        });
+        if let Some(next) = next {
+            self.turn = windows[next].session;
+        }
+        stats.waited += waited;
+    }
+
+    /// Block while visible regions of the window in use have jobs under way, but never past the
+    /// deadline. The others show what they have.
     fn wait_for_layout(&mut self, until: Instant, budget: Duration) {
-        while self.windows.iter().any(|w| w.pending()) {
+        let active = self.router.active();
+        let Some(active) = self.windows.iter().position(|w| Some(w.session) == active) else { return };
+        while self.windows[active].pending() {
             let left = until.saturating_duration_since(Instant::now());
             let result = if left.is_zero() { None } else { self.layout_worker.result_within(left) };
             let Some(result) = result else {
@@ -206,34 +244,27 @@ impl App {
 
         self.arrange(size, scale);
 
-        // 1. newest retained scenes
-        for w in &mut self.windows {
-            w.begin_frame(start, &mut self.stats);
-        }
-
-        // 2. layout results that are already there
+        // 1. layout results that are already there
         while let Some(result) = self.layout_worker.try_result() {
             self.take_result(result);
         }
 
-        // 3. behaviours, scaffolds, jobs and the wait for them
+        // 2. newest scenes, behaviours, scaffolds, jobs and the wait for them
         let budget = self.deadline.budget();
-        for w in &mut self.windows {
-            w.update(start, budget, &mut self.scratch.solver, &self.layout_worker);
-        }
+        self.update(start, budget);
         self.wait_for_layout(start + budget, budget);
 
-        // 4. compose, and upload what changed
+        // 3. compose, and upload what changed
         let drawing = Instant::now();
         gfx.tend_pages();
         self.compose(gfx, start);
 
-        // 5. renderd -> client state
-        for w in &mut self.windows {
+        // 4. renderd -> client state
+        for w in self.windows.iter_mut().filter(|w| w.updated()) {
             w.publish(self.router.pointer_in(w.session));
         }
 
-        // 6. renderd-local overlay: proves the daemon keeps animating independent of the apps
+        // 5. renderd-local overlay: proves the daemon keeps animating independent of the apps
         let (lw, lh) = size;
         let fresh = |w: &Window| w.last_update.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
         let link_color = match &self.windows[..] {
@@ -252,7 +283,7 @@ impl App {
             Rect { x: lw - 24.0, y: 8.0, w: 16.0, h: 16.0, color: link_color, ..Rect::default() },
         ];
 
-        // 7. draw
+        // 6. draw
         let area: f32 = self.windows.iter().map(|w| w.painted.draws().1).sum();
         let content = self.windows.iter().filter_map(|w| Some((w.painted.table()?, w.painted.draws().0)));
         let cost = gfx.draw(surface, content, area, &overlay, size);
@@ -276,12 +307,19 @@ impl App {
         });
     }
 
-    /// Compose each window and upload what that changed.
+    /// Compose the updated windows and upload what that changed.
     fn compose(&mut self, gfx: &mut Gfx, now: Instant) {
         let stats = &mut self.stats;
         let (mut compose, mut upload) = (Duration::ZERO, Duration::ZERO);
         let (mut any_composed, mut any_uploaded) = (false, false);
         for w in &mut self.windows {
+            let moved = w.take_moved();
+            if !w.updated() {
+                if let Some(table) = w.painted.table().filter(|_| moved) {
+                    gfx.move_window(table);
+                }
+                continue;
+            }
             let began = Instant::now();
             let uploads_before = stats.atlas_uploads;
             w.take_glyphs(&self.layout_worker, |bitmap| {
@@ -295,7 +333,6 @@ impl App {
             }
             let composed = w.compose(now, &mut self.scratch, &mut gfx.ranges, &self.layout_worker, stats);
             let uploading = Instant::now();
-            let moved = w.take_moved();
             let table = w.painted.table();
             if composed {
                 compose += uploading - composing;
@@ -332,10 +369,10 @@ impl App {
         let st = &self.stats;
         let n = st.frames.max(1) as u64;
         let fps = st.frames as f64 / elapsed.as_secs_f64();
-        let clients: Vec<String> =
-            self.windows.iter().map(|w| format!("{}:pid={},seq={}", w.session, w.pid, w.seq)).collect();
+        let clients = self.windows.iter().take(LISTED);
+        let clients: Vec<String> = clients.map(|w| format!("{}:pid={},seq={}", w.session, w.pid, w.seq)).collect();
         info!(
-            "stats: fps={:.1} frame_ms avg={:.2} max={:.2} slow={} | cpu_us work avg={} max={} | acquire_max={}us present_max={}us | updates={} clients=[{}]",
+            "stats: fps={:.1} frame_ms avg={:.2} max={:.2} slow={} | cpu_us work avg={} max={} | acquire_max={}us present_max={}us | updates={} waited={} active={} windows={} clients=[{}]",
             fps,
             st.interval_sum_us as f64 / n as f64 / 1000.0,
             st.interval_max_us as f64 / 1000.0,
@@ -345,6 +382,9 @@ impl App {
             st.acquire_max_us,
             st.present_max_us,
             st.updates,
+            st.waited,
+            self.router.active().unwrap_or(0),
+            self.windows.len(),
             clients.join(" "),
         );
         info!(

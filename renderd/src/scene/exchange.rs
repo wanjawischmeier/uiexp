@@ -48,6 +48,11 @@ impl ScenePublisher {
 }
 
 impl SceneInbox {
+    /// Whether `poll` would find a new version.
+    pub fn ready(&self) -> bool {
+        self.slot.try_lock().is_ok_and(|slot| slot.is_some())
+    }
+
     /// Take the newest version, if there is a new one. If the slot is busy, the next call does.
     pub fn poll(&mut self) -> bool {
         let next = match self.slot.try_lock() {
@@ -86,7 +91,8 @@ mod tests {
         publisher.offer(version(1));
         publisher.offer(version(2));
         assert_eq!(publisher.held(), 1); // nobody took the first
-        assert!(inbox.poll() && !inbox.poll());
+        assert!(inbox.ready() && inbox.poll());
+        assert!(!inbox.ready() && !inbox.poll());
         assert_eq!(inbox.current().unwrap().seq(), 2);
 
         let job = inbox.current_arc();

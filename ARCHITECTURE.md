@@ -65,20 +65,23 @@ their rects; their contents are ordinary flex layout.
 | render (winit, `SCHED_FIFO`) | input, behaviours, scaffold solve, compose, draw |
 | IPC | accept clients and notice when they go; decode, validate and apply commits |
 | 3 layout workers | Taffy and text, one job per region |
+| free | frees large objects of the render thread, and whole windows |
 | GPU pages | makes and frees instance pages |
 
 The render thread takes no lock that another thread can hold for long, and large objects
-are freed on workers. Per client state is in `Window` (`window.rs`), in window-local
+are freed elsewhere. Per client state is in `Window` (`window.rs`), in window-local
 logical px.
 
 ## A frame
 
 1. Acquire the surface, then take the newest scenes and the finished layout results.
-2. In each window, handle queued input against the last composed frame, and run active
-   behaviours. Solve the scaffold if boxes changed; post jobs for regions whose inputs changed.
-3. Wait for visible regions of all windows until the deadline (refresh period - recent CPU and GPU cost - a
-   quarter period).
-4. Compose the windows that changed, upload what that changed, publish window state and intents.
+2. Update the window in use, then others that have something to do, in turns, up to a number of
+   nodes: handle queued input against the last composed frame, run active behaviours, solve the
+   scaffold if boxes changed, post jobs for regions whose inputs changed.
+3. Wait for visible regions of the window in use until the deadline (refresh period - recent
+   CPU and GPU cost - a quarter period).
+4. Compose the updated windows where something changed, upload what that changed, publish window
+   state and intents.
 5. Draw all windows, present.
 
 ## Rendering
@@ -106,7 +109,8 @@ last composed frame, with every node in its slot.
 **Text:** the fonts are shared. Each window has its own shaping cache and atlas pages, taken from
 a common pool, with a lock that only the workers take. Workers send new glyph bitmaps to the
 render thread, and there is no copy of the atlas on the CPU. When a window's pages are full, its
-atlas is cleared and its regions are laid out again.
+atlas is cleared and its regions are laid out again. Every window has one page from the start and
+can grow to 16. A client for which there is no page is refused.
 
 ## Fallbacks
 
@@ -115,9 +119,10 @@ degradation); its fallback for a changed box, which is the skeleton, the old con
 clipped and inert under a tint, or blank. It stays on a fallback until there is no gesture
 and input has been quiet for 3 frames.
 
-Workers take visible regions first. A region is on one worker at a time, and regions that
-overran the frame budget leave one worker free. The pool knows regions by session and handle,
-as handles are unique within one scene only.
+Workers take jobs of the window in use first, then visible regions, and windows take turns. A
+region is on one worker at a time, and a window on two at most, with one slow region at most.
+One worker is left for regions whose last job was within the frame budget. The pool knows
+regions by session and handle, as handles are unique within one scene only.
 
 ## Behaviours
 
@@ -159,8 +164,10 @@ A container with `ease` lets its children glide to new positions, visually only.
 
 They are tiled over the surface in the order their clients came (`desk.rs`), with edges on
 physical pixels. The pointer belongs to the window under it, and while a button is held, to the
-one where it was pressed. Keys go to the window that was clicked last. Until there is one, the
-first window has them, and if the one that has them closes, the newest.
+one where it was pressed. The **window in use** is the one that was clicked last. Until there is
+one, it is the first, and if it closes, the newest. It gets the keys, is updated in every frame,
+and is the only one a frame waits for. A window whose update has to wait keeps its last image,
+and its input waits with it. One with nothing to do costs nothing but being drawn.
 
 ## Where to look in renderd
 
@@ -190,13 +197,15 @@ resized meanwhile.
 
 | | |
 |---|---|
-| `RENDERD_LAYOUT_DELAY_MS`, `..._REGIONS` | slow down layout jobs (demo3: regions 61 and 70) |
+| `RENDERD_LAYOUT_DELAY_MS`, `..._REGIONS`, `..._SESSIONS` | slow down layout jobs (demo3: regions 61 and 70) |
 | `RENDERD_FRAME_BUDGET_MS` | replace the deadline estimate |
 | `demo3 --stall` | the app blocks for 2 s every 5 s |
 | `demo3 --drop-timeout` | dashboard drops give up after 500 ms |
+| `demo3 --small` | a window with little in it |
 | `demo3 --stress` | a page that fills the caps; `o` toggles 64 large translucent boxes |
 
 Every second renderd logs `stats:` (frame times), `render:` (compose, upload, GPU time, what
 was drawn) and `layout:` (deadline, jobs, fallbacks). Averages are over the frames that did
-the work, `draws`, `instances` and `area` are the highest of any frame. `memory` lines show
-what is resident and locked before a client attaches and before it is freed.
+the work, `draws`, `instances` and `area` are the highest of any frame. `waited` counts
+updates that were put off to the next frame. `memory` lines show
+what is resident and locked before a client attaches, before its window is freed and after that.

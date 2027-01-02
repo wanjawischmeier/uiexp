@@ -47,6 +47,7 @@ impl SceneVersion {
     /// alone don't count: they need a new one.
     pub fn paint_seq(&self) -> u64 { self.paint_seq }
     pub fn root(&self) -> Option<NodeId> { self.root }
+    pub fn node_count(&self) -> usize { self.index.len() }
     pub fn node(&self, id: NodeId) -> Option<&WireNode> {
         Some(&self.entry(id)?.node)
     }

@@ -8,7 +8,7 @@ use crate::input::{self, Input};
 use crate::gfx::Ranges;
 use crate::layout::{LRect, Placed, Scaffold};
 use crate::scene::{NewestDrag, SceneInbox, SceneVersion};
-use crate::text::{Bitmap, PagePool, Upload, WindowText};
+use crate::text::{Bitmap, Upload, WindowText};
 use crate::worker::{Job, LayoutWorker, RegionResult, Retired};
 use log::debug;
 use proto::{caps::MAX_PLACED, scene::LAYOUT_PLACED, ContainerBox, IntentWriter, Shm};
@@ -16,6 +16,9 @@ use std::{
     sync::{mpsc::Receiver, Arc, Mutex},
     time::{Duration, Instant},
 };
+
+/// What updating a window costs in nodes if nothing has changed.
+const IDLE_COST: usize = 16;
 
 pub struct Window {
     pub session: u64, // unique, so it also tells layout results of older clients apart
@@ -41,6 +44,8 @@ pub struct Window {
     needs_compose: bool,
     scene: Option<Arc<SceneVersion>>, // what this frame shows
     settled: bool,                    // whether input has, as of this frame
+    updated: bool,                    // in this frame, so there may be something to compose
+    holding: bool,                    // a region is held on a fallback until input settles
     view: Option<(u64, u64, Arc<SceneVersion>)>, // with instances: of this scene seq and instance revision
     inputs: Vec<Input>, // since the last frame
     runtime: input::Runtime,
@@ -57,9 +62,8 @@ impl Window {
         shm: Arc<Shm>,
         newest_drag: NewestDrag,
         inbox: SceneInbox,
-        pages: &Arc<PagePool>,
+        (text, glyphs): (WindowText, Receiver<Upload>),
     ) -> Window {
-        let (text, glyphs) = WindowText::new(pages);
         Window {
             session,
             pid,
@@ -84,6 +88,8 @@ impl Window {
             needs_compose: false,
             scene: None,
             settled: true,
+            updated: false,
+            holding: false,
             view: None,
             inputs: Vec::new(),
             runtime: input::Runtime::default(),
@@ -129,9 +135,27 @@ impl Window {
         std::mem::take(&mut self.moved)
     }
 
-    /// Take over the newest retained scene, published by ingest.
-    pub fn begin_frame(&mut self, now: Instant, stats: &mut Stats) {
+    /// To be called in every frame. Everything else only happens in an `update`.
+    pub fn begin_frame(&mut self) {
         self.quiet.frame();
+        self.updated = false;
+    }
+
+    /// Whether there is anything to do. If not, or if it has to wait, the window keeps its last
+    /// image, and that is also what its input will be handled against.
+    pub fn wants_update(&self) -> bool {
+        self.needs_solve
+            || self.needs_submit
+            || self.needs_compose
+            || self.holding
+            || !self.inputs.is_empty()
+            || self.painted.moving()
+            || self.runtime.busy()
+            || self.inbox.ready()
+    }
+
+    /// Take over the newest retained scene, published by ingest.
+    pub fn take_scene(&mut self, now: Instant, stats: &mut Stats) {
         if self.inbox.poll() {
             self.seq = self.inbox.current().map_or(0, |v| v.seq());
             self.last_update = Some(now);
@@ -163,15 +187,25 @@ impl Window {
         }
     }
 
-    /// Run behaviours, solve the scaffold and post jobs. `solver` is scratch.
-    pub fn update(&mut self, start: Instant, budget: Duration, solver: &mut Scaffold, worker: &LayoutWorker) {
+    /// Take the newest scene, run behaviours, solve the scaffold and post jobs. `solver` is
+    /// scratch. Returns about how many nodes this frame has to look at for the window.
+    pub fn update(
+        &mut self,
+        start: Instant,
+        budget: Duration,
+        solver: &mut Scaffold,
+        worker: &LayoutWorker,
+        stats: &mut Stats,
+    ) -> usize {
+        self.updated = true;
+        self.take_scene(start, stats);
         let app_scene = self.inbox.current_arc();
         let scene = app_scene.as_ref().map(|s| self.with_instances(s));
         self.run_behaviors(scene.as_deref(), start);
         // behaviours may have added or dropped instances
         let scene = app_scene.as_ref().map(|s| self.with_instances(s));
         self.settled = self.quiet.settled();
-        if self.settled && self.cache.holding() {
+        if self.settled && self.holding {
             self.needs_compose = true;
         }
         if let Some(scene) = &scene {
@@ -194,6 +228,15 @@ impl Window {
         }
         self.scene = scene;
         self.post_jobs(budget, worker);
+        match &self.scene {
+            Some(scene) if self.needs_compose || self.painted.moving() => scene.node_count().max(IDLE_COST),
+            _ => IDLE_COST,
+        }
+    }
+
+    /// Whether `update` was called in this frame.
+    pub fn updated(&self) -> bool {
+        self.updated
     }
 
     /// Whether a visible region waits for a job that is under way.
@@ -222,6 +265,7 @@ impl Window {
                 frame::compose(scene, placed, &mut self.cache, edits, self.scale, self.settled, scratch, ranges, painted);
                 self.shown.update(scene, placed, &self.cache, painted, edits, |old| worker.retire_layout(old));
                 self.needs_compose = false;
+                self.holding = self.cache.holding();
                 true
             }
             _ => false,
@@ -246,14 +290,11 @@ impl Window {
         }
     }
 
-    /// Cancel the pending jobs, give back GPU memory and free the region contents on a worker.
-    pub fn close(mut self, worker: &LayoutWorker, ranges: &mut Ranges) {
+    /// Cancel the pending jobs, give back GPU memory and have the rest freed elsewhere.
+    pub fn close(mut self: Box<Self>, worker: &LayoutWorker, ranges: &mut Ranges) {
         self.painted.clear(ranges);
         worker.close(self.session);
-        self.cache.clear(|old| worker.retire_layout(old));
-        self.shown.clear(|old| worker.retire_layout(old));
-        // after the jobs, so that the last reference is not dropped here
-        worker.retire(Retired::Text(self.text, self.glyphs, self.early));
+        worker.retire(Retired::Window(self));
     }
 
     /// The app's scene with the pending template instances in it.

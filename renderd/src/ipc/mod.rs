@@ -11,7 +11,7 @@ mod epoll;
 use crate::{
     platform::rt::log_memory,
     scene::{Ingest, ScenePublisher},
-    text::PagePool,
+    text::{PagePool, WindowText},
     window::Window,
 };
 use epoll::Epoll;
@@ -193,7 +193,7 @@ impl Server {
         }
     }
 
-    fn attach(&mut self, stream: UnixStream, session: u64) -> io::Result<()> {
+    fn attach(&mut self, mut stream: UnixStream, session: u64) -> io::Result<()> {
         let (pid, uid, _gid) = proto::peer_cred(&stream)?;
         info!("ipc: session {session}: connection from pid {pid} uid {uid} (fd {})", stream.as_raw_fd());
         let my_uid = unsafe { libc::getuid() };
@@ -206,10 +206,14 @@ impl Server {
         log_memory(&format!("before session {session} attaches"));
         stream.set_nonblocking(true)?;
         let shm = handshake(&stream, session)?;
+        let Some(text) = WindowText::new(&self.pages) else {
+            warn!("ipc: session {session}: no room for another window; rejecting");
+            return stream.write_all(b"no room for another window");
+        };
         self.epoll.add(&stream, session)?;
 
         let (ingest, inbox, newest_drag) = Ingest::new(shm.clone());
-        let window = Box::new(Window::new(session, pid, shm, newest_drag, inbox, &self.pages));
+        let window = Box::new(Window::new(session, pid, shm, newest_drag, inbox, text));
         let _ = self.tx.send(IpcEvent::Attached(window));
         // It can commit before we first look, and does not ring before we have.
         self.clients.push(Client { session, stream, ingest, active: true });
@@ -280,7 +284,7 @@ mod tests {
                 while window.seq < seq {
                     assert!(started.elapsed() < PATIENCE, "commit {seq} did not arrive");
                     thread::sleep(Duration::from_millis(1));
-                    window.begin_frame(Instant::now(), &mut Default::default());
+                    window.take_scene(Instant::now(), &mut Default::default());
                 }
             }
 

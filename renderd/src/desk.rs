@@ -17,6 +17,29 @@ pub fn tiles(n: usize, size: (f32, f32), scale: f32) -> impl Iterator<Item = LRe
     })
 }
 
+/// Lets `n` windows take turns: `step` is called once for each, starting with `first`, until
+/// the costs it returns add up to `limit`, and with false for the rest. It returns None if there
+/// is nothing to do. The result is the first one that had to wait, if any, and how many had to.
+pub fn take_turns(
+    first: usize,
+    n: usize,
+    limit: usize,
+    mut step: impl FnMut(usize, bool) -> Option<usize>,
+) -> (Option<usize>, u32) {
+    let (mut cost, mut next, mut waited) = (0, None, 0);
+    for i in (first..n).chain(0..first.min(n)) {
+        let may = cost < limit;
+        let Some(c) = step(i, may) else { continue };
+        if may {
+            cost += c;
+        } else {
+            next.get_or_insert(i);
+            waited += 1;
+        }
+    }
+    (next, waited)
+}
+
 /// Decides which window gets an input event. Windows are known by their session, and all
 /// positions are on the surface.
 #[derive(Default)]
@@ -102,6 +125,11 @@ impl Router {
         }
     }
 
+    /// The window in use: what it shows comes before all others.
+    pub fn active(&self) -> Option<u64> {
+        self.keys
+    }
+
     /// The pointer and the held buttons, if this window has them.
     pub fn pointer_in(&self, window: u64) -> Option<((f32, f32), u32)> {
         (self.under == Some(window)).then_some((self.pointer, self.held))
@@ -128,6 +156,26 @@ mod tests {
         assert_eq!(three[1], LRect { x: 50.0, y: 0.0, w: 50.0, h: 25.0 });
         assert_eq!(three[2], LRect { x: 0.0, y: 25.0, w: 100.0, h: 25.0 });
         assert_eq!(tiles(0, size, 1.0).count(), 0);
+    }
+
+    #[test]
+    fn windows_take_turns_within_the_limit() {
+        // three of four have something to do, and two fit into a frame
+        let costs = [Some(5), None, Some(5), Some(5)];
+        let mut served = Vec::new();
+        let mut frame = |first| {
+            take_turns(first, 4, 8, |i, may| {
+                if may && costs[i].is_some() {
+                    served.push(i);
+                }
+                costs[i]
+            })
+        };
+        assert_eq!(frame(0), (Some(3), 1));
+        assert_eq!(frame(3), (Some(2), 1));
+        assert_eq!(served, [0, 2, 3, 0]);
+        assert_eq!(take_turns(0, 2, 10, |_, _| Some(5)), (None, 0));
+        assert_eq!(take_turns(1, 0, 10, |_, _| Some(5)), (None, 0));
     }
 
     #[test]
