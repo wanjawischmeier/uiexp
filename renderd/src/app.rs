@@ -39,15 +39,20 @@ const GREEN: [f32; 4] = [0.2, 0.9, 0.3, 1.0];
 const YELLOW: [f32; 4] = [0.95, 0.8, 0.1, 1.0];
 const RED: [f32; 4] = [0.95, 0.2, 0.2, 1.0];
 
-fn window_at(windows: &[Box<Window>], x: f32, y: f32) -> Option<u64> {
-    windows.iter().find(|w| w.contains(x, y)).map(|w| w.session)
+/// Sessions only grow, so the windows are sorted by them.
+fn index_of(windows: &[Box<Window>], session: u64) -> Option<usize> {
+    windows.binary_search_by_key(&session, |w| w.session).ok()
+}
+
+fn contains(windows: &[Box<Window>], session: u64, x: f32, y: f32) -> bool {
+    index_of(windows, session).is_some_and(|i| windows[i].contains(x, y))
 }
 
 /// Owns the surface and everything that is not per client.
 pub(crate) struct App {
     gfx: Option<Gfx>,
     rx: Receiver<IpcEvent>,
-    windows: Vec<Box<Window>>, // one per client, oldest first
+    windows: Vec<Box<Window>>, // one per client, oldest first; the router has the stacking order
     arranged: Option<((f32, f32), f32)>, // the surface's size and scale the windows are tiled for
     router: desk::Router,
     turn: u64, // session of the window whose update comes first, after the one in use
@@ -86,25 +91,25 @@ impl App {
 
     /// Take a window off screen.
     fn close_window(&mut self, session: u64) {
-        let Some(i) = self.windows.iter().position(|w| w.session == session) else { return };
+        let Some(i) = index_of(&self.windows, session) else { return };
         let window = self.windows.remove(i);
         // without a surface, nothing has been composed yet
         let mut none = gfx::Ranges::default();
         window.close(&self.layout_worker, self.gfx.as_mut().map_or(&mut none, |g| &mut g.ranges));
-        self.router.closed(session, self.windows.last().map(|w| w.session));
+        self.router.closed(session);
         self.arranged = None;
     }
 
     /// Pass input on to the window it is for.
     fn input(&mut self, event: Input) {
-        let inputs = self.router.handle(event, |x, y| window_at(&self.windows, x, y));
+        let inputs = self.router.handle(event, |w, x, y| contains(&self.windows, w, x, y));
         self.deliver(inputs);
     }
 
     fn deliver(&mut self, inputs: Vec<(u64, Input)>) {
         for (session, input) in inputs {
-            if let Some(w) = self.windows.iter_mut().find(|w| w.session == session) {
-                w.input(input);
+            if let Some(i) = index_of(&self.windows, session) {
+                self.windows[i].input(input);
             }
         }
     }
@@ -120,7 +125,7 @@ impl App {
             debug!("session {} is at {rect:?}", w.session);
             w.arrange(rect, scale);
         }
-        let inputs = self.router.refresh(|x, y| window_at(&self.windows, x, y));
+        let inputs = self.router.refresh(|w, x, y| contains(&self.windows, w, x, y));
         self.deliver(inputs);
     }
 
@@ -143,7 +148,7 @@ impl App {
 
     /// Hand a layout to the window it was made for, if that still exists. Returns its index.
     fn take_result(&mut self, result: worker::RegionResult) -> Option<usize> {
-        let i = self.windows.iter().position(|w| w.session == result.session);
+        let i = index_of(&self.windows, result.session);
         match i {
             Some(i) => self.windows[i].take_result(result, &self.layout_worker, &mut self.stats),
             None => self.layout_worker.retire_layout(result.layout),
@@ -163,7 +168,6 @@ impl App {
                 w.update(start, budget, solver, worker, stats);
             }
         }
-        // sessions only grow, so the windows are sorted by them
         let first = windows.iter().position(|w| w.session >= self.turn).unwrap_or(0);
         let (next, waited) = desk::take_turns(first, windows.len(), UPDATE_NODES, |i, may| {
             let w = &mut windows[i];
@@ -181,8 +185,7 @@ impl App {
     /// Block while visible regions of the window in use have jobs under way, but never past the
     /// deadline. The others show what they have.
     fn wait_for_layout(&mut self, until: Instant, budget: Duration) {
-        let active = self.router.active();
-        let Some(active) = self.windows.iter().position(|w| Some(w.session) == active) else { return };
+        let Some(active) = self.router.active().and_then(|w| index_of(&self.windows, w)) else { return };
         while self.windows[active].pending() {
             let left = until.saturating_duration_since(Instant::now());
             let result = if left.is_zero() { None } else { self.layout_worker.result_within(left) };
@@ -285,7 +288,11 @@ impl App {
 
         // 6. draw
         let area: f32 = self.windows.iter().map(|w| w.painted.draws().1).sum();
-        let content = self.windows.iter().filter_map(|w| Some((w.painted.table()?, w.painted.draws().0)));
+        let windows = &self.windows;
+        let content = self.router.order().iter().filter_map(|&session| {
+            let painted = &windows[index_of(windows, session)?].painted;
+            Some((painted.table()?, painted.draws().0))
+        });
         let cost = gfx.draw(surface, content, area, &overlay, size);
         self.deadline.observe_draw(drawing.elapsed());
         self.total_frames += 1;

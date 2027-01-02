@@ -1,4 +1,4 @@
-//! Where the windows are on the surface, and which of them gets the input.
+//! Where the windows are on the surface, which is above which, and which gets the input.
 
 use crate::input::Input;
 use crate::layout::LRect;
@@ -40,35 +40,37 @@ pub fn take_turns(
     (next, waited)
 }
 
-/// Decides which window gets an input event. Windows are known by their session, and all
-/// positions are on the surface.
+/// Keeps the stacking order and the focus, and decides which window gets an input event.
+/// Windows are known by their session, and all positions are on the surface. `contains` says
+/// whether a position is in a window.
 #[derive(Default)]
 pub struct Router {
+    order: Vec<u64>, // all windows, the topmost last
     pointer: (f32, f32),
     inside: bool, // the pointer is on the surface
     held: u32,    // buttons: bit 0 left, 1 right, 2 middle
     under: Option<u64>, // has the pointer
     grab: Option<u64>,  // where the first held button was pressed: keeps the pointer until all are up
-    keys: Option<u64>,  // was clicked last
+    keys: Option<u64>,  // has the focus
 }
 
 impl Router {
-    /// Who has to be told what. `at` finds the window at a position.
-    pub fn handle(&mut self, input: Input, at: impl Fn(f32, f32) -> Option<u64>) -> Vec<(u64, Input)> {
+    /// Who has to be told what.
+    pub fn handle(&mut self, input: Input, contains: impl Fn(u64, f32, f32) -> bool) -> Vec<(u64, Input)> {
         let mut out = Vec::new();
         match input {
             Input::Move(x, y) => {
                 (self.pointer, self.inside) = ((x, y), true);
-                self.point(at, &mut out);
+                self.point(contains, &mut out);
             }
             Input::Leave => {
                 self.inside = false;
-                self.point(at, &mut out);
+                self.point(contains, &mut out);
             }
             Input::Button { button, down: true } => {
                 if self.held == 0 {
                     self.grab = self.under;
-                    self.keys = self.grab.or(self.keys);
+                    self.focus(self.grab, &mut out);
                 }
                 self.held |= 1 << button;
                 out.extend(self.grab.map(|w| (w, input)));
@@ -78,7 +80,7 @@ impl Router {
                 out.extend(self.grab.map(|w| (w, input)));
                 if self.held == 0 {
                     self.grab = None;
-                    self.point(at, &mut out);
+                    self.point(contains, &mut out);
                 }
             }
             Input::Key(_) => out.extend(self.keys.map(|w| (w, input))),
@@ -86,22 +88,23 @@ impl Router {
                 // the buttons may come up without us hearing of it
                 self.held = 0;
                 out.extend(self.grab.take().map(|w| (w, input)));
-                self.point(at, &mut out);
+                self.point(contains, &mut out);
             }
         }
         out
     }
 
     /// The windows have changed: tell them where the pointer is now.
-    pub fn refresh(&mut self, at: impl Fn(f32, f32) -> Option<u64>) -> Vec<(u64, Input)> {
+    pub fn refresh(&mut self, contains: impl Fn(u64, f32, f32) -> bool) -> Vec<(u64, Input)> {
         let mut out = Vec::new();
-        self.point(at, &mut out);
+        self.point(contains, &mut out);
         out
     }
 
-    fn point(&mut self, at: impl Fn(f32, f32) -> Option<u64>, out: &mut Vec<(u64, Input)>) {
+    fn point(&mut self, contains: impl Fn(u64, f32, f32) -> bool, out: &mut Vec<(u64, Input)>) {
         let (x, y) = self.pointer;
-        let target = self.grab.or_else(|| if self.inside { at(x, y) } else { None });
+        let topmost = || self.order.iter().rev().copied().find(|&w| contains(w, x, y));
+        let target = self.grab.or_else(|| if self.inside { topmost() } else { None });
         if self.under != target {
             out.extend(self.under.map(|w| (w, Input::Leave)));
             self.under = target;
@@ -110,22 +113,41 @@ impl Router {
         out.extend(target.map(|w| (w, input)));
     }
 
-    /// Without a window that was clicked, a new one gets the keys.
+    /// Raise a window and give it the focus, or take the focus away from all.
+    fn focus(&mut self, window: Option<u64>, out: &mut Vec<(u64, Input)>) {
+        if let Some(window) = window {
+            self.order.retain(|&w| w != window);
+            self.order.push(window);
+        }
+        if self.keys != window {
+            out.extend(self.keys.map(|w| (w, Input::FocusLost)));
+            self.keys = window;
+        }
+    }
+
+    /// A new window is above all others, but only gets the focus if none has it.
     pub fn opened(&mut self, window: u64) {
+        self.order.push(window);
         self.keys.get_or_insert(window);
     }
 
-    /// `newest` is the newest of the windows that are left.
-    pub fn closed(&mut self, window: u64, newest: Option<u64>) {
+    /// If it had the focus, the topmost of the others gets it.
+    pub fn closed(&mut self, window: u64) {
+        self.order.retain(|&w| w != window);
         let is = |w: &mut u64| *w == window;
         self.under.take_if(is);
         self.grab.take_if(is);
         if self.keys.take_if(is).is_some() {
-            self.keys = newest;
+            self.keys = self.order.last().copied();
         }
     }
 
-    /// The window in use: what it shows comes before all others.
+    /// All windows in the order they are drawn in, the topmost last.
+    pub fn order(&self) -> &[u64] {
+        &self.order
+    }
+
+    /// The window in use, which has the focus: updating it comes before all others.
     pub fn active(&self) -> Option<u64> {
         self.keys
     }
@@ -181,10 +203,13 @@ mod tests {
     #[test]
     fn a_press_keeps_the_pointer_in_its_window_and_takes_the_keys() {
         // window 1 on the left, 2 on the right, nothing from 200 on
-        let at = |x: f32, _: f32| if x < 100.0 { Some(1) } else if x < 200.0 { Some(2) } else { None };
+        let contains = |w: u64, x: f32, _: f32| if w == 1 { x < 100.0 } else { (100.0..200.0).contains(&x) };
         let mut router = Router::default();
+        assert!(router.handle(Input::Key('a'), contains).is_empty());
+        router.opened(1);
+        router.opened(2);
         let mut send = |input| {
-            let sent = router.handle(input, at).into_iter().map(|(w, i)| match i {
+            let sent = router.handle(input, contains).into_iter().map(|(w, i)| match i {
                 Input::Move(..) => (w, "move"),
                 Input::Leave => (w, "leave"),
                 Input::Button { down: true, .. } => (w, "down"),
@@ -196,7 +221,7 @@ mod tests {
         };
         let button = |button, down| Input::Button { button, down };
 
-        assert_eq!(send(Input::Key('a')), (vec![], None));
+        assert_eq!(send(Input::Key('a')).0, [(1, "key")]);
         assert_eq!(send(Input::Move(10.0, 0.0)), (vec![(1, "move")], Some(0)));
         assert_eq!(send(Input::Move(110.0, 0.0)), (vec![(1, "leave"), (2, "move")], None));
         send(Input::Move(10.0, 0.0));
@@ -207,20 +232,52 @@ mod tests {
         assert_eq!(send(button(1, false)), (vec![(1, "up"), (1, "leave"), (2, "move")], None));
         assert_eq!(send(Input::Key('a')).0, [(1, "key")]);
 
-        // a press beside the windows changes nothing
+        // a press beside the windows takes the focus away
         send(Input::Move(210.0, 0.0));
-        assert!(send(button(0, true)).0.is_empty());
-        send(button(0, false));
-        assert_eq!(send(Input::Key('a')).0, [(1, "key")]);
+        assert_eq!(send(button(0, true)).0, [(1, "lost")]);
+        assert!(send(button(0, false)).0.is_empty());
+        assert!(send(Input::Key('a')).0.is_empty());
 
         send(Input::Move(110.0, 0.0));
-        send(button(0, true));
+        assert_eq!(send(button(0, true)).0, [(2, "down")]);
         assert_eq!(send(Input::FocusLost).0, [(2, "lost"), (2, "move")]);
         assert_eq!(send(button(0, false)).0, [(2, "move")]);
         assert_eq!(send(Input::Key('a')).0, [(2, "key")]);
 
-        router.closed(2, Some(1));
-        assert_eq!(router.refresh(|_, _| Some(1)).len(), 1);
-        assert!(router.pointer_in(1).is_some());
+        // the press that changes the focus also reaches the window
+        send(Input::Move(10.0, 0.0));
+        assert_eq!(send(button(0, true)).0, [(2, "lost"), (1, "down")]);
+    }
+
+    #[test]
+    fn a_press_raises_the_topmost_window_under_it() {
+        // 1 from 50 to 150, 2 from 100 to 200, 3 from 150 to 250
+        let contains = |w: u64, x: f32, _: f32| (0.0..100.0).contains(&(x - 50.0 * w as f32));
+        let click = |router: &mut Router, x| {
+            router.handle(Input::Move(x, 0.0), contains);
+            router.handle(Input::Button { button: 0, down: true }, contains);
+            router.handle(Input::Button { button: 0, down: false }, contains);
+            (router.order().to_vec(), router.active())
+        };
+        let mut router = Router::default();
+        (1..=3).for_each(|w| router.opened(w));
+        assert_eq!((router.order(), router.active()), (&[1, 2, 3][..], Some(1)));
+
+        assert_eq!(click(&mut router, 120.0), (vec![1, 3, 2], Some(2)));
+        assert_eq!(click(&mut router, 60.0), (vec![3, 2, 1], Some(1)));
+        assert_eq!(click(&mut router, 120.0), (vec![3, 2, 1], Some(1)));
+
+        // the next one below takes over, and has the pointer without it moving
+        router.closed(1);
+        assert_eq!((router.order(), router.active()), (&[3, 2][..], Some(2)));
+        assert!(matches!(router.refresh(contains)[..], [(2, Input::Move(..))]));
+        assert!(router.pointer_in(2).is_some());
+
+        // without a focus, closing a window gives it to none, and opening one to that
+        assert_eq!(click(&mut router, 0.0), (vec![3, 2], None));
+        router.closed(3);
+        assert_eq!(router.active(), None);
+        router.opened(4);
+        assert_eq!((router.order(), router.active()), (&[2, 4][..], Some(4)));
     }
 }

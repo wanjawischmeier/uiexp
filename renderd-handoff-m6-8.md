@@ -263,11 +263,19 @@ and the memory of a window is close to what it retains. Measure 100 small window
 - `take_turns` in `desk.rs` relies on windows being sorted by session. Keep the paint order apart
   from that.
 - Losing focus cancels gestures, as losing the surface's focus does now.
-- **Settle with me first:** do inactive windows hover, and does the click that focuses a window
-  also reach its content?
+- **Settled:** windows without the focus hover like on any desktop, and the click that focuses a
+  window also reaches its content. A click beside all windows takes the focus away. Tiles stay
+  until 8.2.
+
+**How it turned out:** the order is in `Router`, apart from `App::windows`. Closing the window
+with the focus gives it to the topmost of the others. A new window opens on top, but only gets
+the focus if none has it.
 
 ### Chunk 8.2: Moving and covering
 
+- Tiles go, and windows keep their own places. **Settle with me first:** where a new window goes
+  and how large it is, how one is moved before there are title bars, and whether a new one takes
+  the focus.
 - Moving a window changes only the first entry of its table: `Window::arrange` and
   `Gfx::move_window` do that already if the size stays the same.
 - Skip windows and regions that are fully covered by opaque content. Be conservative: rounded
