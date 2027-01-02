@@ -2,8 +2,8 @@
 
 // shared memory
 pub const EVENT_CAPACITY: usize = 32;
-pub const COMMIT_RING_SLOTS: usize = 8;
-pub const COMMIT_SLOT_BYTES: usize = 512 * 1024;
+pub const COMMIT_RING_BYTES: usize = 64 * 1024; // pinned for every client; a power of two
+pub const MAX_COMMIT_BYTES: usize = 512 * 1024; // larger than the ring: sent in pieces
 
 // programs
 pub const MAX_OPS: usize = 128; // of all phases together

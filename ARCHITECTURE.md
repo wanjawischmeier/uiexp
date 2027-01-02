@@ -24,13 +24,15 @@ restricts clients to renderd's user. There is one client at a time; the newest w
 | In the mapping | Direction | Semantics |
 |---|---|---|
 | header | renderd → app | window size, pointer, frame counters: plain atomics |
-| commit ring | app → renderd | SPSC, never lost; full means the app waits |
+| commit ring | app → renderd | 64 KB byte stream, never lost; full means the app waits |
 | event ring | renderd → app | behaviour ends and drops, never lost (slot reserved up front) |
 | slot | renderd → app | `Intent`: container sizes and the running drag, latest wins |
 
 The app is woken through a futex. renderd's ingest thread polls the commit ring every 1 ms.
-Everything read from the mapping or the socket is untrusted: copied, then validated. A
-rejected commit is reported over the socket and the client is disconnected.
+A commit may be larger than the ring (up to 512 KB): it goes through in pieces, and is decoded
+once all of it has arrived. Everything read from the mapping or the socket is untrusted:
+copied, then validated. A rejected commit is reported over the socket and the client is
+disconnected.
 
 ## Scene
 
@@ -109,7 +111,8 @@ clipped and inert under a tint, or blank. It stays on a fallback until there is 
 and input has been quiet for 3 frames.
 
 Workers take visible regions first. A region is on one worker at a time, and regions that
-overran the frame budget leave one worker free.
+overran the frame budget leave one worker free. The pool knows regions by session and handle,
+as handles are unique within one scene only.
 
 ## Behaviours
 

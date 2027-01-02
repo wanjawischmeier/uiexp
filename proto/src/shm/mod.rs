@@ -5,7 +5,7 @@ mod ring;
 mod slot;
 
 pub use header::Header;
-pub use ring::{CommitConsumer, CommitProducer, RingError};
+pub use ring::{CommitReader, CommitWriter, RingError};
 pub use slot::{ContainerBox, Intent, IntentWriter};
 
 use crate::{event::WireEvent, EVENT_CAPACITY, MAGIC, VERSION};
@@ -57,8 +57,7 @@ impl Shm {
         let mut map = unsafe { MmapOptions::new().len(REGION_SIZE).map_mut(&file)? };
         let base = map.as_mut_ptr();
         unsafe { ptr::write(base as *mut Header, Header::new()) };
-        // A newly created memfd is zero-filled, including the ring payload.
-        unsafe { ring::initialize(base.add(COMMIT_OFFSET)) };
+        // All else starts as zeroes, which is what a new memfd is filled with.
         debug!("shm created: {} bytes at {:p}, sealed against shrink/grow", REGION_SIZE, base);
         Ok((Shm { _map: map, base }, fd))
     }

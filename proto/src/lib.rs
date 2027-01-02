@@ -18,13 +18,13 @@ pub mod shm;
 pub mod socket;
 
 pub const MAGIC: u32 = 0x5244_3031; // "RD01"
-pub const VERSION: u32 = 16;
+pub const VERSION: u32 = 17;
 
 pub use caps::EVENT_CAPACITY;
 pub use clock::now_ns;
 pub use event::{Drag, Event, EventWriter};
 pub use shm::{
-    CommitConsumer, CommitProducer, ContainerBox, Header, Intent, IntentWriter, RingError, Shm, COMMIT_OFFSET,
+    CommitReader, CommitWriter, ContainerBox, Header, Intent, IntentWriter, RingError, Shm, COMMIT_OFFSET,
     EVENT_OFFSET, HEADER_SIZE, REGION_SIZE, SLOT_OFFSET,
 };
 pub use socket::{peer_cred, recv_fd, recv_hello, send_fd, send_hello, socket_path, Hello};

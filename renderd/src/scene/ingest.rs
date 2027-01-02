@@ -2,7 +2,7 @@ use super::{scene_exchange, SceneInbox, SceneVersion};
 use log::warn;
 use proto::{
     scene::{decode_commit, Commit, Patch},
-    Shm,
+    CommitReader, Shm,
 };
 use std::{
     io::{self, Write},
@@ -29,15 +29,13 @@ impl Ingest {
         let newest_drag = Arc::new(AtomicU64::new(0));
         let newest = newest_drag.clone();
         let worker = thread::Builder::new().name("scene-ingest".into()).spawn(move || {
-            // This worker is the sole consumer for this session.
-            let mut consumer = unsafe { shm.commit_consumer() };
+            let mut reader = CommitReader::default();
             let mut scene = SceneVersion::default();
-            let mut bytes = Vec::new();
             while !running.load(Ordering::Acquire) {
                 publisher.pump();
-                match consumer.try_pop(&mut bytes) {
-                    Ok(true) => {
-                        let mut commit = match decode_commit(&bytes) {
+                match reader.next(&shm) {
+                    Ok(Some(bytes)) => {
+                        let mut commit = match decode_commit(bytes) {
                             Ok(c) => c,
                             Err(e) => { reject(&client, format!("commit decode failed: {e:?}")); break; }
                         };
@@ -50,7 +48,7 @@ impl Ingest {
                             Err(e) => { reject(&client, format!("commit {} rejected: {e:?}", commit.seq)); break; }
                         }
                     }
-                    Ok(false) => thread::sleep(Duration::from_millis(1)),
+                    Ok(None) => thread::sleep(Duration::from_millis(1)),
                     Err(e) => { reject(&client, format!("commit ring stopped: {e:?}")); break; }
                 }
             }

@@ -1,6 +1,6 @@
 use super::{Commit, Patch, WireBehavior, WireNode, WireText};
 use crate::{
-    caps::{COMMIT_SLOT_BYTES, MAX_BEHAVIORS, MAX_NODES, MAX_PATCHES, MAX_TEXTS},
+    caps::{MAX_BEHAVIORS, MAX_COMMIT_BYTES, MAX_NODES, MAX_PATCHES, MAX_TEXTS},
     program::NodeId,
 };
 use bytemuck::Pod;
@@ -14,7 +14,7 @@ const FULL_SCENE: usize = 24
     + MAX_NODES * (size_of::<WireNode>() + 3)
     + MAX_TEXTS * size_of::<WireText>()
     + MAX_BEHAVIORS * (size_of::<WireBehavior>() + 1);
-const _: () = assert!(FULL_SCENE <= COMMIT_SLOT_BYTES && MAX_NODES + MAX_BEHAVIORS <= MAX_PATCHES);
+const _: () = assert!(FULL_SCENE <= MAX_COMMIT_BYTES && MAX_NODES + MAX_BEHAVIORS <= MAX_PATCHES);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum CodecError {
@@ -79,7 +79,7 @@ pub fn encode_commit(commit: &Commit, out: &mut Vec<u8>) -> Result<(), CodecErro
                 put(out, &seq);
             }
         }
-        if out.len() > COMMIT_SLOT_BYTES {
+        if out.len() > MAX_COMMIT_BYTES {
             out.clear();
             return Err(CodecError::TooLarge);
         }
@@ -108,7 +108,7 @@ impl Reader<'_> {
 
 /// Decode the batch representation. Scene semantics are checked when applying it.
 pub fn decode_commit(bytes: &[u8]) -> Result<Commit, CodecError> {
-    if bytes.len() > COMMIT_SLOT_BYTES { return Err(CodecError::TooLarge); }
+    if bytes.len() > MAX_COMMIT_BYTES { return Err(CodecError::TooLarge); }
     let mut r = Reader(bytes);
     if r.take::<u32>()? != FORMAT { return Err(CodecError::Format); }
     let seq = r.take()?;

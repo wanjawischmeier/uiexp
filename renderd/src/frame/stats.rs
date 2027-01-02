@@ -53,7 +53,7 @@ pub struct Stats {
     pub jobs: u32,
     pub latency_sum_us: u64,
     pub latency_max_us: u64,
-    pub rungs: Vec<(NodeId, [u32; RUNGS.len()])>, // frames shown on each rung, per region
+    pub rungs: Vec<((u64, NodeId), [u32; RUNGS.len()])>, // frames shown on each rung, per session and region
 }
 
 impl Stats {
@@ -64,10 +64,11 @@ impl Stats {
         self.latency_max_us = self.latency_max_us.max(us);
     }
 
-    /// One frame of a region on this rung.
-    pub fn rung(&mut self, region: NodeId, rung: Rung) {
-        let i = self.rungs.iter().position(|r| r.0 == region).unwrap_or_else(|| {
-            self.rungs.push((region, [0; RUNGS.len()]));
+    /// One frame of a window's region on this rung.
+    pub fn rung(&mut self, session: u64, region: NodeId, rung: Rung) {
+        let key = (session, region);
+        let i = self.rungs.iter().position(|r| r.0 == key).unwrap_or_else(|| {
+            self.rungs.push((key, [0; RUNGS.len()]));
             self.rungs.len() - 1
         });
         self.rungs[i].1[rung as usize] += 1;

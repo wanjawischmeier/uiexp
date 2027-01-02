@@ -318,12 +318,12 @@ impl App {
         let degraded: Vec<String> = st
             .rungs
             .iter()
-            .filter_map(|(id, frames)| {
+            .filter_map(|((session, id), frames)| {
                 let parts: Vec<String> = (1..frame::RUNGS.len())
                     .filter(|&i| frames[i] > 0)
                     .map(|i| format!("{}={}", frame::RUNGS[i], frames[i]))
                     .collect();
-                (!parts.is_empty()).then(|| format!("{id}:{}", parts.join(",")))
+                (!parts.is_empty()).then(|| format!("{session}/{id}:{}", parts.join(",")))
             })
             .collect();
         info!(

@@ -3,7 +3,7 @@
 mod commit;
 
 use proto::scene::CodecError;
-use proto::{Event, Intent, RingError, Shm};
+use proto::{CommitWriter, Event, Intent, RingError, Shm};
 use std::{
     io::{self, ErrorKind, Read},
     os::unix::net::UnixStream,
@@ -34,6 +34,8 @@ pub struct Client {
     session: u64,
     next_seq: u64,
     ack: u64,          // events up to this seq are dealt with
+    acked: u64,        // and what the last commit said
+    writer: CommitWriter,
     bytes: Vec<u8>,    // encode buffer, reused
     rejected: Vec<u8>, // what renderd said before it closed the connection
     intent_seen: u64,   // version of the latest-wins slot last read
@@ -56,8 +58,23 @@ impl Client {
         }
         let shm = Shm::from_fd(fd)?;
         stream.set_nonblocking(true)?;
-        let session = hello.session_id;
-        Ok(Client { stream, shm, session, next_seq: 1, ack: 0, bytes: Vec::new(), rejected: Vec::new(), intent_seen: 0, intent_waited: 0 })
+        Ok(Client::new(stream, shm, hello.session_id))
+    }
+
+    fn new(stream: UnixStream, shm: Shm, session: u64) -> Client {
+        Client {
+            stream,
+            shm,
+            session,
+            next_seq: 1,
+            ack: 0,
+            acked: 0,
+            writer: CommitWriter::default(),
+            bytes: Vec::new(),
+            rejected: Vec::new(),
+            intent_seen: 0,
+            intent_waited: 0,
+        }
     }
 
     pub fn session(&self) -> u64 {

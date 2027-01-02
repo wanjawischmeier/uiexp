@@ -387,3 +387,8 @@ These replace the earlier op list, output table and state variables.
 - **Only new glyphs are uploaded,** in the order they were made. A result arrives after all glyphs it refers to.
 - **After an atlas is cleared,** new glyphs wait until content that uses them has arrived, as they replace glyphs still on screen. For the same reason a window keeps its pages until it closes.
 - **Glyphs too large for a page** are rasterized smaller and stretched.
+
+## Multiple clients (milestone 7)
+
+- **The commit ring is a byte stream** of 64 KB, pinned for every client. Commits up to 512 KB go through it in pieces; renderd collects them in ordinary memory, which it gives back afterwards. A ring that fits the largest commit would pin 512 KB for every window, and a second way for large commits would need its own ordering.
+- **A commit sent in part** is taken out of the app's `Patches`. `Client::commit` returns `Ok(false)` until the rest is in the ring, and what was added meanwhile becomes the next commit.

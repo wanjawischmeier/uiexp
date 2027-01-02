@@ -226,7 +226,7 @@ impl Window {
             _ => false,
         };
         for (id, rung) in self.cache.shown() {
-            stats.rung(id, rung);
+            stats.rung(self.session, id, rung);
         }
         composed
     }
@@ -243,10 +243,7 @@ impl Window {
     /// Cancel the pending jobs, give back GPU memory and free the region contents on a worker.
     pub fn close(mut self, worker: &LayoutWorker, ranges: &mut Ranges) {
         self.painted.clear(ranges);
-        // if the mailbox is busy, the jobs run and their results are dropped
-        if let Some(mut post) = worker.post() {
-            post.clear();
-        }
+        worker.close(self.session);
         self.cache.clear(|old| worker.retire_layout(old));
         self.shown.clear(|old| worker.retire_layout(old));
         // after the jobs, so that the last reference is not dropped here
