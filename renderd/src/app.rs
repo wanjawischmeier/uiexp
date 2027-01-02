@@ -1,4 +1,4 @@
-use crate::{desk, frame, gfx, input::Input, ipc, window::Window, worker};
+use crate::{desk, frame, gfx, input::Input, ipc, layout::LRect, window::Window, worker};
 use gfx::{Gfx, Rect};
 use ipc::IpcEvent;
 use log::{debug, info, warn};
@@ -44,8 +44,8 @@ fn index_of(windows: &[Box<Window>], session: u64) -> Option<usize> {
     windows.binary_search_by_key(&session, |w| w.session).ok()
 }
 
-fn contains(windows: &[Box<Window>], session: u64, x: f32, y: f32) -> bool {
-    index_of(windows, session).is_some_and(|i| windows[i].contains(x, y))
+fn rect_of(windows: &[Box<Window>], session: u64) -> Option<LRect> {
+    windows[index_of(windows, session)?].rect()
 }
 
 /// Owns the surface and everything that is not per client.
@@ -53,9 +53,12 @@ pub(crate) struct App {
     gfx: Option<Gfx>,
     rx: Receiver<IpcEvent>,
     windows: Vec<Box<Window>>, // one per client, oldest first; the router has the stacking order
-    arranged: Option<((f32, f32), f32)>, // the surface's size and scale the windows are tiled for
+    desktop: ((f32, f32), f32), // the surface's size and scale the windows are arranged for
+    arranged: bool, // no window has come or gone since
+    cascade: usize, // windows placed since there was none
     router: desk::Router,
-    turn: u64, // session of the window whose update comes first, after the one in use
+    turns: [u64; 2], // sessions of the windows whose updates come first: after the one in use, and of the covered ones
+    visible: frame::Visible,
     layout_worker: worker::LayoutWorker,
     deadline: frame::Deadline,
     scratch: frame::Scratch,
@@ -74,9 +77,12 @@ impl App {
             gfx: None,
             rx,
             windows: Vec::new(),
-            arranged: None,
+            desktop: ((0.0, 0.0), 0.0),
+            arranged: false,
+            cascade: 0,
             router: desk::Router::default(),
-            turn: 0,
+            turns: [0; 2],
+            visible: frame::Visible::default(),
             layout_worker: worker::LayoutWorker::new(),
             deadline: frame::Deadline::new(),
             scratch: frame::Scratch::new(),
@@ -97,13 +103,22 @@ impl App {
         let mut none = gfx::Ranges::default();
         window.close(&self.layout_worker, self.gfx.as_mut().map_or(&mut none, |g| &mut g.ranges));
         self.router.closed(session);
-        self.arranged = None;
+        self.arranged = false;
+        if self.windows.is_empty() {
+            self.cascade = 0;
+        }
     }
 
-    /// Pass input on to the window it is for.
+    /// Pass input on to the window it is for, or move the one that is held.
     fn input(&mut self, event: Input) {
-        let inputs = self.router.handle(event, |w, x, y| contains(&self.windows, w, x, y));
+        let inputs = self.router.handle(event, |w| rect_of(&self.windows, w));
         self.deliver(inputs);
+        let Some((session, (x, y))) = self.router.moving() else { return };
+        let Some(i) = index_of(&self.windows, session) else { return };
+        if let Some(rect) = self.windows[i].rect() {
+            let (size, scale) = self.desktop;
+            self.windows[i].arrange(desk::keep(LRect { x, y, ..rect }, size, scale), scale);
+        }
     }
 
     fn deliver(&mut self, inputs: Vec<(u64, Input)>) {
@@ -114,18 +129,22 @@ impl App {
         }
     }
 
-    /// Tile the windows, if anything has changed about them or the surface.
+    /// Give new windows a place, and keep the others within reach if the surface has changed.
     fn arrange(&mut self, size: (f32, f32), scale: f32) {
-        if self.arranged == Some((size, scale)) {
+        if self.arranged && self.desktop == (size, scale) {
             return;
         }
-        self.arranged = Some((size, scale));
-        let tiles = desk::tiles(self.windows.len(), size, scale);
-        for (w, rect) in self.windows.iter_mut().zip(tiles) {
+        (self.arranged, self.desktop) = (true, (size, scale));
+        for w in &mut self.windows {
+            let rect = w.rect().unwrap_or_else(|| {
+                self.cascade += 1;
+                desk::cascade(self.cascade - 1, size)
+            });
+            let rect = desk::keep(rect, size, scale);
             debug!("session {} is at {rect:?}", w.session);
             w.arrange(rect, scale);
         }
-        let inputs = self.router.refresh(|w, x, y| contains(&self.windows, w, x, y));
+        let inputs = self.router.refresh(|w| rect_of(&self.windows, w));
         self.deliver(inputs);
     }
 
@@ -134,9 +153,10 @@ impl App {
             match ev {
                 IpcEvent::Attached(window) => {
                     info!("client attached: session {}, pid {}", window.session, window.pid);
-                    self.router.opened(window.session);
+                    let inputs = self.router.opened(window.session);
                     self.windows.push(window);
-                    self.arranged = None;
+                    self.arranged = false;
+                    self.deliver(inputs);
                 }
                 IpcEvent::Detached { session } => {
                     info!("client detached: session {session}; clearing its scene");
@@ -156,7 +176,8 @@ impl App {
         i
     }
 
-    /// Update the window in use, and as many others as fit into a frame.
+    /// Update the window in use, and as many others as fit into a frame. Covered ones come last,
+    /// but are kept up to date for when they are uncovered.
     fn update(&mut self, start: Instant, budget: Duration) {
         let active = self.router.active();
         self.layout_worker.set_front(active);
@@ -168,18 +189,21 @@ impl App {
                 w.update(start, budget, solver, worker, stats);
             }
         }
-        let first = windows.iter().position(|w| w.session >= self.turn).unwrap_or(0);
-        let (next, waited) = desk::take_turns(first, windows.len(), UPDATE_NODES, |i, may| {
-            let w = &mut windows[i];
-            if Some(w.session) == active || !w.wants_update() {
-                return None;
+        let mut left = UPDATE_NODES;
+        for (covered, turn) in [false, true].into_iter().zip(&mut self.turns) {
+            let first = windows.iter().position(|w| w.session >= *turn).unwrap_or(0);
+            let (next, waited) = desk::take_turns(first, windows.len(), &mut left, |i, may| {
+                let w = &mut windows[i];
+                if w.covered != covered || Some(w.session) == active || !w.wants_update() {
+                    return None;
+                }
+                Some(if may { w.update(start, budget, solver, worker, stats) } else { 0 })
+            });
+            if let Some(next) = next {
+                *turn = windows[next].session;
             }
-            Some(if may { w.update(start, budget, solver, worker, stats) } else { 0 })
-        });
-        if let Some(next) = next {
-            self.turn = windows[next].session;
+            stats.waited += waited;
         }
-        stats.waited += waited;
     }
 
     /// Block while visible regions of the window in use have jobs under way, but never past the
@@ -287,13 +311,15 @@ impl App {
         ];
 
         // 6. draw
-        let area: f32 = self.windows.iter().map(|w| w.painted.draws().1).sum();
+        self.visible.clear();
+        for &session in self.router.order().iter().rev() {
+            let Some(i) = index_of(&self.windows, session) else { continue };
+            let w = &mut self.windows[i];
+            w.covered = !self.visible.add(i, w.painted.at(), w.painted.draws(), size);
+        }
         let windows = &self.windows;
-        let content = self.router.order().iter().filter_map(|&session| {
-            let painted = &windows[index_of(windows, session)?].painted;
-            Some((painted.table()?, painted.draws().0))
-        });
-        let cost = gfx.draw(surface, content, area, &overlay, size);
+        let content = self.visible.windows().filter_map(|(i, draws)| Some((windows[i].painted.table()?, draws)));
+        let cost = gfx.draw(surface, content, self.visible.area(), &overlay, size);
         self.deadline.observe_draw(drawing.elapsed());
         self.total_frames += 1;
         self.stats.frames += 1;
@@ -379,7 +405,7 @@ impl App {
         let clients = self.windows.iter().take(LISTED);
         let clients: Vec<String> = clients.map(|w| format!("{}:pid={},seq={}", w.session, w.pid, w.seq)).collect();
         info!(
-            "stats: fps={:.1} frame_ms avg={:.2} max={:.2} slow={} | cpu_us work avg={} max={} | acquire_max={}us present_max={}us | updates={} waited={} active={} windows={} clients=[{}]",
+            "stats: fps={:.1} frame_ms avg={:.2} max={:.2} slow={} | cpu_us work avg={} max={} | acquire_max={}us present_max={}us | updates={} waited={} active={} windows={} covered={} clients=[{}]",
             fps,
             st.interval_sum_us as f64 / n as f64 / 1000.0,
             st.interval_max_us as f64 / 1000.0,
@@ -392,6 +418,7 @@ impl App {
             st.waited,
             self.router.active().unwrap_or(0),
             self.windows.len(),
+            self.windows.iter().filter(|w| w.covered).count(),
             clients.join(" "),
         );
         info!(
@@ -497,6 +524,7 @@ impl ApplicationHandler for App {
                     self.input(Input::Move((position.x / sf) as f32, (position.y / sf) as f32));
                 }
             }
+            WindowEvent::ModifiersChanged(m) => self.router.set_mover(m.state().alt_key()),
             WindowEvent::CursorLeft { .. } => self.input(Input::Leave),
             WindowEvent::MouseInput { state, button, .. } => {
                 let down = state == ElementState::Pressed;

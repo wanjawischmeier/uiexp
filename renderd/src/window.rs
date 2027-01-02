@@ -29,6 +29,7 @@ pub struct Window {
     rect: LRect, // on the surface
     scale: f32,  // 0 until the window has a place
     moved: bool, // the surface does not show the new place yet
+    pub covered: bool, // nothing of it could be seen in the last frame
     newest_drag: NewestDrag,
     inbox: SceneInbox,
     placed: Vec<Placed>,       // boxes of the current scene version
@@ -73,6 +74,7 @@ impl Window {
             rect: LRect::default(),
             scale: 0.0,
             moved: false,
+            covered: false,
             newest_drag,
             inbox,
             placed: Vec::new(),
@@ -100,10 +102,9 @@ impl Window {
         }
     }
 
-    /// Whether this point of the surface is in the window.
-    pub fn contains(&self, x: f32, y: f32) -> bool {
-        let r = self.rect;
-        x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+    /// Where the window is on the surface, if it has a place.
+    pub fn rect(&self) -> Option<LRect> {
+        (self.scale != 0.0).then_some(self.rect)
     }
 
     /// Queue an event for the next frame. Its position is on the surface.
@@ -344,10 +345,11 @@ impl Window {
     pub fn post_jobs(&mut self, budget: Duration, worker: &LayoutWorker) {
         let Some(scene) = self.scene.as_ref().filter(|_| self.needs_submit) else { return };
         if let Some(mut post) = worker.post() {
-            let (session, text) = (self.session, &self.text);
+            let (session, text, covered) = (self.session, &self.text, self.covered);
             let reorders = self.runtime.edits.reorders();
             self.cache.requests(scene, &self.placed, |region, inputs, visible| {
                 let posted = Instant::now();
+                let visible = visible && !covered;
                 let scene = scene.clone();
                 let reorders = reorders.clone();
                 let text = text.clone();

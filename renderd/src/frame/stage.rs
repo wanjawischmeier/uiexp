@@ -76,8 +76,8 @@ impl Stage {
 
     /// What is on screen, in paint order.
     pub fn drawn(&self) -> Vec<Drawn> {
-        let (draws, _) = self.painted.draws();
-        let instances = draws.iter().flat_map(|d| &self.page[d.start as usize..d.end as usize]);
+        let draws = self.painted.draws();
+        let instances = draws.iter().flat_map(|(d, _)| &self.page[d.start as usize..d.end as usize]);
         instances
             .filter(|i| i.rect[2] > 0.0)
             .map(|i| {

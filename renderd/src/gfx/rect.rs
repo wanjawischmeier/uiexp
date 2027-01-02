@@ -40,6 +40,11 @@ impl Rect {
     pub fn shows(&self) -> bool {
         self.color[3] > 0.0 || (self.border_width > 0.0 && self.border_color[3] > 0.0)
     }
+
+    /// Whether nothing shines through anywhere.
+    pub fn opaque(&self) -> bool {
+        self.color[3] >= 1.0 && self.radius <= 0.0 && self.border_width <= 0.0
+    }
 }
 
 /// How much of the rect x, y, w, h is left after clipping to `clip` and to a surface.

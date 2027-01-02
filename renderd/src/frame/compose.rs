@@ -9,7 +9,7 @@
 //! What a window may draw is limited by area, so that overlapping boxes cannot keep the GPU
 //! busy for longer than a frame.
 
-use super::{ladder::Rung, RegionCache};
+use super::{cover::{common, size, Extent}, ladder::Rung, RegionCache};
 use crate::gfx::{drawn_area, rgba8, Draw, Entry, Instance, Range, Ranges, Rect, Table, Uploads, Write, MAX_RECTS, MAX_SLOTS, NO_CLIP};
 use crate::layout::{intersect, Clip, Placed, Scaffold};
 use crate::scene::{channels, Change, Edits, Handle, SceneVersion};
@@ -279,8 +279,7 @@ pub struct Painted {
     lifted: HashMap<(Handle, Handle), (u32, u64)>, // region and node in it -> slot, pass
     boxes: Option<Range>,
     boxes_written: u64, // hash
-    draws: Vec<Draw>,   // in paint order
-    area: f32,
+    draws: Vec<(Draw, Extent)>, // in paint order
     eases: HashMap<Handle, Ease>,
     now: Option<Instant>,   // of this compose
     eased: Option<Instant>, // of the last one
@@ -291,9 +290,14 @@ pub struct Painted {
 }
 
 impl Painted {
-    /// What to draw, in order, and the area it covers in px².
-    pub fn draws(&self) -> (&[Draw], f32) {
-        (&self.draws, self.area)
+    /// What to draw, in order.
+    pub fn draws(&self) -> &[(Draw, Extent)] {
+        &self.draws
+    }
+
+    /// Where the window is on the surface.
+    pub fn at(&self) -> &Entry {
+        &self.slots.entries[0]
     }
 
     /// None if nothing has been composed, or if there was no room.
@@ -441,7 +445,7 @@ struct Span {
 #[derive(Clone, Copy)]
 struct Piece {
     draw: Draw,
-    area: f32, // px²
+    extent: Extent,
 }
 
 #[derive(Default)]
@@ -469,14 +473,14 @@ impl Work {
         self.spans.clear();
     }
 
-    fn draw(&mut self, raised: bool, draw: Draw, area: f32) {
+    fn draw(&mut self, raised: bool, draw: Draw, extent: Extent) {
         let list = if raised { &mut self.raised } else { &mut self.normal };
         match list.last_mut() {
-            Some(last) if last.draw.joins(&draw) && last.area + area <= self.grain => {
+            Some(last) if last.draw.joins(&draw) && last.extent.area + extent.area <= self.grain => {
                 last.draw.end = draw.end;
-                last.area += area;
+                last.extent.join(&extent);
             }
-            _ => list.push(Piece { draw, area }),
+            _ => list.push(Piece { draw, extent }),
         }
     }
 }
@@ -622,8 +626,10 @@ impl Composer<'_> {
         }
         // counted from the first box; `finish` knows where that is
         self.work.boxes.push(Instance::rect(rect, entries.len() - 1));
-        let area = covered(&[rect.x, rect.y, rect.w, rect.h], &entry, self.surface);
-        self.work.draw(lift.raised, Draw { page: BOXES, start: index, end: index + 1 }, area);
+        let bounds = seen(&[rect.x, rect.y, rect.w, rect.h], &entry, self.surface);
+        let cover = if rect.opaque() { bounds } else { [0.0; 4] };
+        let draw = Draw { page: BOXES, start: index, end: index + 1 };
+        self.work.draw(lift.raised, draw, Extent { bounds, cover, area: size(bounds) });
     }
 
     /// The content of the region whose box was added last. `exact`: it is laid out as the
@@ -665,7 +671,8 @@ impl Composer<'_> {
             let (page, start) = (range.page, range.start);
             if self.work.spans.is_empty() && r.area <= self.work.grain {
                 let draw = Draw { page, start, end: start + len as u32 };
-                self.work.draw(lift.raised, draw, r.area);
+                let bounds = common(self.out.slots.entries[r.slot as usize].clip, [0.0, 0.0, self.surface.0, self.surface.1]);
+                self.work.draw(lift.raised, draw, Extent { bounds, cover: [0.0; 4], area: r.area });
             } else {
                 self.draw_apart(layout, range, r.slot, lift.raised);
             }
@@ -679,8 +686,9 @@ impl Composer<'_> {
         let (page, mut start) = (range.page, range.start);
         let (entries, surface) = (&self.out.slots.entries, self.surface);
         each(self.scene, self.looks, self.work, layout, slot, raised, |work, raised, instance| {
-            let area = covered(&instance.rect, &entries[instance.entry()], surface);
-            work.draw(raised, Draw { page, start, end: start + 1 }, area);
+            let bounds = seen(&instance.rect, &entries[instance.entry()], surface);
+            let extent = Extent { bounds, cover: [0.0; 4], area: size(bounds) };
+            work.draw(raised, Draw { page, start, end: start + 1 }, extent);
             start += 1;
         });
     }
@@ -801,11 +809,9 @@ impl Composer<'_> {
             }
         }
         // what is on top is what the user is holding, so it comes first here
-        let limit = MAX_AREA * work.grain;
-        let mut left = limit;
+        let mut left = MAX_AREA * work.grain;
         let raised = take(&work.raised, &mut left);
         let normal = take(&work.normal, &mut left);
-        out.area = limit - left;
         if normal.len() + raised.len() < work.normal.len() + work.raised.len() && !out.warned {
             out.warned = true;
             warn!("a window draws more than {MAX_AREA} times its area; the rest is left out");
@@ -821,8 +827,11 @@ impl Composer<'_> {
                 draw = Draw { page: range.page, start: range.start + draw.start, end: range.start + draw.end };
             }
             match out.draws.last_mut() {
-                Some(last) if last.joins(&draw) => last.end = draw.end,
-                _ => out.draws.push(draw),
+                Some((last, extent)) if last.joins(&draw) => {
+                    last.end = draw.end;
+                    extent.join(&piece.extent);
+                }
+                _ => out.draws.push((draw, piece.extent)),
             }
         }
     }
@@ -831,9 +840,9 @@ impl Composer<'_> {
 /// The first pieces, as far as `left` goes.
 fn take<'a>(pieces: &'a [Piece], left: &mut f32) -> &'a [Piece] {
     let fits = pieces.iter().take_while(|p| {
-        let fits = p.area <= *left;
+        let fits = p.extent.area <= *left;
         if fits {
-            *left -= p.area;
+            *left -= p.extent.area;
         }
         fits
     });
@@ -841,9 +850,10 @@ fn take<'a>(pieces: &'a [Piece], left: &mut f32) -> &'a [Piece] {
     &pieces[..n]
 }
 
-/// How much of the window a rect with this entry covers, px².
-fn covered(&[x, y, w, h]: &[f32; 4], entry: &Entry, surface: (f32, f32)) -> f32 {
-    drawn_area([x + entry.offset[0], y + entry.offset[1], w, h], entry.clip, surface)
+/// Which part of the window a rect with this entry covers.
+fn seen(&[x, y, w, h]: &[f32; 4], entry: &Entry, surface: (f32, f32)) -> Clip {
+    let (x, y) = (x + entry.offset[0], y + entry.offset[1]);
+    common(common([x, y, x + w, y + h], entry.clip), [0.0, 0.0, surface.0, surface.1])
 }
 
 /// Call `f` for every instance of a region's content: each node and then its glyphs, in paint
@@ -1227,6 +1237,26 @@ mod tests {
             (rect.w, rect.h) = size;
         }
         assert_eq!(composed(&scene, 100.0, vec![full]).drawn().len(), 8);
+    }
+
+    #[test]
+    fn what_an_opaque_box_covers_is_not_drawn() {
+        let drawn = |alpha: f32, radius: f32| {
+            let mut root = row_root();
+            root.layout = proto::scene::LAYOUT_STACK;
+            let mut top = node(3, 1);
+            (top.color[3], top.radius) = (alpha, radius);
+            let scene = scene_of(&[root, node(2, 1), top, node(4, 2)]);
+            let stage = composed(&scene, 150.0, vec![content(&scene, &[(2, 2), (4, 2)], 150.0)]);
+            let mut visible = crate::frame::Visible::default();
+            let entry = Entry::new([20.0, 20.0], [20.0, 20.0, 170.0, 70.0]);
+            assert!(visible.add(0, &entry, stage.painted.draws(), (300.0, 300.0)));
+            let count = visible.windows().map(|(_, draws)| draws.len()).sum::<usize>();
+            count
+        };
+        assert_eq!(drawn(0.5, 0.0), 3); // root and region, its content, the box on top
+        assert_eq!(drawn(1.0, 4.0), 3);
+        assert_eq!(drawn(1.0, 0.0), 1);
     }
 
     #[test]

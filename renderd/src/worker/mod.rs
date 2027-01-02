@@ -59,7 +59,7 @@ pub struct Job {
     pub text: Arc<Mutex<WindowText>>, // of the same window
     pub region: Handle,
     pub inputs: Inputs,
-    pub visible: bool, // visible regions go first
+    pub visible: bool, // visible regions, of windows that are not covered, go first
     pub budget: Duration, // of a frame: a job that takes longer is slow
     pub scene: Arc<SceneVersion>,
     pub reorders: Arc<Vec<Reorder>>,

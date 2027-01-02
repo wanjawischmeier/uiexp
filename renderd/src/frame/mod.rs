@@ -2,6 +2,7 @@
 
 mod cache;
 mod compose;
+mod cover;
 mod deadline;
 mod ladder;
 #[cfg(test)]
@@ -11,6 +12,7 @@ mod view;
 
 pub use cache::RegionCache;
 pub use compose::{compose, Painted, Scratch};
+pub use cover::Visible;
 pub use deadline::Deadline;
 pub use ladder::Quiet;
 pub use stats::{Stats, RUNGS};

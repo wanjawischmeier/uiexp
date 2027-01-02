@@ -268,19 +268,24 @@ and the memory of a window is close to what it retains. Measure 100 small window
   until 8.2.
 
 **How it turned out:** the order is in `Router`, apart from `App::windows`. Closing the window
-with the focus gives it to the topmost of the others. A new window opens on top, but only gets
-the focus if none has it.
+with the focus gives it to the topmost of the others.
 
 ### Chunk 8.2: Moving and covering
 
-- Tiles go, and windows keep their own places. **Settle with me first:** where a new window goes
-  and how large it is, how one is moved before there are title bars, and whether a new one takes
-  the focus.
+- Tiles go, and windows keep their own places. **Settled:** new windows cascade, at 2/3 of the
+  surface's size. Alt and the left button move a window, from anywhere in it. A new window takes
+  the focus, unless a button is held: then it opens below the window in use.
 - Moving a window changes only the first entry of its table: `Window::arrange` and
   `Gfx::move_window` do that already if the size stays the same.
 - Skip windows and regions that are fully covered by opaque content. Be conservative: rounded
   corners and translucent fills cover nothing. Covered windows are still updated, last in line,
   so that they are current when uncovered.
+
+**How it turned out:** `frame/cover.rs` decides in every frame what to draw. A window may be
+covered by several others together, a draw only by a single box. Only boxes that the scaffold
+places cover anything, as the content of regions is not looked at. 48 px of a window always stay
+on the surface, and its top edge too. Nothing limits the area of many windows that overlap
+without covering each other: measure that in the stress test of 8.4.
 
 ### Chunk 8.3: Resizing and decorations
 
