@@ -311,6 +311,10 @@ button goes next to the close button: `part_at` in `desk.rs` and `Decor::compose
 - Over the budget, follow the table in section 2. Once the commits of a minimized window are
   no longer read, its ring fills up, `Client::commit` returns `Ok(false)` and the app retries.
   Resume reading when the window is restored.
+- **Settled:** the budget for all windows together is 512 MB, with an environment variable to
+  lower it for tests. Minimized windows come back in the simplest way that works, such as number
+  keys for their position: no bar or other lasting UI. Dock, taskbar, start menu and the like get
+  a design of their own first.
 - Repeat the M7 stress test with moving, overlapping and minimized windows.
 
 **Done when:** moving a window over others uploads no instances and posts no layout jobs, and

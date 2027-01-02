@@ -141,7 +141,8 @@ fn main() {
                 } else {
                     Box::new(model::Model::new(drop_timeout))
                 };
-                if let Err(e) = run(&mut client, &mut *demo, &format!("{name} #{}", client.session()), stall, on_close) {
+                let title = format!("{name} #{}", client.session());
+                if let Err(e) = run(&mut client, &mut *demo, &title, stall, on_close) {
                     warn!("session failed: {e:?}");
                 }
                 if let Some(why) = client.rejection() {
