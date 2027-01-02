@@ -365,3 +365,25 @@ These replace the earlier op list, output table and state variables.
 - **One slot** carries all that the app places by: container sizes and the running drag.
 - **Stale answers** lose their rects, except in a commit that acks something new: that is the app's final word on a drop and may not be repeated.
 - **Drop timeout** is set per behaviour by the app, off by default.
+
+## Rendering (milestone 6)
+
+- **The region is the unit of writing.** Its instances are written as a whole or not at all. What decides is a small key: layout, paint revision, edits, and which nodes are lifted. There are no per-instance diffs.
+- **Paint has a revision of its own,** because it needs no layout job. A commit that only changes words changes nothing on screen until the new layout is there, so it causes no write either.
+- **Moving is a table entry.** Offsets are on physical pixels, or text blurs.
+- **Hidden nodes are written with zero size,** so showing one never needs another range.
+- **Pages have a fixed size** that holds the largest region the caps allow. They are shared, so their size does not count per window.
+- **Without room in any page,** content is missing until the next page is there. One empty page is kept ready, so this should not happen.
+- **The area limit** is counted exactly for boxes, lifted nodes and regions that cover more than the window, and within the region's box for all others. What is left out still takes input.
+- **GPU time** comes from timestamp queries some frames late and counts in the deadline like the CPU cost of drawing.
+
+## Input view (milestone 6)
+
+- **Input reads the last composed frame,** not the newest layouts, which may have arrived since. Both share the layouts, and the last one to let go has them freed on a worker.
+- **Skeletons and old content** leave input to their region.
+
+## Text per window (milestone 6)
+
+- **Only new glyphs are uploaded,** in the order they were made. A result arrives after all glyphs it refers to.
+- **After an atlas is cleared,** new glyphs wait until content that uses them has arrived, as they replace glyphs still on screen. For the same reason a window keeps its pages until it closes.
+- **Glyphs too large for a page** are rasterized smaller and stretched.

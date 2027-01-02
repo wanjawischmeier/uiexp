@@ -1,15 +1,17 @@
 # renderd handoff: milestones 6-8
 
-Milestone 5 is done. This file plans the renderer redesign (M6), multiple clients (M7) and
-window management (M8).
+Milestones 5 and 6 are done. This file planned the renderer redesign (M6), and plans multiple
+clients (M7) and window management (M8). Section 3 is kept for reference; `ARCHITECTURE.md` and
+`DECISIONS.md` say how M6 turned out.
 
 Repo `wanjawischmeier/uiexp`, branch **`engine-refactor`** (not `main`). `ARCHITECTURE.md`
 describes the code as it is, `DECISIONS.md` the reasons, `renderd-handoff.md` the original
 design. Where they disagree with this file, this file wins. Read `ARCHITECTURE.md` and this
 file first, then the source sections your current chunk needs.
 
-Line-level claims about the code were true when M5 was finished. Sizes are computed from the
-source and nothing here has been measured yet. Check before building on them.
+Line-level claims about the code were true when M5 was finished. Nothing has been measured on
+the target hardware yet, so the caps, the area limit and the page sizes are still guesses. Check
+before building on them.
 
 ## 1. How to work with me
 
@@ -213,6 +215,9 @@ One window per connection through M8, so the wire needs no window id.
 - Accept more than one client; the newest no longer replaces the others. Tile the windows.
 - Each window has an origin, a size and a clip, applied through the position table. Glyphs stay
   on physical pixels.
+- **Position table.** There is one, for one window, sized by the caps (135 KB). Instances hold
+  absolute indices into it, so each window needs a block that stays in place. Settle the size of
+  the blocks: most windows need a few dozen entries.
 - Route input to the window under the pointer, in its coordinates. Publish the pointer only to
   that window. Keys go to the last clicked window until M8 brings real focus.
 - Write shared memory only where something changed. Hidden windows get no frame work.

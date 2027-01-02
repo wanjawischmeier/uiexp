@@ -258,7 +258,11 @@ impl App {
         stats.draws_max = stats.draws_max.max(cost.draws);
         stats.instances_max = stats.instances_max.max(cost.instances);
         stats.area_max = stats.area_max.max(cost.area);
-        gfx.gpu_times(|us| stats.gpu.add(us));
+        let deadline = &mut self.deadline;
+        gfx.gpu_times(|us| {
+            stats.gpu.add(us);
+            deadline.observe_gpu(Duration::from_micros(us));
+        });
     }
 
     fn update_refresh_rate(&mut self) {

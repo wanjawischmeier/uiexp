@@ -60,6 +60,7 @@ their rects; their contents are ordinary flex layout.
 | render (winit, `SCHED_FIFO`) | input, behaviours, scaffold solve, compose, draw |
 | ingest, one per client | decode, validate and apply commits |
 | 3 layout workers | Taffy and text, one job per region |
+| GPU pages | makes and frees instance pages |
 | IPC accept and watch | handshake, detach |
 
 The render thread takes no lock that another thread can hold for long, and large objects
@@ -71,10 +72,34 @@ logical px.
 1. Acquire the surface, then take the newest scene and the finished layout results.
 2. Handle queued input against the last composed frame, and run active behaviours.
 3. Solve the scaffold if boxes changed; post jobs for regions whose inputs changed.
-4. Wait for visible regions until the deadline (refresh period - recent draw cost - a
+4. Wait for visible regions until the deadline (refresh period - recent CPU and GPU cost - a
    quarter period).
-5. Compose the draw list, upload, draw, present.
+5. Compose, upload what changed, draw, present.
 6. Publish window state and the intent.
+
+## Rendering
+
+Everything is a 32-byte **instance**, a rounded rect or a glyph, drawn by one pipeline strictly
+in paint order. An instance refers to an entry of the **position table**, which holds an offset
+and a clip.
+
+- The content of each region is a range of instances in region-local coordinates, in one of a
+  few fixed-size GPU **pages**. It is written again only when its layout, paint, edits or set
+  of lifted nodes change. Hidden nodes keep their place with zero size.
+- The boxes the scaffold places, skeletons and barriers share one range of the window.
+- A dragged or easing node has its own table entry, so moving it changes only that. A raised
+  one is left out of its region's draw and drawn last.
+- A window draws at most `MAX_AREA` times its own area. Raised nodes come first in that count,
+  then the others in paint order. The rest is not drawn.
+- New pages are made on a thread of their own, ahead of need.
+
+Input does not read any of this. `frame/view.rs` keeps the boxes, layouts and visibility of the
+last composed frame, with every node in its slot.
+
+**Text:** the fonts are shared. Each window has its own shaping cache and atlas pages, taken from
+a common pool, with a lock that only the workers take. Workers send new glyph bitmaps to the
+render thread, and there is no copy of the atlas on the CPU. When a window's pages are full, its
+atlas is cleared and its regions are laid out again.
 
 ## Fallbacks
 
@@ -131,15 +156,15 @@ A container with `ease` lets its children glide to new positions, visually only.
 | `scene/` | store, apply, ingest, edits, order previews, instances |
 | `layout/` | scaffold solve; Taffy |
 | `worker/` | the pool and its mailbox |
-| `frame/` | region cache, ladder, compose, deadline, stats |
+| `frame/` | region cache, ladder, compose, view for input, deadline, stats |
 | `input/` | hit-testing and the behaviour runtime |
 | `text/`, `gfx/` | shaping and atlas; wgpu |
 | `ipc/`, `platform/` | socket; realtime setup and signals |
 
 ## Limits
 
-Caps are in `proto/src/caps.rs` and are rough guesses. Among them: 1024 nodes, 64 regions,
-8 app-placed containers, 64 texts of 120 bytes, 64 behaviours, 8 unacked instances.
+Caps are in `proto/src/caps.rs` and are rough guesses. Among them: 2048 nodes, 64 regions,
+8 app-placed containers, 256 texts of 120 bytes, 64 behaviours, 8 unacked instances.
 
 Known gaps: one client and one window; hit-testing uses layout slots, so a held or easing
 node is not hit where it is drawn; a held card keeps its window position if the window is

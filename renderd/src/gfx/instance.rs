@@ -81,7 +81,6 @@ impl Instance {
         }
     }
 
-    #[cfg(test)]
     pub fn entry(&self) -> usize {
         (self.refs & ((1 << ENTRY_BITS) - 1)) as usize
     }

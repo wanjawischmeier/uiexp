@@ -15,13 +15,14 @@ pub const MAX_INSTANCES: usize = 8; // template instances the app has not acked 
 pub const RESERVED_ID: u32 = 0x8000_0000; // the ids renderd gives to instances start here
 
 // scene
-pub const MAX_NODES: usize = 1024;
-pub const MAX_PATCHES: usize = 2048;
+pub const MAX_NODES: usize = 2048;
+pub const MAX_PATCHES: usize = 4096;
 pub const MAX_DEPTH: usize = 64;
-pub const MAX_TEXTS: usize = 64;
+pub const MAX_TEXTS: usize = 256;
 pub const MAX_TEXT_BYTES: usize = 120;
 pub const MAX_REGIONS: usize = 64;
 pub const MAX_PLACED: usize = 8; // app-placed containers
+pub const MAX_AREA: f32 = 8.0; // drawn by a window, as a multiple of its size; the rest is left out
 
 // scaffold
 pub const MAX_SIZE: f32 = 1.0e6; // any length, logical px

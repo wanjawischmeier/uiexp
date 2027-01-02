@@ -30,6 +30,7 @@ pub(super) struct Entry {
 pub struct SceneVersion {
     pub(super) seq: u64,
     pub(super) ack_seq: u64,
+    pub(super) paint_seq: u64,
     pub(super) generation: u64,
     pub(super) index: Arc<HashMap<NodeId, usize>>,
     pub(super) chunks: Vec<Arc<Vec<Option<Entry>>>>,
@@ -42,6 +43,9 @@ pub struct SceneVersion {
 impl SceneVersion {
     pub fn seq(&self) -> u64 { self.seq }
     pub fn ack_seq(&self) -> u64 { self.ack_seq }
+    /// The last commit after which something may look different in the same layout. New words
+    /// alone don't count: they need a new one.
+    pub fn paint_seq(&self) -> u64 { self.paint_seq }
     pub fn root(&self) -> Option<NodeId> { self.root }
     pub fn node(&self, id: NodeId) -> Option<&WireNode> {
         Some(&self.entry(id)?.node)

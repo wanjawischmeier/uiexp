@@ -23,10 +23,9 @@ use crate::gfx::{Rect, NO_CLIP};
 use std::{collections::HashMap, ops::Range, sync::Arc};
 use unicode_bidi::BidiInfo;
 
-pub const MAX_GLYPHS: usize = 8192; // of a window
+pub const MAX_GLYPHS: usize = MAX_TEXTS * MAX_TEXT_BYTES; // of a window
 pub const MAX_RUN_GLYPHS: usize = 256; // glyphs per text node (shaping output is truncated)
 const MAX_FONTS: usize = 6;
-const _: () = assert!(MAX_GLYPHS >= MAX_TEXTS * MAX_TEXT_BYTES);
 const WRAP_EPS: f32 = 0.05; // float slack so a measured width never re-wraps itself
 
 mod atlas;

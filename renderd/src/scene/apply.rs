@@ -38,6 +38,7 @@ impl SceneVersion {
         let mut dirty: Vec<(NodeId, bool)> = Vec::new();
         // (node, whether it is its text that has another colour)
         let mut repainted: Vec<(NodeId, bool)> = Vec::new();
+        let mut paint = false; // something may look different, whatever its layout
         let mut listening: Vec<u32> = Vec::new(); // behaviours set by this commit
         for patch in &commit.patches {
             match *patch {
@@ -58,12 +59,14 @@ impl SceneVersion {
                     });
                     next.attach(node.id, node.parent, before)?;
                     dirty.push((node.id, false));
+                    paint = true; // it may take over an instance
                     if node.parent == NO_NODE { next.root = Some(node.id); }
                 }
                 Patch::Remove { node } => {
                     let parent = next.entry(node).ok_or(ApplyError::Missing(node))?.node.parent;
                     next.detach(node, parent)?;
                     dirty.push((parent, false));
+                    paint = true;
                     if next.root == Some(node) { next.root = None; }
                     let mut pending = vec![node];
                     while let Some(id) = pending.pop() {
@@ -89,6 +92,7 @@ impl SceneVersion {
                     next.entry_mut(node).ok_or(ApplyError::Missing(node))?.node.parent = parent;
                     next.attach(node, parent, before)?;
                     dirty.extend([(old_parent, false), (parent, false)]);
+                    paint = true;
                     // a region that only changes its place in the scaffold keeps its content
                     let in_scaffold = |id| next.node(id).is_some_and(|n| n.is_scaffold());
                     if !(in_scaffold(old_parent) && in_scaffold(parent)) {
@@ -100,6 +104,7 @@ impl SceneVersion {
                     let old = entry.node;
                     if old.parent != node.parent { return Err(ApplyError::Structure); }
                     entry.node = node;
+                    paint |= old != node;
                     // compose takes paint from the newest scene: it needs no new layout
                     if same_apart_from_paint(&old, &node) {
                         if old != node {
@@ -122,6 +127,7 @@ impl SceneVersion {
                     if entry.text != text {
                         let recolored = matches!((entry.text, text),
                             (Some(a), Some(b)) if a == WireText { color: a.color, ..b });
+                        paint |= entry.text.map(|t| t.color) != text.map(|t| t.color);
                         entry.text = text;
                         if recolored {
                             repainted.push((node, true));
@@ -219,6 +225,9 @@ impl SceneVersion {
         }
         for (id, text) in repainted {
             next.stamp_paint(id, text, commit.seq);
+        }
+        if paint {
+            next.paint_seq = commit.seq;
         }
         next.seq = commit.seq;
         next.ack_seq = commit.ack_seq;
@@ -414,6 +423,8 @@ mod tests {
         assert_eq!(painted(Patch::SetNode { node: wide }), [2, 1]);
         assert_eq!(painted(Patch::SetNode { node: paint }), [1, 1]); // its own box is not among them
         assert_eq!(painted(Patch::SetNode { node: child }), [1, 1]);
+        let anything = |patch| first.apply(&commit(2, vec![patch])).unwrap().paint_seq();
+        assert_eq!([lit, paint, wide, child].map(|node| anything(Patch::SetNode { node })), [2, 2, 2, 1]);
     }
 
     #[test]

@@ -5,14 +5,18 @@
 //! It is written again only if something it is made from changes; moving, easing and dragging
 //! only change the position table. The boxes the scaffold places, with skeletons and barriers,
 //! share one range of the window.
+//!
+//! What a window may draw is limited by area, so that overlapping boxes cannot keep the GPU
+//! busy for longer than a frame.
 
 use super::{ladder::Rung, RegionCache};
 use crate::gfx::{drawn_area, rgba8, Draw, Entry, Instance, Range, Ranges, Rect, Uploads, Write, MAX_RECTS, MAX_SLOTS, NO_CLIP};
 use crate::layout::{intersect, Clip, Placed, Scaffold};
 use crate::scene::{channels, Change, Edits, Handle, SceneVersion};
 use crate::worker::RegionLayout;
+use log::warn;
 use proto::{
-    caps::{MAX_NODES, MAX_REGIONS},
+    caps::{MAX_AREA, MAX_NODES, MAX_REGIONS},
     program::NodeId,
     scene::{WireNode, FLAG_EASE},
 };
@@ -61,23 +65,25 @@ struct Look {
 #[derive(Default)]
 struct Looks {
     nodes: HashMap<Handle, Look>,
-    lifting: Vec<Handle>,      // with `at` or `raise`
-    regions: Vec<(Handle, u64)>, // a hash of the edits to each region's content, other than lifting
-    all: u64,                  // of all of them
+    lifting: Vec<Handle>,          // with `at` or `raise`
+    visual: Vec<(Handle, Visual)>, // all other edits
+    regions: Vec<(Handle, u64)>,   // a hash of those to each region's content
 }
+
+type Visual = (u8, [u8; 4]); // what is changed, and to what
 
 impl Looks {
     fn read(&mut self, scene: &SceneVersion, edits: &Edits) {
         self.nodes.clear();
         self.lifting.clear();
+        self.visual.clear();
         self.regions.clear();
-        self.all = 0;
         for (node, change) in edits.each() {
             if matches!(change, Change::Size(_)) {
                 continue;
             }
             let look = self.nodes.entry(node).or_default();
-            let visual = match change {
+            let visual: Visual = match change {
                 Change::Color(c) => {
                     look.color = Some(channels(c));
                     (0, c)
@@ -101,12 +107,12 @@ impl Looks {
                     continue;
                 }
             };
-            self.all = hash((self.all, node, visual));
+            self.visual.push((node, visual));
             // a region's own box is not part of its content
             let Some(region) = scene.region_of(node.id).filter(|&r| r != node) else { continue };
             match self.regions.iter_mut().find(|r| r.0 == region) {
                 Some((_, key)) => *key = hash((*key, node, visual)),
-                None => self.regions.push((region, hash((node, visual)))),
+                None => self.regions.push((region, hash((0u64, node, visual)))),
             }
         }
     }
@@ -117,6 +123,13 @@ impl Looks {
 
     fn of_region(&self, region: Handle) -> u64 {
         self.regions.iter().find(|r| r.0 == region).map_or(0, |r| r.1)
+    }
+
+    /// The same for a layout that may not have the nodes the region has now.
+    fn of_layout(&self, layout: &RegionLayout) -> u64 {
+        let inside = |node: Handle| layout.nodes.iter().skip(1).any(|n| n.handle == node);
+        let visual = self.visual.iter().filter(|e| inside(e.0));
+        visual.fold(0, |key, &(node, visual)| hash((key, node, visual)))
     }
 
     /// Nodes that are gone from the scene are not hidden.
@@ -207,13 +220,24 @@ pub struct Key {
     instances: Option<u64>, // copies of templates follow those, which have no revision
 }
 
+/// While all of this stays the same, so does the look of a region's content, whether the
+/// layout is up to date or not. Text that changes makes it outdated, but not different.
+#[derive(Clone, Copy, PartialEq)]
+struct Calm {
+    layout: u64, // serial
+    paint_seq: u64,
+    edits: u64,
+    instances: Option<u64>,
+}
+
 struct Region {
     slot: u32, // of the position table
+    calm: Option<Calm>, // as of the last compose
     range: Option<Range>,
     written: Option<(Key, u64)>, // what is in the range; the second one is for lifted nodes
     scanned: Option<Key>,        // what `eased` is for
     eased: Vec<(u32, u32)>,      // easing containers in the content, each with its visible children
-    area: f32,                   // covered by the instances, px²
+    area: f32, // covered by the instances, px², as far as they are within the region's box
     pass: u64,
 }
 
@@ -252,6 +276,7 @@ pub struct Painted {
     eased: Option<Instant>, // of the last one
     moving: bool,           // something is on its way to its slot
     starved: bool,          // something had no room in any page
+    warned: bool,           // that it draws too much
     pass: u64,
 }
 
@@ -298,8 +323,9 @@ impl Painted {
             if let Some(region) = self.regions.get_mut(&handle) {
                 region.pass = pass;
             } else if let Some(slot) = slots.take() {
-                let (range, written, scanned, eased) = (None, None, None, Vec::new());
-                self.regions.insert(handle, Region { slot, range, written, scanned, eased, area: 0.0, pass });
+                let (calm, range, written, scanned) = (None, None, None, None);
+                let region = Region { slot, calm, range, written, scanned, eased: Vec::new(), area: 0.0, pass };
+                self.regions.insert(handle, region);
             }
         }
         self.regions.retain(|_, region| {
@@ -394,12 +420,20 @@ struct Span {
     lift: Lift,
 }
 
+/// Something to draw, all of it or nothing.
+#[derive(Clone, Copy)]
+struct Piece {
+    draw: Draw,
+    area: f32, // px²
+}
+
 #[derive(Default)]
 struct Work {
     uploads: Uploads,
     boxes: Vec<Instance>,
-    normal: Vec<Draw>,
-    raised: Vec<Draw>, // drawn after all others
+    grain: f32, // pieces cover at most this, if they can be divided
+    normal: Vec<Piece>,
+    raised: Vec<Piece>, // drawn after all others
     open: Vec<Open>,
     roots: Vec<(u32, u32)>, // nodes that may be lifted, with the easing container they are in
     spans: Vec<Span>,       // in paint order; they nest
@@ -418,12 +452,14 @@ impl Work {
         self.spans.clear();
     }
 
-    fn draw(&mut self, raised: bool, page: u32, start: u32, end: u32) {
+    fn draw(&mut self, raised: bool, draw: Draw, area: f32) {
         let list = if raised { &mut self.raised } else { &mut self.normal };
         match list.last_mut() {
-            _ if start >= end => {}
-            Some(last) if (last.page, last.end) == (page, start) => last.end = end,
-            _ => list.push(Draw { page, start, end }),
+            Some(last) if last.draw.joins(&draw) && last.area + area <= self.grain => {
+                last.draw.end = draw.end;
+                last.area += area;
+            }
+            _ => list.push(Piece { draw, area }),
         }
     }
 }
@@ -475,19 +511,21 @@ pub fn compose(
     looks.read(scene, edits);
     let looks: &Looks = looks;
     work.clear();
+    let surface = placed.first().map_or((0.0, 0.0), |root| (root.rect.w, root.rect.h));
+    work.grain = surface.0 * surface.1;
     let dt = match (out.eased, out.now) {
         (Some(last), Some(now)) => now.saturating_duration_since(last).as_secs_f32(),
         _ => 0.0,
     };
     out.eased = out.now;
     out.pass += 1;
-    (out.moving, out.starved, out.area) = (false, false, 0.0);
+    (out.moving, out.starved) = (false, false);
     out.retain(scene, placed, ranges);
     let mut c = Composer {
         scene,
         looks,
         scale,
-        surface: placed.first().map_or((0.0, 0.0), |root| (root.rect.w, root.rect.h)),
+        surface,
         keep: (-dt / EASE_SECONDS).exp(),
         instances: (edits.instances().len() > 0).then(|| scene.seq()),
         work,
@@ -567,9 +605,8 @@ impl Composer<'_> {
         }
         let id = MAX_SLOTS + entries.len() - 1;
         self.work.boxes.push(Instance::rect(rect, id));
-        self.work.draw(lift.raised, BOXES, index, index + 1);
-        let drawn = [rect.x + entry.offset[0], rect.y + entry.offset[1], rect.w, rect.h];
-        self.out.area += drawn_area(drawn, entry.clip, self.surface);
+        let area = covered(&[rect.x, rect.y, rect.w, rect.h], &entry, self.surface);
+        self.work.draw(lift.raised, Draw { page: BOXES, start: index, end: index + 1 }, area);
     }
 
     /// The content of the region whose box was added last. `exact`: it is laid out as the
@@ -578,17 +615,18 @@ impl Composer<'_> {
     fn add_content(&mut self, at: &Placed, region: Handle, layout: &RegionLayout, exact: bool, lift: &Lift) {
         // taken out while it is worked on
         let Some(mut r) = self.out.regions.remove(&region) else { return };
-        let key = Key {
-            layout: layout.serial,
-            exact,
-            // nodes of an older layout may be elsewhere now, so anything can matter
-            paint: if exact { self.scene.paint_revision(at.id).unwrap_or(0) } else { self.scene.seq() },
-            edits: if exact { self.looks.of_region(region) } else { self.looks.all },
-            instances: self.instances,
-        };
-        if r.scanned != Some(key) {
-            self.find_eased(layout, &mut r.eased);
-            r.scanned = Some(key);
+        let (paint_seq, instances) = (self.scene.paint_seq(), self.instances);
+        let edits = if exact { self.looks.of_region(region) } else { self.looks.of_layout(layout) };
+        let calm = Some(Calm { layout: layout.serial, paint_seq, edits, instances });
+        if r.calm != calm {
+            r.calm = calm;
+            // nodes of an older layout may be elsewhere now, so any change can matter
+            let paint = if exact { self.scene.paint_revision(at.id).unwrap_or(0) } else { paint_seq };
+            let key = Some(Key { layout: layout.serial, exact, paint, edits, instances });
+            if r.scanned != key {
+                self.find_eased(layout, &mut r.eased);
+                r.scanned = key;
+            }
         }
         let clip = intersect(at.clip, at.rect);
         self.find_spans(at, region, layout, &r.eased, lift, clip);
@@ -596,39 +634,38 @@ impl Composer<'_> {
 
         let len = layout.nodes.len().saturating_sub(1) + layout.glyphs.glyphs.len();
         let lifted = self.work.spans.iter().fold(0, |key, s| hash((key, s.node, s.slot)));
-        if r.written != Some((key, lifted)) {
+        let wanted = r.scanned.map(|key| (key, lifted));
+        if r.written != wanted {
             r.written = None;
             if self.ranges.fit(&mut r.range, len) {
                 r.area = self.write(layout, &r);
-                r.written = Some((key, lifted));
+                r.written = wanted;
             } else {
                 self.out.starved = true;
             }
         }
         if let (Some(_), Some(range)) = (r.written, &r.range) {
-            self.out.area += r.area;
-            self.draw_content(layout, range, len as u32, lift.raised);
+            let (page, start) = (range.page, range.start);
+            if self.work.spans.is_empty() && r.area <= self.work.grain {
+                let draw = Draw { page, start, end: start + len as u32 };
+                self.work.draw(lift.raised, draw, r.area);
+            } else {
+                self.draw_apart(layout, range, r.slot, lift.raised);
+            }
         }
         self.out.regions.insert(region, r);
     }
 
-    /// All but the raised subtrees in place, those on top.
-    fn draw_content(&mut self, layout: &RegionLayout, range: &Range, len: u32, raised: bool) {
-        let (page, first) = (range.page, range.start);
-        let mut from = 0;
-        // if everything is raised, nothing is taken out
-        let spans = if raised { 0 } else { self.work.spans.len() };
-        for i in 0..spans {
-            let span = self.work.spans[i];
-            let (start, end) = (offset(layout, span.node as usize), offset(layout, span.end as usize));
-            // one inside another raised one is drawn with that
-            if span.lift.raised && start >= from {
-                self.work.draw(false, page, first + from, first + start);
-                self.work.draw(true, page, first + start, first + end);
-                from = end;
-            }
-        }
-        self.work.draw(raised, page, first + from, first + len);
+    /// Draw content in pieces: with lifted nodes, some of it is raised and may be anywhere,
+    /// and what covers a lot may have to be cut off.
+    fn draw_apart(&mut self, layout: &RegionLayout, range: &Range, slot: u32, raised: bool) {
+        let (page, mut start) = (range.page, range.start);
+        let (entries, surface) = (&self.out.slots.entries, self.surface);
+        each(self.scene, self.looks, self.work, layout, slot, raised, |work, raised, instance| {
+            let area = covered(&instance.rect, &entries[instance.entry()], surface);
+            work.draw(raised, Draw { page, start, end: start + 1 }, area);
+            start += 1;
+        });
     }
 
     /// The visible children of easing containers.
@@ -699,63 +736,22 @@ impl Composer<'_> {
         }
     }
 
-    /// Write a region's instances: each node and then its glyphs, in paint order. Hidden ones
-    /// take their place too. Returns the area they cover.
+    /// Write a region's instances. Returns the area they cover within its box.
     fn write(&mut self, layout: &RegionLayout, r: &Region) -> f32 {
-        let (scene, looks) = (self.scene, self.looks);
         let Some(range) = &r.range else { return 0.0 };
         let size = (layout.inputs.w, layout.inputs.h);
         let first = self.work.uploads.instances.len();
-        let mut runs = layout.glyphs.runs.iter().peekable();
-        let (mut area, mut shown_from, mut next) = (0.0, 0, 0);
-        self.work.inside.clear();
-        for (i, meta) in layout.nodes.iter().enumerate() {
-            if next < self.work.spans.len() && self.work.spans[next].node as usize == i {
-                self.work.around(i as u32);
-                self.work.inside.push(next);
-                next += 1;
-            }
-            let slot = self.work.around(i as u32).map_or(r.slot, |s| s.slot) as usize;
-            // the region's own box is not in here, but its text is
-            if i > 0 && i >= shown_from && looks.hides(scene, meta.handle) {
-                shown_from = layout.after(i);
-            }
-            let hidden = i < shown_from;
-            let current = scene.resolve(meta.handle);
-            let out = &mut self.work.uploads.instances;
-            if i > 0 {
-                let mut rect = layout.rects[i];
-                if let Some(n) = current {
-                    let look = looks.get(meta.handle);
-                    rect.color = look.and_then(|l| l.color).unwrap_or(n.color);
-                    rect.border_color = look.and_then(|l| l.border_color).unwrap_or(n.border_color);
-                    (rect.radius, rect.border_width) = (n.radius, n.border_width);
-                }
-                if hidden || !rect.shows() {
-                    out.push(Instance::EMPTY);
-                } else {
-                    out.push(Instance::rect(&rect, slot));
-                    area += drawn_area([rect.x, rect.y, rect.w, rect.h], NO_CLIP, size);
-                }
-            }
-            let Some(run) = runs.next_if(|run| run.node as usize == i) else { continue };
-            let color = current.and_then(|_| scene.text(meta.handle.id)).map_or(run.color, |t| t.color);
-            let color = rgba8(color);
-            for glyph in &layout.glyphs.glyphs[run.start as usize..run.end as usize] {
-                if hidden {
-                    out.push(Instance::EMPTY);
-                } else {
-                    out.push(Instance::glyph(glyph, color, slot));
-                    area += drawn_area(glyph.rect, NO_CLIP, size);
-                }
-            }
-        }
+        let mut area = 0.0;
+        each(self.scene, self.looks, self.work, layout, r.slot, false, |work, _, instance| {
+            area += drawn_area(instance.rect, NO_CLIP, size);
+            work.uploads.instances.push(instance);
+        });
         let instances = first..self.work.uploads.instances.len();
         self.work.uploads.writes.push(Write { page: range.page, start: range.start, instances });
         area
     }
 
-    /// Place the window's own range and put the draws together.
+    /// Place the window's own range and put the draws together, up to the area limit.
     fn finish(self) {
         let Composer { work, ranges, out, .. } = self;
         let pass = out.pass;
@@ -781,15 +777,95 @@ impl Composer<'_> {
                 work.uploads.writes.push(Write { page: range.page, start: range.start, instances });
             }
         }
+        // what is on top is what the user is holding, so it comes first here
+        let limit = MAX_AREA * work.grain;
+        let mut left = limit;
+        let raised = take(&work.raised, &mut left);
+        let normal = take(&work.normal, &mut left);
+        out.area = limit - left;
+        if normal.len() + raised.len() < work.normal.len() + work.raised.len() && !out.warned {
+            out.warned = true;
+            warn!("a window draws more than {MAX_AREA} times its area; the rest is left out");
+        }
         out.draws.clear();
-        for draw in work.normal.iter().chain(&work.raised) {
-            match &out.boxes {
-                _ if draw.page != BOXES => out.draws.push(*draw),
-                Some(Range { page, start, .. }) => {
-                    out.draws.push(Draw { page: *page, start: start + draw.start, end: start + draw.end });
-                }
-                None => {}
+        for piece in normal.iter().chain(raised) {
+            let mut draw = piece.draw;
+            if draw.page == BOXES {
+                let Some(range) = &out.boxes else { continue };
+                draw = Draw { page: range.page, start: range.start + draw.start, end: range.start + draw.end };
             }
+            match out.draws.last_mut() {
+                Some(last) if last.joins(&draw) => last.end = draw.end,
+                _ => out.draws.push(draw),
+            }
+        }
+    }
+}
+
+/// The first pieces, as far as `left` goes.
+fn take<'a>(pieces: &'a [Piece], left: &mut f32) -> &'a [Piece] {
+    let fits = pieces.iter().take_while(|p| {
+        let fits = p.area <= *left;
+        if fits {
+            *left -= p.area;
+        }
+        fits
+    });
+    let n = fits.count();
+    &pieces[..n]
+}
+
+/// How much of the window a rect with this entry covers, px².
+fn covered(&[x, y, w, h]: &[f32; 4], entry: &Entry, surface: (f32, f32)) -> f32 {
+    drawn_area([x + entry.offset[0], y + entry.offset[1], w, h], entry.clip, surface)
+}
+
+/// Call `f` for every instance of a region's content: each node and then its glyphs, in paint
+/// order, with whether it is raised. Hidden ones take their place too. `slot` and `raised` are
+/// for what is in none of the spans in `work`.
+fn each(
+    scene: &SceneVersion,
+    looks: &Looks,
+    work: &mut Work,
+    layout: &RegionLayout,
+    slot: u32,
+    raised: bool,
+    mut f: impl FnMut(&mut Work, bool, Instance),
+) {
+    let mut runs = layout.glyphs.runs.iter().peekable();
+    let (mut shown_from, mut next) = (0, 0);
+    work.inside.clear();
+    for (i, meta) in layout.nodes.iter().enumerate() {
+        let mut span = work.around(i as u32);
+        if work.spans.get(next).is_some_and(|s| s.node as usize == i) {
+            work.inside.push(next);
+            span = Some(work.spans[next]);
+            next += 1;
+        }
+        let (slot, raised) = span.map_or((slot, raised), |s| (s.slot, s.lift.raised));
+        // the region's own box is not in here, but its text is
+        if i > 0 && i >= shown_from && looks.hides(scene, meta.handle) {
+            shown_from = layout.after(i);
+        }
+        let hidden = i < shown_from;
+        let current = scene.resolve(meta.handle);
+        if i > 0 {
+            let mut rect = layout.rects[i];
+            if let Some(n) = current {
+                let look = looks.get(meta.handle);
+                rect.color = look.and_then(|l| l.color).unwrap_or(n.color);
+                rect.border_color = look.and_then(|l| l.border_color).unwrap_or(n.border_color);
+                (rect.radius, rect.border_width) = (n.radius, n.border_width);
+            }
+            let shows = !hidden && rect.shows();
+            f(work, raised, if shows { Instance::rect(&rect, slot as usize) } else { Instance::EMPTY });
+        }
+        let Some(run) = runs.next_if(|run| run.node as usize == i) else { continue };
+        let color = current.and_then(|_| scene.text(meta.handle.id)).map_or(run.color, |t| t.color);
+        let color = rgba8(color);
+        for glyph in &layout.glyphs.glyphs[run.start as usize..run.end as usize] {
+            let instance = if hidden { Instance::EMPTY } else { Instance::glyph(glyph, color, slot as usize) };
+            f(work, raised, instance);
         }
     }
 }
@@ -805,14 +881,6 @@ impl Work {
         }
         None
     }
-}
-
-/// Where the instances of node `i` start in those of its region, for any but the region itself.
-fn offset(layout: &RegionLayout, i: usize) -> u32 {
-    let list = &layout.glyphs;
-    let run = list.runs.partition_point(|run| (run.node as usize) < i);
-    let glyphs = list.runs.get(run).map_or(list.glyphs.len() as u32, |run| run.start);
-    i as u32 - 1 + glyphs
 }
 
 const _: () = assert!(MAX_SLOTS >= MAX_NODES + MAX_REGIONS);
@@ -946,6 +1014,12 @@ mod tests {
         let mut stage = composed(&first, 150.0, vec![laid_out]);
         assert_eq!(stage.drawn().len(), 7);
 
+        // new words need a new layout; until it is there, nothing looks different
+        let patches = vec![Patch::SetText { node: 5, text: Some(WireText::new(5, "ho", 14.0).0) }];
+        let reworded = first.apply(&Commit { seq: 2, ack_seq: 0, patches }).unwrap();
+        stage.show(&reworded, (150.0, 50.0), &Edits::default());
+        assert_eq!((stage.written(), stage.drawn().len()), (0, 7));
+
         let mut hidden = card;
         hidden.visible = 0;
         let mut red = text;
@@ -1074,6 +1148,39 @@ mod tests {
         assert_eq!(show(10, &Edits::default()), (50.0, 0, true));
         assert_eq!(show(45, &Edits::default()), (30.0, 0, true));
         assert_eq!(show(1000, &Edits::default()), (10.0, 6, false));
+    }
+
+    #[test]
+    fn a_window_draws_only_a_few_times_its_area() {
+        let size = (100.0, 50.0);
+        let mut root = row_root();
+        root.layout = proto::scene::LAYOUT_STACK;
+        let layers = (2..14).map(|id| {
+            let mut layer = node(id, 1);
+            layer.layout = proto::scene::LAYOUT_STACK;
+            layer.color = [0.0, 0.0, id as f32 / 255.0, 0.5];
+            layer
+        });
+        let scene = scene_of(&std::iter::once(root).chain(layers).collect::<Vec<_>>());
+        let mut stage = Stage::new();
+        stage.show(&scene, size, &Edits::default());
+        let blue = |stage: &Stage| stage.drawn().iter().map(|d| d.color[2]).collect::<Vec<_>>();
+        assert_eq!(blue(&stage), [255, 2, 3, 4, 5, 6, 7, 8]);
+        // the one being dragged is not what is left out
+        let mut edits = Edits::default();
+        edits.frame(scene.handle(13).unwrap(), Change::Raise);
+        stage.show(&scene, size, &edits);
+        assert_eq!(blue(&stage), [255, 2, 3, 4, 5, 6, 7, 13]);
+
+        // the same within one region
+        let nodes: Vec<_> = [row_root(), node(2, 1)].into_iter().chain((3..15).map(|id| node(id, 2))).collect();
+        let scene = scene_of(&nodes);
+        let ids: Vec<_> = std::iter::once((2, 13)).chain((3..15).map(|id| (id, id - 1))).collect();
+        let mut full = content(&scene, &ids, 100.0);
+        for rect in &mut full.rects {
+            (rect.w, rect.h) = size;
+        }
+        assert_eq!(composed(&scene, 100.0, vec![full]).drawn().len(), 8);
     }
 
     #[test]

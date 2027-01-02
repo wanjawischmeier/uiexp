@@ -1,9 +1,20 @@
 use super::{Commit, Patch, WireBehavior, WireNode, WireText};
-use crate::{caps::{COMMIT_SLOT_BYTES, MAX_PATCHES}, program::NodeId};
+use crate::{
+    caps::{COMMIT_SLOT_BYTES, MAX_BEHAVIORS, MAX_NODES, MAX_PATCHES, MAX_TEXTS},
+    program::NodeId,
+};
 use bytemuck::Pod;
+use std::mem::size_of;
 
 const FORMAT: u32 = 1;
 const _: () = assert!(cfg!(target_endian = "little"));
+
+/// The header, and a scene that fills the caps: each node with its tag and two empty options.
+const FULL_SCENE: usize = 24
+    + MAX_NODES * (size_of::<WireNode>() + 3)
+    + MAX_TEXTS * size_of::<WireText>()
+    + MAX_BEHAVIORS * (size_of::<WireBehavior>() + 1);
+const _: () = assert!(FULL_SCENE <= COMMIT_SLOT_BYTES && MAX_NODES + MAX_BEHAVIORS <= MAX_PATCHES);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum CodecError {
@@ -80,7 +91,7 @@ struct Reader<'a>(&'a [u8]);
 
 impl Reader<'_> {
     fn take<T: Pod>(&mut self) -> Result<T, CodecError> {
-        let n = std::mem::size_of::<T>();
+        let n = size_of::<T>();
         let (value, rest) = self.0.split_at_checked(n).ok_or(CodecError::Truncated)?;
         self.0 = rest;
         Ok(bytemuck::pod_read_unaligned(value))

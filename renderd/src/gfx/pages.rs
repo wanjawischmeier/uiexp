@@ -7,8 +7,8 @@ use std::{
     thread,
 };
 
-/// The content of any region fits.
-pub const PAGE_INSTANCES: u32 = 16384;
+/// The content of any region fits. All windows share the pages.
+pub const PAGE_INSTANCES: u32 = 40960;
 const _: () = assert!(MAX_QUADS <= PAGE_INSTANCES as usize);
 
 const MAX_EMPTY: usize = 2; // pages kept although nothing is in them
@@ -20,6 +20,13 @@ pub struct Draw {
     pub page: u32,
     pub start: u32,
     pub end: u32,
+}
+
+impl Draw {
+    /// Whether `next` starts where this ends.
+    pub fn joins(&self, next: &Draw) -> bool {
+        (self.page, self.end) == (next.page, next.start)
+    }
 }
 
 /// A part of a page. It has to go back through `Ranges::free`.
