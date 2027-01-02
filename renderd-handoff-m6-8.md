@@ -25,6 +25,7 @@ scripts: all obsolete).
   next chunk.
 - **Ask for UI checks.** End a chunk with a short list of what to try in demo3 and what I
   should see. I can also read you the `stats:` and `layout:` log lines.
+- Also provide a short concise commit title and description for when i make the git commit (title in the form "Chunk 6.x: ...")
 - No backwards compatibility and no legacy fallbacks. Delete what a chunk replaces.
 - Ask when an API or crate behaviour is uncertain (winit 0.30, wgpu 24, Taffy 0.17, Wayland).
 - Ask before deviating from section 2. Details marked **[proposal]** are open to better ideas.
