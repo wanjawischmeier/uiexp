@@ -28,7 +28,9 @@ restricts clients to renderd's user. There is one client at a time; the newest w
 | event ring | renderd → app | behaviour ends and drops, never lost (slot reserved up front) |
 | slot | renderd → app | `Intent`: container sizes and the running drag, latest wins |
 
-The app is woken through a futex. renderd's ingest thread polls the commit ring every 1 ms.
+The app is woken through a futex. renderd's IPC thread sleeps until a socket has something: if
+the app commits while the thread may be asleep, which a flag beside the ring says, it also
+sends a byte. Clients take turns, one commit each.
 A commit may be larger than the ring (up to 512 KB): it goes through in pieces, and is decoded
 once all of it has arrived. Everything read from the mapping or the socket is untrusted:
 copied, then validated. A rejected commit is reported over the socket and the client is
@@ -40,7 +42,8 @@ A retained tree with app-assigned ids, changed by atomic commits of patches (ins
 move, set node, set text, set and remove behaviour, place, answer). `scene/apply.rs`
 validates a commit against the caps and produces a new immutable `SceneVersion` (chunked
 copy-on-write), which `scene/exchange.rs` hands to the render thread; newer versions
-replace unread ones.
+replace unread ones. The IPC thread holds on to every version until nobody else uses it, so
+none is freed on the render thread, not even when its client goes.
 
 Each container says how its children are laid out:
 
@@ -60,10 +63,9 @@ their rects; their contents are ordinary flex layout.
 | Thread | Does |
 |---|---|
 | render (winit, `SCHED_FIFO`) | input, behaviours, scaffold solve, compose, draw |
-| ingest, one per client | decode, validate and apply commits |
+| IPC | accept clients and notice when they go; decode, validate and apply commits |
 | 3 layout workers | Taffy and text, one job per region |
 | GPU pages | makes and frees instance pages |
-| IPC accept and watch | handshake, detach |
 
 The render thread takes no lock that another thread can hold for long, and large objects
 are freed on workers. Per client state is in `Window` (`window.rs`), in window-local

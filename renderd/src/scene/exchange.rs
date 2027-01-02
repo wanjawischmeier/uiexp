@@ -1,76 +1,64 @@
-use super::SceneVersion;
-use std::sync::{mpsc::{self, Receiver, SyncSender, TrySendError}, Arc};
+//! Hands scene versions from the IPC thread to the render thread, which only ever sees the
+//! newest one. The publisher also holds on to each version until nobody else does, so that
+//! none is freed on the render thread.
 
-/// Ingest-side endpoint. Keep this on the ingest thread.
+use super::SceneVersion;
+use std::sync::{Arc, Mutex};
+
+type Slot = Arc<Mutex<Option<Arc<SceneVersion>>>>; // locked only to swap the version
+
+/// The IPC thread's end.
 pub struct ScenePublisher {
-    publish: SyncSender<Arc<SceneVersion>>,
-    retired: Receiver<Arc<SceneVersion>>,
-    pending: Option<Arc<SceneVersion>>,
+    slot: Slot,
+    held: Vec<Arc<SceneVersion>>,
 }
 
-/// Render-side endpoint. All operations are non-blocking.
+/// The render thread's end. Never blocks.
 pub struct SceneInbox {
-    incoming: Receiver<Arc<SceneVersion>>,
-    retire: SyncSender<Arc<SceneVersion>>,
+    slot: Slot,
     current: Option<Arc<SceneVersion>>,
-    pending_retire: Option<Arc<SceneVersion>>,
 }
 
 pub fn scene_exchange() -> (ScenePublisher, SceneInbox) {
-    let (publish, incoming) = mpsc::sync_channel(1);
-    let (retire, retired) = mpsc::sync_channel(2);
-    (
-        ScenePublisher { publish, retired, pending: None },
-        SceneInbox { incoming, retire, current: None, pending_retire: None },
-    )
+    let slot = Slot::default();
+    (ScenePublisher { slot: slot.clone(), held: Vec::new() }, SceneInbox { slot, current: None })
 }
 
 impl ScenePublisher {
-    /// Replace an unpublished version with the newest committed version.
-    /// Commits must already have been applied in order.
+    /// Publish a version. It replaces an older one that the render thread has not taken.
     pub fn offer(&mut self, version: SceneVersion) {
-        self.pending = Some(Arc::new(version));
-        self.pump();
+        let version = Arc::new(version);
+        self.held.push(version.clone());
+        *self.slot.lock().unwrap() = Some(version);
+        self.collect();
     }
 
-    /// Drain retired versions on the ingest thread and retry publication.
-    pub fn pump(&mut self) {
-        while let Ok(old) = self.retired.try_recv() {
-            drop(old);
+    /// Free the versions that nobody else uses any more.
+    pub fn collect(&mut self) {
+        if Arc::strong_count(&self.slot) == 1 {
+            *self.slot.lock().unwrap() = None; // the inbox is gone, and will not take it
         }
-        if let Some(version) = self.pending.take() {
-            match self.publish.try_send(version) {
-                Ok(()) => {}
-                Err(TrySendError::Full(v)) | Err(TrySendError::Disconnected(v)) => {
-                    self.pending = Some(v);
-                }
-            }
-        }
+        self.held.retain(|version| Arc::strong_count(version) > 1);
+    }
+
+    /// How many versions are in use, with the newest.
+    pub fn held(&self) -> usize {
+        self.held.len()
     }
 }
 
 impl SceneInbox {
-    /// Swap in a published version if retirement space is available.
-    /// A full retirement channel leaves the current version on screen.
+    /// Take the newest version, if there is a new one. If the slot is busy, the next call does.
     pub fn poll(&mut self) -> bool {
-        if let Some(old) = self.pending_retire.take() {
-            match self.retire.try_send(old) {
-                Ok(()) => {}
-                Err(TrySendError::Full(v)) | Err(TrySendError::Disconnected(v)) => {
-                    self.pending_retire = Some(v);
-                    return false;
-                }
-            }
+        let next = match self.slot.try_lock() {
+            Ok(mut slot) => slot.take(),
+            Err(_) => None,
+        };
+        let new = next.is_some();
+        if new {
+            self.current = next;
         }
-        let Ok(next) = self.incoming.try_recv() else { return false };
-        if let Some(old) = self.current.replace(next) {
-            if let Err(e) = self.retire.try_send(old) {
-                self.pending_retire = Some(match e {
-                    TrySendError::Full(v) | TrySendError::Disconnected(v) => v,
-                });
-            }
-        }
-        true
+        new
     }
 
     pub fn current(&self) -> Option<&SceneVersion> {
@@ -92,15 +80,27 @@ mod tests {
     }
 
     #[test]
-    fn publication_retries_and_retires() {
+    fn the_newest_version_wins_and_old_ones_are_freed_by_the_publisher() {
         let (mut publisher, mut inbox) = scene_exchange();
+        assert!(!inbox.poll());
         publisher.offer(version(1));
         publisher.offer(version(2));
-        assert!(inbox.poll());
-        assert_eq!(inbox.current().unwrap().seq(), 1);
-        publisher.pump();
-        assert!(inbox.poll());
+        assert_eq!(publisher.held(), 1); // nobody took the first
+        assert!(inbox.poll() && !inbox.poll());
         assert_eq!(inbox.current().unwrap().seq(), 2);
-        publisher.pump();
+
+        let job = inbox.current_arc();
+        publisher.offer(version(3));
+        assert!(inbox.poll());
+        publisher.collect();
+        assert_eq!(publisher.held(), 2); // the job still uses the second
+        drop(job);
+        publisher.collect();
+        assert_eq!(publisher.held(), 1);
+
+        publisher.offer(version(4)); // never taken
+        drop(inbox);
+        publisher.collect();
+        assert_eq!(publisher.held(), 0);
     }
 }

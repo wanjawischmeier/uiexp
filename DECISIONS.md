@@ -392,3 +392,6 @@ These replace the earlier op list, output table and state variables.
 
 - **The commit ring is a byte stream** of 64 KB, pinned for every client. Commits up to 512 KB go through it in pieces; renderd collects them in ordinary memory, which it gives back afterwards. A ring that fits the largest commit would pin 512 KB for every window, and a second way for large commits would need its own ordering.
 - **A commit sent in part** is taken out of the app's `Patches`. `Client::commit` returns `Ok(false)` until the rest is in the ring, and what was added meanwhile becomes the next commit.
+- **One IPC thread** accepts clients, watches their sockets and applies their commits, each client one commit per turn. A bad commit, or a panic on one, only costs the client that sent it.
+- **The socket is the doorbell,** not an `eventfd`. There is one anyway, and its blocking mode is renderd's own; that of an `eventfd` is shared with the app, which could make renderd block on it. The app only rings if renderd has announced that it stops looking, so a busy ring needs no system calls.
+- **Old scenes are freed by the IPC thread.** It keeps a reference to each until it has the only one, and looks every 100 ms while any are left. Nothing wakes it for that.

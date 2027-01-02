@@ -1,13 +1,13 @@
 //! Everything renderd keeps for one client. All coordinates in here are logical px relative
 //! to the window's top-left corner: input, behaviours, the scaffold solve and what is shown.
-//! The accept thread builds a window, so that attaching allocates nothing on the render
+//! The IPC thread builds a window, so that attaching allocates nothing on the render
 //! thread, which owns it from then on.
 
 use crate::frame::{self, Stats};
 use crate::input::{self, Input};
 use crate::gfx::Ranges;
 use crate::layout::{Placed, Scaffold};
-use crate::scene::{Ingest, SceneInbox, SceneVersion};
+use crate::scene::{NewestDrag, SceneInbox, SceneVersion};
 use crate::text::{Bitmap, PagePool, Upload, WindowText};
 use crate::worker::{Job, LayoutWorker, RegionResult, Retired};
 use log::debug;
@@ -23,7 +23,7 @@ pub struct Window {
     pub shm: Arc<Shm>,
     pub seq: u64, // newest scene seen by the render thread
     pub last_update: Option<Instant>,
-    ingest: Ingest,
+    newest_drag: NewestDrag,
     inbox: SceneInbox,
     placed: Vec<Placed>,       // boxes of the current scene version
     cache: frame::RegionCache, // newest region contents
@@ -49,7 +49,7 @@ impl Window {
         session: u64,
         pid: i32,
         shm: Arc<Shm>,
-        ingest: Ingest,
+        newest_drag: NewestDrag,
         inbox: SceneInbox,
         pages: &Arc<PagePool>,
     ) -> Window {
@@ -60,7 +60,7 @@ impl Window {
             shm,
             seq: 0,
             last_update: None,
-            ingest,
+            newest_drag,
             inbox,
             placed: Vec::new(),
             cache: frame::RegionCache::new(),
@@ -273,7 +273,7 @@ impl Window {
         if let Some(scene) = scene {
             let world = input::World { scene, screen: &self.shown, shm: &self.shm, now };
             self.runtime.step(&self.inputs, &world);
-            self.ingest.set_newest_drag(self.runtime.newest_drag());
+            self.newest_drag.set(self.runtime.newest_drag());
             let cache = &self.cache;
             self.runtime.edits.settle(scene, |region| cache.content_rev(region));
         } else {

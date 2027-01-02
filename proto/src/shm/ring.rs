@@ -4,12 +4,15 @@
 //!
 //! There must be one writer and one reader per mapping. Each keeps its own cursor and only
 //! takes from the other side how far that has come.
+//!
+//! renderd does not watch the ring while it is empty. It says so in `asleep`, and the app then
+//! rings after its next write, by sending a byte over the socket.
 
 use super::{Shm, COMMIT_OFFSET};
 use crate::caps::{COMMIT_RING_BYTES, MAX_COMMIT_BYTES};
 use std::{
     mem::size_of,
-    sync::atomic::{AtomicU64, AtomicU8, Ordering},
+    sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering},
 };
 
 /// Bytes since the start, on cache lines of their own.
@@ -18,7 +21,8 @@ struct Control {
     written: AtomicU64,
     _pad: [u8; 56],
     read: AtomicU64,
-    _pad2: [u8; 56],
+    asleep: AtomicU32, // 1: renderd will not look again until the app rings
+    _pad2: [u8; 52],
 }
 
 pub(super) const RING_BYTES: usize = size_of::<Control>() + COMMIT_RING_BYTES;
@@ -86,6 +90,13 @@ impl CommitWriter {
         c.written.store(self.written, Ordering::Release);
         Ok(!self.unfinished())
     }
+
+    /// To be asked after every `flush`: whether renderd may be asleep and has to be woken.
+    pub fn must_ring(&self, shm: &Shm) -> bool {
+        // Pairs with the fence in `sleep`: either we see that it sleeps, or it sees the bytes.
+        fence(Ordering::SeqCst);
+        control(shm).asleep.swap(0, Ordering::Relaxed) != 0
+    }
 }
 
 /// renderd's end of the ring.
@@ -124,6 +135,19 @@ impl CommitReader {
         }
         c.read.store(self.read, Ordering::Release);
         if self.complete { Ok(Some(&self.message[LENGTH..])) } else { Ok(None) }
+    }
+
+    /// Announce that nobody will look at the ring until the app rings. False if there is
+    /// something in it already: then look again instead.
+    pub fn sleep(&self, shm: &Shm) -> bool {
+        let c = control(shm);
+        c.asleep.store(1, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+        let empty = c.written.load(Ordering::Acquire) == self.read;
+        if !empty {
+            c.asleep.store(0, Ordering::Relaxed);
+        }
+        empty
     }
 
     /// The size of the current message, as far as it is known: at first, only its length is.
@@ -185,6 +209,24 @@ mod tests {
         writer.start(&[7]);
         assert_eq!(writer.flush(&shm), Ok(true));
         assert_eq!(reader.next(&shm), Ok(Some(&[7u8][..])));
+    }
+
+    #[test]
+    fn the_app_rings_only_if_renderd_sleeps() {
+        let (shm, mut writer, mut reader) = ring();
+        writer.start(&[1]);
+        writer.flush(&shm).unwrap();
+        assert!(!writer.must_ring(&shm));
+        assert!(!reader.sleep(&shm)); // there is something to read
+        assert!(!writer.must_ring(&shm));
+
+        assert_eq!(reader.next(&shm), Ok(Some(&[1u8][..])));
+        assert!(reader.sleep(&shm));
+        for ring in [true, false] {
+            writer.start(&[2]);
+            writer.flush(&shm).unwrap();
+            assert_eq!(writer.must_ring(&shm), ring); // once is enough
+        }
     }
 
     #[test]

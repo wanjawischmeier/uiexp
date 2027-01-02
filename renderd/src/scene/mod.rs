@@ -8,9 +8,9 @@ mod order;
 mod store;
 
 pub use edits::{channels, Change, Edits};
-pub use exchange::{scene_exchange, SceneInbox};
+pub use exchange::{scene_exchange, SceneInbox, ScenePublisher};
 pub use flat::FlatScene;
-pub use ingest::Ingest;
+pub use ingest::{Ingest, NewestDrag};
 pub use instance::Instance;
 pub use order::Reorder;
 pub use store::{Handle, SceneVersion};

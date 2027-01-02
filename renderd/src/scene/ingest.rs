@@ -1,64 +1,63 @@
-use super::{scene_exchange, SceneInbox, SceneVersion};
-use log::warn;
+//! Turns the commits of one client into scene versions. Runs on the IPC thread.
+
+use super::{scene_exchange, SceneInbox, ScenePublisher, SceneVersion};
 use proto::{
     scene::{decode_commit, Commit, Patch},
     CommitReader, Shm,
 };
-use std::{
-    io::{self, Write},
-    net::Shutdown,
-    os::unix::net::UnixStream,
-    sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc},
-    thread::{self, JoinHandle},
-    time::Duration,
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
 };
 
-/// One ingest worker per session. Dropping the handle requests a stop.
 pub struct Ingest {
-    stop: Arc<AtomicBool>,
-    newest_drag: Arc<AtomicU64>, // gesture id; not in shared memory, which the app can write
-    _thread: JoinHandle<()>,
+    shm: Arc<Shm>,
+    reader: CommitReader,
+    scene: SceneVersion,
+    publisher: ScenePublisher,
+    newest_drag: NewestDrag,
+}
+
+/// The gesture of the newest drag the app has been told about. Set by the render thread. It
+/// is not in shared memory, which the app can write.
+#[derive(Clone, Default)]
+pub struct NewestDrag(Arc<AtomicU64>);
+
+impl NewestDrag {
+    pub fn set(&self, gesture: u64) {
+        self.0.store(gesture, Ordering::Release);
+    }
 }
 
 impl Ingest {
-    /// `client` is told why, and disconnected, if one of its commits is not accepted.
-    pub fn spawn(shm: Arc<Shm>, client: UnixStream) -> io::Result<(Self, SceneInbox)> {
-        let (mut publisher, inbox) = scene_exchange();
-        let stop = Arc::new(AtomicBool::new(false));
-        let running = stop.clone();
-        let newest_drag = Arc::new(AtomicU64::new(0));
-        let newest = newest_drag.clone();
-        let worker = thread::Builder::new().name("scene-ingest".into()).spawn(move || {
-            let mut reader = CommitReader::default();
-            let mut scene = SceneVersion::default();
-            while !running.load(Ordering::Acquire) {
-                publisher.pump();
-                match reader.next(&shm) {
-                    Ok(Some(bytes)) => {
-                        let mut commit = match decode_commit(bytes) {
-                            Ok(c) => c,
-                            Err(e) => { reject(&client, format!("commit decode failed: {e:?}")); break; }
-                        };
-                        drop_stale(&mut commit, newest.load(Ordering::Acquire), scene.ack_seq());
-                        match scene.apply(&commit) {
-                            Ok(next) => {
-                                scene = next;
-                                publisher.offer(scene.clone());
-                            }
-                            Err(e) => { reject(&client, format!("commit {} rejected: {e:?}", commit.seq)); break; }
-                        }
-                    }
-                    Ok(None) => thread::sleep(Duration::from_millis(1)),
-                    Err(e) => { reject(&client, format!("commit ring stopped: {e:?}")); break; }
-                }
-            }
-        })?;
-        Ok((Self { stop, newest_drag, _thread: worker }, inbox))
+    pub fn new(shm: Arc<Shm>) -> (Ingest, SceneInbox, NewestDrag) {
+        let (publisher, inbox) = scene_exchange();
+        let newest_drag = NewestDrag::default();
+        let (reader, scene) = (CommitReader::default(), SceneVersion::default());
+        (Ingest { shm, reader, scene, publisher, newest_drag: newest_drag.clone() }, inbox, newest_drag)
     }
 
-    /// The app has been told about the drag of this gesture.
-    pub fn set_newest_drag(&self, gesture: u64) {
-        self.newest_drag.store(gesture, Ordering::Release);
+    /// Take at most one commit. False if there is nothing left to read: the client then rings
+    /// when there is. An error says why the client has to go.
+    pub fn step(&mut self) -> Result<bool, String> {
+        let next = self.reader.next(&self.shm).map_err(|e| format!("commit ring stopped: {e:?}"))?;
+        let Some(bytes) = next else { return Ok(!self.reader.sleep(&self.shm)) };
+        let mut commit = decode_commit(bytes).map_err(|e| format!("commit decode failed: {e:?}"))?;
+        drop_stale(&mut commit, self.newest_drag.0.load(Ordering::Acquire), self.scene.ack_seq());
+        self.scene = self.scene.apply(&commit).map_err(|e| format!("commit {} rejected: {e:?}", commit.seq))?;
+        self.publisher.offer(self.scene.clone());
+        Ok(true)
+    }
+
+    /// Free old versions. True if some are still in use.
+    pub fn collect(&mut self) -> bool {
+        self.publisher.collect();
+        self.publisher.held() > 1
+    }
+
+    /// The client is gone. What is left frees its scene once the render thread lets go of it.
+    pub fn close(self) -> ScenePublisher {
+        self.publisher
     }
 }
 
@@ -69,20 +68,6 @@ fn drop_stale(commit: &mut Commit, newest: u64, acked: u64) {
     let stale = commit.patches.iter().any(|p| matches!(p, Patch::Answer { gesture, .. } if *gesture < newest));
     if stale && commit.ack_seq <= acked {
         commit.patches.retain(|p| !matches!(p, Patch::Place { .. }));
-    }
-}
-
-fn reject(mut client: &UnixStream, why: String) {
-    warn!("{why}");
-    // best effort: the client may be gone already
-    let _ = client.write_all(why.as_bytes());
-    let _ = client.shutdown(Shutdown::Both);
-}
-
-impl Drop for Ingest {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        // Dropping the JoinHandle does not block the render thread.
     }
 }
 

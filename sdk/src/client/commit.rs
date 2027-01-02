@@ -1,6 +1,7 @@
 use super::{Client, ClientError};
 use crate::Patches;
 use proto::scene::{encode_commit, Commit};
+use std::io::Write;
 
 impl Client {
     /// Send `patches` as one atomic commit. `Ok(true)` means that everything is sent and
@@ -14,7 +15,7 @@ impl Client {
             return Err(ClientError::Patch(e));
         }
         if self.writer.unfinished() {
-            if !self.writer.flush(&self.shm).map_err(ClientError::Ring)? {
+            if !self.flush()? {
                 return Ok(false);
             }
             if patches.is_empty() && self.ack == self.acked {
@@ -29,7 +30,18 @@ impl Client {
         self.writer.start(&self.bytes);
         self.next_seq += 1;
         self.acked = self.ack;
-        self.writer.flush(&self.shm).map_err(ClientError::Ring)
+        self.flush()
+    }
+
+    /// Write what there is room for, and wake renderd if it sleeps.
+    fn flush(&mut self) -> Result<bool, ClientError> {
+        let finished = self.writer.flush(&self.shm).map_err(ClientError::Ring)?;
+        if self.writer.must_ring(&self.shm) {
+            // This fails if renderd is gone, which `is_connected` tells, or if it has not read
+            // the bytes sent before: then those wake it.
+            let _ = self.stream.write(&[0]);
+        }
+        Ok(finished)
     }
 }
 
