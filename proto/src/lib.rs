@@ -19,11 +19,11 @@ pub mod shm;
 pub mod socket;
 
 pub const MAGIC: u32 = 0x5244_3031; // "RD01"
-pub const VERSION: u32 = 19;
+pub const VERSION: u32 = 20;
 
 pub use caps::EVENT_CAPACITY;
 pub use clock::now_ns;
-pub use event::{Drag, Event, EventWriter};
+pub use event::{Drag, Event, EventWriter, Waited};
 pub use shm::{
     CommitReader, CommitWriter, ContainerBox, Header, Intent, IntentWriter, RingError, Shm, COMMIT_OFFSET,
     EVENT_OFFSET, HEADER_SIZE, REGION_SIZE, SLOT_OFFSET,

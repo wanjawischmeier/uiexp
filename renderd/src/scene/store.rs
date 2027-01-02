@@ -15,6 +15,9 @@ pub struct Handle {
     pub generation: u64,
 }
 
+/// Stands for the title bar where regions are laid out and cached. No node has this id.
+pub const TITLE: Handle = Handle { id: NO_NODE, generation: 0 };
+
 #[derive(Clone)]
 pub(super) struct Entry {
     pub handle: Handle,
@@ -38,6 +41,8 @@ pub struct SceneVersion {
     pub(super) slots: usize,
     pub(super) root: Option<NodeId>,
     pub(super) behaviors: Arc<Vec<Arc<WireBehavior>>>,
+    pub(super) title: Option<WireText>,
+    pub(super) title_rev: u64,
 }
 
 impl SceneVersion {
@@ -54,6 +59,12 @@ impl SceneVersion {
     pub fn behaviors(&self) -> &[Arc<WireBehavior>] {
         &self.behaviors
     }
+    /// What the title bar says.
+    pub fn title(&self) -> &str {
+        self.title.as_ref().map_or("", |t| t.text())
+    }
+    /// Changes whenever the title does.
+    pub fn title_rev(&self) -> u64 { self.title_rev }
     pub fn text(&self, id: NodeId) -> Option<&WireText> {
         self.entry(id)?.text.as_ref()
     }

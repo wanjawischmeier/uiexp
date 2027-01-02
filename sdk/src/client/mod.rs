@@ -3,7 +3,7 @@
 mod commit;
 
 use proto::scene::CodecError;
-use proto::{CommitWriter, Event, Intent, RingError, Shm};
+use proto::{CommitWriter, Event, Intent, RingError, Shm, Waited};
 use std::{
     io::{self, ErrorKind, Read},
     os::unix::net::UnixStream,
@@ -39,7 +39,7 @@ pub struct Client {
     bytes: Vec<u8>,    // encode buffer, reused
     rejected: Vec<u8>, // what renderd said before it closed the connection
     intent_seen: u64,   // version of the latest-wins slot last read
-    intent_waited: u64, // and the one that last ended a wait
+    waited: Waited,     // what last ended a wait
 }
 
 const MAX_REASON: usize = 512;
@@ -73,7 +73,7 @@ impl Client {
             bytes: Vec::new(),
             rejected: Vec::new(),
             intent_seen: 0,
-            intent_waited: 0,
+            waited: Waited::default(),
         }
     }
 
@@ -97,11 +97,22 @@ impl Client {
         self.shm.read_intent(&mut self.intent_seen)
     }
 
-    /// Like `events`, but waits up to `timeout` for one, or for a new `intent`. It may return
-    /// early with none.
+    /// Like `events`, but waits up to `timeout` for one, for a new `intent` or for the user
+    /// asking to close the window. It may return early with none.
     pub fn wait_events(&mut self, timeout: Duration) -> Vec<Event> {
-        self.shm.wait_events(timeout, &mut self.intent_waited);
+        self.shm.wait_events(timeout, &mut self.waited);
         self.shm.take_events()
+    }
+
+    /// Whether the user wants to close the window, until `refuse_close`. To close it, drop the
+    /// client. An app that does neither for a while can be disconnected by the user.
+    pub fn close_requested(&self) -> bool {
+        self.shm.asked_to_close()
+    }
+
+    /// Keep the window for now, for example to ask about unsaved changes.
+    pub fn refuse_close(&mut self) {
+        self.shm.refuse_to_close();
     }
 
     /// The app's scene now reflects all events up to `seq`: with the next commit, its values
@@ -110,7 +121,7 @@ impl Client {
         self.ack = self.ack.max(seq);
     }
 
-    /// Why renderd disconnected, if it refused a commit.
+    /// Why renderd disconnected, if it refused a commit or the user closed the window.
     pub fn rejection(&mut self) -> Option<String> {
         self.is_connected();
         (!self.rejected.is_empty()).then(|| String::from_utf8_lossy(&self.rejected).into_owned())

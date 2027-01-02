@@ -1,7 +1,7 @@
 use super::NodeSpec;
 use crate::{Behavior, Drag, SdkError};
-use proto::program::NodeId;
-use proto::scene::Patch;
+use proto::program::{NodeId, NO_NODE};
+use proto::scene::{Patch, WireText};
 
 /// Changes to the retained scene, sent as one atomic commit by `Client::commit`.
 #[derive(Default)]
@@ -69,6 +69,16 @@ impl Patches {
                 self.err.get_or_insert(e);
             }
         }
+        self
+    }
+
+    /// What the title bar says, in at most `MAX_TEXT_BYTES`.
+    pub fn title(&mut self, title: &str) -> &mut Self {
+        let (text, cut) = WireText::new(NO_NODE, title, 0.0);
+        if cut {
+            self.err.get_or_insert(SdkError::TextTooLong(NO_NODE));
+        }
+        self.list.push(Patch::SetTitle(Box::new(text)));
         self
     }
 

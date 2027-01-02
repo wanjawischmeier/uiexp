@@ -283,7 +283,7 @@ with the focus gives it to the topmost of the others.
 
 **How it turned out:** `frame/cover.rs` decides in every frame what to draw. A window may be
 covered by several others together, a draw only by a single box. Only boxes that the scaffold
-places cover anything, as the content of regions is not looked at. 48 px of a window always stay
+places cover anything, as the content of regions is not looked at. 64 px of a window always stay
 on the surface, and its top edge too. Nothing limits the area of many windows that overlap
 without covering each other: measure that in the stress test of 8.4.
 
@@ -292,6 +292,15 @@ without covering each other: measure that in the stress test of 8.4.
 - Resize from the edges, with the existing ladder and anti-flicker for the window's regions.
 - Frame, title, and a close request the app can answer. An app that does not answer can still be
   closed.
+- **Settled:** renderd draws the title bar and the border outside of the app's area, and the app
+  sends the words of the title. If it has not answered a close request within 2 s, a second click
+  disconnects it.
+
+**How it turned out:** the decorations (`frame/decor.rs`) have a position table of their own, so a
+moved window writes two entries. The title is shaped by the workers and kept like a region, under
+the handle `TITLE`, with glyphs in the window's atlas pages. Count both for the budget in 8.4. An
+app can refuse every close request; nothing but ending the app helps against that. The minimize
+button goes next to the close button: `part_at` in `desk.rs` and `Decor::compose`.
 
 ### Chunk 8.4: Minimizing and the memory budget
 

@@ -9,12 +9,14 @@ use std::mem::size_of;
 const FORMAT: u32 = 1;
 const _: () = assert!(cfg!(target_endian = "little"));
 
-/// The header, and a scene that fills the caps: each node with its tag and two empty options.
+/// The header, a title and a scene that fills the caps: each node with its tag and two empty
+/// options.
 const FULL_SCENE: usize = 24
+    + size_of::<WireText>() + 1
     + MAX_NODES * (size_of::<WireNode>() + 3)
     + MAX_TEXTS * size_of::<WireText>()
     + MAX_BEHAVIORS * (size_of::<WireBehavior>() + 1);
-const _: () = assert!(FULL_SCENE <= MAX_COMMIT_BYTES && MAX_NODES + MAX_BEHAVIORS <= MAX_PATCHES);
+const _: () = assert!(FULL_SCENE <= MAX_COMMIT_BYTES && MAX_NODES + MAX_BEHAVIORS < MAX_PATCHES);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum CodecError {
@@ -78,6 +80,7 @@ pub fn encode_commit(commit: &Commit, out: &mut Vec<u8>) -> Result<(), CodecErro
                 put(out, &gesture);
                 put(out, &seq);
             }
+            Patch::SetTitle(ref title) => { out.push(9); put(out, &**title); }
         }
         if out.len() > MAX_COMMIT_BYTES {
             out.clear();
@@ -127,6 +130,7 @@ pub fn decode_commit(bytes: &[u8]) -> Result<Commit, CodecError> {
             6 => Patch::RemoveBehavior { id: r.take()? },
             7 => Patch::Place { node: r.take()?, rect: r.take()? },
             8 => Patch::Answer { gesture: r.take()?, seq: r.take()? },
+            9 => Patch::SetTitle(Box::new(r.take()?)),
             _ => return Err(CodecError::Tag),
         });
     }
@@ -154,12 +158,13 @@ mod tests {
                 Patch::RemoveBehavior { id: 3 },
                 Patch::Place { node: 2, rect: [1.0, 2.0, 3.0, 4.0] },
                 Patch::Answer { gesture: 5, seq: 6 },
+                Patch::SetTitle(Box::new(WireText::new(NO_NODE, "title", 0.0).0)),
             ],
         };
         let mut bytes = Vec::new();
         encode_commit(&commit, &mut bytes).unwrap();
         let decoded = decode_commit(&bytes).unwrap();
-        assert_eq!((decoded.seq, decoded.ack_seq, decoded.patches.len()), (12, 4, 9));
+        assert_eq!((decoded.seq, decoded.ack_seq, decoded.patches.len()), (12, 4, 10));
         let mut again = Vec::new();
         encode_commit(&decoded, &mut again).unwrap();
         assert_eq!(bytes, again);

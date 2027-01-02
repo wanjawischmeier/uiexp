@@ -21,7 +21,7 @@ pub use proto::{ContainerBox, Drag, Event, Intent};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SdkError {
     Program(Reject),
-    TextTooLong(NodeId), // more than MAX_TEXT_BYTES; never silently truncated
+    TextTooLong(NodeId), // more than MAX_TEXT_BYTES; never silently truncated. NO_NODE: the title
 }
 
 #[cfg(test)]

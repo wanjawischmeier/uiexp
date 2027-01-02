@@ -17,7 +17,7 @@ use winit::{
     event_loop::ActiveEventLoop,
     keyboard::{Key, NamedKey},
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
-    window::{Window as Surface, WindowId},
+    window::{CursorIcon, Window as Surface, WindowId},
 };
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -45,7 +45,17 @@ fn index_of(windows: &[Box<Window>], session: u64) -> Option<usize> {
 }
 
 fn rect_of(windows: &[Box<Window>], session: u64) -> Option<LRect> {
-    windows[index_of(windows, session)?].rect()
+    windows[index_of(windows, session)?].frame()
+}
+
+fn cursor_for(edges: Option<desk::Edges>) -> CursorIcon {
+    let Some(e) = edges else { return CursorIcon::Default };
+    match (e.left || e.right, e.top || e.bottom) {
+        (true, false) => CursorIcon::EwResize,
+        (false, _) => CursorIcon::NsResize,
+        (true, true) if e.left == e.top => CursorIcon::NwseResize,
+        (true, true) => CursorIcon::NeswResize,
+    }
 }
 
 /// Owns the surface and everything that is not per client.
@@ -59,6 +69,9 @@ pub(crate) struct App {
     router: desk::Router,
     turns: [u64; 2], // sessions of the windows whose updates come first: after the one in use, and of the covered ones
     visible: frame::Visible,
+    resizing: Option<u64>, // the window that knows that it is being resized
+    cursor: CursorIcon,
+    uploads: gfx::Uploads, // scratch, for decorations
     layout_worker: worker::LayoutWorker,
     deadline: frame::Deadline,
     scratch: frame::Scratch,
@@ -83,6 +96,9 @@ impl App {
             router: desk::Router::default(),
             turns: [0; 2],
             visible: frame::Visible::default(),
+            resizing: None,
+            cursor: CursorIcon::Default,
+            uploads: gfx::Uploads::default(),
             layout_worker: worker::LayoutWorker::new(),
             deadline: frame::Deadline::new(),
             scratch: frame::Scratch::new(),
@@ -109,15 +125,33 @@ impl App {
         }
     }
 
-    /// Pass input on to the window it is for, or move the one that is held.
+    /// Pass input on to the window it is for, or do what it means for a window itself.
     fn input(&mut self, event: Input) {
         let inputs = self.router.handle(event, |w| rect_of(&self.windows, w));
         self.deliver(inputs);
-        let Some((session, (x, y))) = self.router.moving() else { return };
-        let Some(i) = index_of(&self.windows, session) else { return };
-        if let Some(rect) = self.windows[i].rect() {
-            let (size, scale) = self.desktop;
-            self.windows[i].arrange(desk::keep(LRect { x, y, ..rect }, size, scale), scale);
+
+        let resizing = self.router.resizing();
+        if resizing != self.resizing {
+            for (session, on) in [(self.resizing, false), (resizing, true)] {
+                if let Some(i) = session.and_then(|s| index_of(&self.windows, s)) {
+                    self.windows[i].set_resizing(on);
+                }
+            }
+            self.resizing = resizing;
+        }
+        let (size, scale) = self.desktop;
+        if let Some((session, rect)) = self.router.placing(size, scale) {
+            if let Some(i) = index_of(&self.windows, session) {
+                self.windows[i].arrange(rect, scale);
+            }
+        }
+        if let Some(i) = self.router.take_closing().and_then(|s| index_of(&self.windows, s)) {
+            self.windows[i].close_clicked(Instant::now());
+        }
+        let cursor = cursor_for(self.router.edges());
+        if let Some(gfx) = self.gfx.as_ref().filter(|_| cursor != self.cursor) {
+            gfx.window.set_cursor(cursor);
+            self.cursor = cursor;
         }
     }
 
@@ -136,7 +170,7 @@ impl App {
         }
         (self.arranged, self.desktop) = (true, (size, scale));
         for w in &mut self.windows {
-            let rect = w.rect().unwrap_or_else(|| {
+            let rect = w.frame().unwrap_or_else(|| {
                 self.cascade += 1;
                 desk::cascade(self.cascade - 1, size)
             });
@@ -315,10 +349,14 @@ impl App {
         for &session in self.router.order().iter().rev() {
             let Some(i) = index_of(&self.windows, session) else { continue };
             let w = &mut self.windows[i];
-            w.covered = !self.visible.add(i, w.painted.at(), w.painted.draws(), size);
+            let parts = [(w.decor.at(), w.decor.draws()), (w.painted.at(), w.painted.draws())];
+            w.covered = !self.visible.add(i, w.decor.at().clip, &parts, size);
         }
         let windows = &self.windows;
-        let content = self.visible.windows().filter_map(|(i, draws)| Some((windows[i].painted.table()?, draws)));
+        let content = self.visible.lists().filter_map(|(i, part, draws)| {
+            let table = if part == 0 { windows[i].decor.table() } else { windows[i].painted.table() };
+            Some((table?, draws))
+        });
         let cost = gfx.draw(surface, content, self.visible.area(), &overlay, size);
         self.deadline.observe_draw(drawing.elapsed());
         self.total_frames += 1;
@@ -340,13 +378,22 @@ impl App {
         });
     }
 
-    /// Compose the updated windows and upload what that changed.
+    /// Compose the updated windows, and all decorations, and upload what that changed.
     fn compose(&mut self, gfx: &mut Gfx, now: Instant) {
         let stats = &mut self.stats;
         let (mut compose, mut upload) = (Duration::ZERO, Duration::ZERO);
         let (mut any_composed, mut any_uploaded) = (false, false);
         for w in &mut self.windows {
             let moved = w.take_moved();
+            let (active, close) = (self.router.active() == Some(w.session), self.router.close_button(w.session));
+            let decorating = Instant::now();
+            if w.decorate(active, close, now, &mut gfx.ranges, &mut self.uploads, &self.layout_worker) {
+                gfx.upload(&self.uploads, w.decor.table());
+                any_uploaded = true;
+                upload += decorating.elapsed();
+            } else if let Some(table) = w.decor.table().filter(|_| moved) {
+                gfx.move_window(table);
+            }
             if !w.updated() {
                 if let Some(table) = w.painted.table().filter(|_| moved) {
                     gfx.move_window(table);

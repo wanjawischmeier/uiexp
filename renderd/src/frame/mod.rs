@@ -4,6 +4,7 @@ mod cache;
 mod compose;
 mod cover;
 mod deadline;
+pub mod decor;
 mod ladder;
 #[cfg(test)]
 pub mod stage;

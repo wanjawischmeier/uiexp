@@ -13,14 +13,15 @@
 //!   fast yet, or an app could hold all workers by making new ones.
 //! - The window in use goes first, then what is visible. Windows take turns.
 
+use crate::frame::decor;
 use crate::gfx::{Rect, NO_CLIP};
 use crate::layout::layout_region;
-use crate::scene::{FlatScene, Handle, Reorder, SceneVersion};
+use crate::scene::{FlatScene, Handle, Reorder, SceneVersion, TITLE};
 use crate::platform::rt::log_memory;
 use crate::text::{self, Fonts, GlyphList, Shaped, Upload, WindowText};
 use crate::window::Window;
 use log::warn;
-use proto::{caps::MAX_REGIONS, program::NodeId};
+use proto::{caps::MAX_REGIONS, program::NodeId, scene::WireText};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -219,7 +220,7 @@ impl Slot {
             return;
         }
         let of_window = self.speeds.keys().filter(|k| k.session == key.session).count();
-        if of_window >= MAX_REGIONS && !self.speeds.contains_key(&key) {
+        if of_window > MAX_REGIONS && !self.speeds.contains_key(&key) {
             // mostly regions that are gone: start over with this window
             self.speeds.retain(|k, _| k.session != key.session);
         }
@@ -293,25 +294,38 @@ impl Delay {
 /// The result, and how long the job waited for the window's text. None if the region is gone.
 fn build(job: Job, fonts: Option<&Fonts>) -> Option<(RegionResult, Duration)> {
     let Job { session, text, region, inputs, scene, reorders, posted, .. } = job;
-    scene.resolve(region)?;
-    let flat = scene.flatten_with(region.id, &reorders);
+    let flat = if region == TITLE {
+        None
+    } else {
+        scene.resolve(region)?;
+        Some(scene.flatten_with(region.id, &reorders))
+    };
+    let bar = decor::texts(scene.title());
+    let bar = bar.each_ref().map(Some);
+    let texts: &[Option<&WireText>] = match &flat {
+        Some(flat) => &flat.texts,
+        None => &bar,
+    };
     let mut waited = Duration::ZERO;
     let (shaped, epoch) = match fonts {
         Some(fonts) => {
             let locking = Instant::now();
             let mut text = text.lock().unwrap();
             waited = locking.elapsed();
-            text.retain_regions(scene.seq(), |h| scene.resolve(h).is_some() && scene.is_region(h.id));
-            let shaped = text.shape_texts(fonts, region, &flat.texts, inputs.scale);
+            text.retain_regions(scene.seq(), |h| h == TITLE || (scene.resolve(h).is_some() && scene.is_region(h.id)));
+            let shaped = text.shape_texts(fonts, region, texts, inputs.scale);
             (shaped, text.epoch())
         }
         None => (Vec::new(), 0),
     };
-    // a failure is answered with empty content, so nothing waits for it again
-    let layout = build_region(&scene, region, inputs, epoch, &flat, &shaped).unwrap_or_else(|e| {
-        warn!("layout of region {} failed: {e}", region.id);
-        RegionLayout::new(region, inputs, epoch, Vec::new(), Vec::new(), GlyphList::default())
-    });
+    let layout = match &flat {
+        // a failure is answered with empty content, so nothing waits for it again
+        Some(flat) => build_region(&scene, region, inputs, epoch, flat, &shaped).unwrap_or_else(|e| {
+            warn!("layout of region {} failed: {e}", region.id);
+            RegionLayout::new(region, inputs, epoch, Vec::new(), Vec::new(), GlyphList::default())
+        }),
+        None => decor::lay_out(inputs, epoch, &shaped),
+    };
     let layout = Arc::new(layout);
     Some((RegionResult { session, layout, latency: posted.elapsed() }, waited))
 }

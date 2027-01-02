@@ -1,8 +1,10 @@
-//! The newest content of each region, and which regions need a job. Render thread only.
+//! The newest content of each region, and which regions need a job. Render thread only. The
+//! title of the window is kept like a region, as its glyphs are in the same atlas, but never
+//! counts as a visible one: nothing waits for it.
 
 use super::ladder::{self, Rung};
 use crate::layout::Placed;
-use crate::scene::{Handle, SceneVersion};
+use crate::scene::{Handle, SceneVersion, TITLE};
 use crate::worker::{Inputs, RegionLayout};
 use proto::program::NodeId;
 use std::{collections::HashMap, sync::Arc};
@@ -111,25 +113,9 @@ impl RegionCache {
         for at in placed.iter().filter(|p| p.region) {
             let (Some(handle), Some(rev)) = (scene.handle(at.id), scene.revision(at.id)) else { continue };
             let wanted = Inputs { rev, order: at.order, w: at.rect.w, h: at.rect.h, scale };
-            let region = self.regions.entry(handle).or_insert(Region {
-                wanted,
-                visible: at.visible,
-                requested: false,
-                content: None,
-                next: None,
-                held: None,
-                rung: Rung::Blank,
-                pass,
-            });
-            if region.wanted != wanted {
-                region.wanted = wanted;
-                region.requested = region.matches();
-            } else if region.visible != at.visible && !region.matches() {
-                region.requested = false; // post again, with the new priority
-            }
-            region.visible = at.visible;
-            region.pass = pass;
+            self.want(handle, wanted, at.visible);
         }
+        self.want(TITLE, Inputs { rev: scene.title_rev(), order: 0, w: 0.0, h: 0.0, scale }, false);
         self.regions.retain(|_, region| {
             let keep = region.pass == pass;
             if !keep {
@@ -141,7 +127,34 @@ impl RegionCache {
         });
     }
 
-    /// Call `post(region, inputs, visible)` for every region that needs a job, in paint order.
+    fn want(&mut self, handle: Handle, wanted: Inputs, visible: bool) {
+        let pass = self.pass;
+        let region = self.regions.entry(handle).or_insert(Region {
+            wanted,
+            visible,
+            requested: false,
+            content: None,
+            next: None,
+            held: None,
+            rung: Rung::Blank,
+            pass,
+        });
+        if region.wanted != wanted {
+            region.wanted = wanted;
+            region.requested = region.matches();
+        } else if region.visible != visible && !region.matches() {
+            region.requested = false; // post again, with the new priority
+        }
+        (region.visible, region.pass) = (visible, pass);
+    }
+
+    /// The newest title, if its glyphs are still in the atlas.
+    pub fn title(&self) -> Option<&Arc<RegionLayout>> {
+        self.regions.get(&TITLE)?.content.as_ref()
+    }
+
+    /// Call `post(region, inputs, visible)` for every region that needs a job, in paint order,
+    /// and then for the title.
     pub fn requests(&mut self, scene: &SceneVersion, placed: &[Placed], mut post: impl FnMut(Handle, Inputs, bool)) {
         for at in placed.iter().filter(|p| p.region) {
             let Some(handle) = scene.handle(at.id) else { continue };
@@ -150,6 +163,10 @@ impl RegionCache {
                 region.requested = true;
                 post(handle, region.wanted, region.visible);
             }
+        }
+        if let Some(title) = self.regions.get_mut(&TITLE).filter(|t| !t.requested) {
+            title.requested = true;
+            post(TITLE, title.wanted, true); // or it might never have its turn
         }
     }
 
@@ -201,6 +218,7 @@ mod tests {
     fn requests(cache: &mut RegionCache, scene: &SceneVersion, solver: &Scaffold) -> Vec<(Handle, Inputs)> {
         let mut out = Vec::new();
         cache.requests(scene, solver.placed(), |h, inputs, _| out.push((h, inputs)));
+        out.retain(|(h, _)| *h != TITLE);
         out
     }
 

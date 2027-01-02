@@ -1250,8 +1250,8 @@ mod tests {
             let stage = composed(&scene, 150.0, vec![content(&scene, &[(2, 2), (4, 2)], 150.0)]);
             let mut visible = crate::frame::Visible::default();
             let entry = Entry::new([20.0, 20.0], [20.0, 20.0, 170.0, 70.0]);
-            assert!(visible.add(0, &entry, stage.painted.draws(), (300.0, 300.0)));
-            let count = visible.windows().map(|(_, draws)| draws.len()).sum::<usize>();
+            assert!(visible.add(0, entry.clip, &[(&entry, stage.painted.draws())], (300.0, 300.0)));
+            let count = visible.lists().map(|(_, _, draws)| draws.len()).sum::<usize>();
             count
         };
         assert_eq!(drawn(0.5, 0.0), 3); // root and region, its content, the box on top

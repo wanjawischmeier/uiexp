@@ -149,7 +149,18 @@ impl EventWriter {
     }
 }
 
+/// What has already ended a wait of the app, apart from events.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Waited {
+    intent: u64, // version of the latest-wins slot
+    close: u32,  // close requests
+}
+
 impl Shm {
+    fn newest(&self) -> Waited {
+        Waited { intent: self.intent_version(), close: self.header().close_asked.load(Ordering::Acquire) }
+    }
+
     /// Wake the app from `wait_events`. Does not block.
     pub(crate) fn wake_app(&self) {
         let h = self.header();
@@ -199,15 +210,16 @@ impl Shm {
         events
     }
 
-    /// The app's side: sleep until there is an event to take or the latest-wins slot changes,
-    /// at most for `timeout`. It may return early. `waited` is the caller's, 0 at first: a
-    /// value of the slot ends one wait only, whether or not it gets read.
-    pub fn wait_events(&self, timeout: Duration, waited: &mut u64) {
+    /// The app's side: sleep until there is an event to take, the latest-wins slot changes or
+    /// the app is asked to close, at most for `timeout`. It may return early. `waited` is the
+    /// caller's: a value of the slot or a request ends one wait only, whether or not it gets
+    /// read.
+    pub fn wait_events(&self, timeout: Duration, waited: &mut Waited) {
         let h = self.header();
         let seen = h.event_signal.load(Ordering::Acquire);
         let pending = h.event_head.load(Ordering::Acquire) != h.event_tail.load(Ordering::Relaxed);
-        if pending || self.intent_version() != *waited {
-            *waited = self.intent_version();
+        if pending || self.newest() != *waited {
+            *waited = self.newest();
             return;
         }
         let timeout = libc::timespec { tv_sec: timeout.as_secs() as _, tv_nsec: timeout.subsec_nanos() as _ };
@@ -221,7 +233,7 @@ impl Shm {
                 &timeout as *const libc::timespec,
             )
         };
-        *waited = self.intent_version();
+        *waited = self.newest();
     }
 }
 
@@ -246,13 +258,28 @@ mod tests {
         while writer.publish(&shm, 5, true, None, None, Some(drag)).is_some() {}
         assert!(!writer.reserve(&shm)); // full until the app reads
 
-        shm.wait_events(Duration::from_secs(60), &mut 0); // returns at once
+        shm.wait_events(Duration::from_secs(60), &mut Waited::default()); // returns at once
         let events = shm.take_events();
         assert_eq!(events.len(), EVENT_CAPACITY);
         assert_eq!(events[0], Event { seq: 1, behavior: 4, cancelled: false, emit: Some((9, args)), instance: Some(12), drag: None });
         assert_eq!(events[1], Event { seq: 2, behavior: 5, cancelled: true, emit: None, instance: None, drag: Some(drag) });
         assert!(shm.take_events().is_empty());
         assert!(writer.reserve(&shm));
-        shm.wait_events(Duration::from_millis(1), &mut 0);
+        shm.wait_events(Duration::from_millis(1), &mut Waited::default());
+    }
+
+    #[test]
+    fn a_close_request_wakes_the_app_once_and_can_be_refused() {
+        let (shm, _fd) = Shm::create().unwrap();
+        let mut waited = Waited::default();
+        assert!(!shm.asked_to_close());
+        shm.ask_to_close();
+        shm.wait_events(Duration::from_secs(60), &mut waited); // returns at once
+        shm.wait_events(Duration::from_millis(1), &mut waited);
+        assert!(shm.asked_to_close());
+        shm.refuse_to_close();
+        assert!(!shm.asked_to_close());
+        shm.ask_to_close();
+        assert!(shm.asked_to_close());
     }
 }

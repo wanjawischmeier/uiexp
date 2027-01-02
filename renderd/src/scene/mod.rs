@@ -13,4 +13,4 @@ pub use flat::FlatScene;
 pub use ingest::{Ingest, NewestDrag};
 pub use instance::Instance;
 pub use order::Reorder;
-pub use store::{Handle, SceneVersion};
+pub use store::{Handle, SceneVersion, TITLE};

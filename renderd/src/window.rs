@@ -1,24 +1,31 @@
 //! Everything renderd keeps for one client. All coordinates in here are logical px relative
-//! to the window's top-left corner: input, behaviours, the scaffold solve and what is shown.
+//! to the top-left corner of the window's content, which is inside its decorations: input, behaviours, the scaffold solve and what is shown.
 //! The IPC thread builds a window, so that attaching allocates nothing on the render
 //! thread, which owns it from then on.
 
-use crate::frame::{self, Stats};
+use crate::desk::{self, Button};
+use crate::frame::{self, decor::{Decor, Look}, Stats};
 use crate::input::{self, Input};
-use crate::gfx::Ranges;
+use crate::gfx::{Ranges, Uploads};
 use crate::layout::{LRect, Placed, Scaffold};
 use crate::scene::{NewestDrag, SceneInbox, SceneVersion};
 use crate::text::{Bitmap, Upload, WindowText};
 use crate::worker::{Job, LayoutWorker, RegionResult, Retired};
-use log::debug;
+use log::{debug, warn};
 use proto::{caps::MAX_PLACED, scene::LAYOUT_PLACED, ContainerBox, IntentWriter, Shm};
 use std::{
-    sync::{mpsc::Receiver, Arc, Mutex},
+    io::Write,
+    net::Shutdown,
+    os::unix::net::UnixStream,
+    sync::{mpsc::Receiver, Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
 /// What updating a window costs in nodes if nothing has changed.
 const IDLE_COST: usize = 16;
+
+/// How long an app may take to answer a close request before the user can disconnect it.
+const PATIENCE: Duration = Duration::from_secs(2);
 
 pub struct Window {
     pub session: u64, // unique, so it also tells layout results of older clients apart
@@ -26,7 +33,10 @@ pub struct Window {
     pub shm: Arc<Shm>,
     pub seq: u64, // newest scene seen by the render thread
     pub last_update: Option<Instant>,
-    rect: LRect, // on the surface
+    stream: Weak<UnixStream>, // the IPC thread's
+    asked: Option<Instant>,   // to close
+    frame: LRect, // on the surface, with the decorations
+    rect: LRect,  // the content, likewise
     scale: f32,  // 0 until the window has a place
     moved: bool, // the surface does not show the new place yet
     pub covered: bool, // nothing of it could be seen in the last frame
@@ -38,6 +48,7 @@ pub struct Window {
     glyphs: Receiver<Upload>,     // what they added to the atlas
     early: Option<Upload>,        // taken from `glyphs`, but for content that is not there yet
     pub painted: frame::Painted,
+    pub decor: Decor,
     shown: frame::View, // as of the last compose, for input
     quiet: frame::Quiet,
     needs_solve: bool,  // the scene or the window changed
@@ -61,6 +72,7 @@ impl Window {
         session: u64,
         pid: i32,
         shm: Arc<Shm>,
+        stream: Weak<UnixStream>,
         newest_drag: NewestDrag,
         inbox: SceneInbox,
         (text, glyphs): (WindowText, Receiver<Upload>),
@@ -71,6 +83,9 @@ impl Window {
             shm,
             seq: 0,
             last_update: None,
+            stream,
+            asked: None,
+            frame: LRect::default(),
             rect: LRect::default(),
             scale: 0.0,
             moved: false,
@@ -83,6 +98,7 @@ impl Window {
             glyphs,
             early: None,
             painted: frame::Painted::default(),
+            decor: Decor::new(),
             shown: frame::View::new(),
             quiet: frame::Quiet::new(),
             needs_solve: false,
@@ -102,9 +118,9 @@ impl Window {
         }
     }
 
-    /// Where the window is on the surface, if it has a place.
-    pub fn rect(&self) -> Option<LRect> {
-        (self.scale != 0.0).then_some(self.rect)
+    /// Where the window is on the surface with its decorations, if it has a place.
+    pub fn frame(&self) -> Option<LRect> {
+        (self.scale != 0.0).then_some(self.frame)
     }
 
     /// Queue an event for the next frame. Its position is on the surface.
@@ -116,8 +132,10 @@ impl Window {
         input::queue(&mut self.inputs, event);
     }
 
-    /// Put the window here on the surface. The edges have to be on physical pixels.
-    pub fn arrange(&mut self, rect: LRect, scale: f32) {
+    /// Put the window with its decorations here on the surface. The edges have to be on physical
+    /// pixels.
+    pub fn arrange(&mut self, frame: LRect, scale: f32) {
+        let rect = desk::content(frame, scale);
         let resized = (self.rect.w, self.rect.h, self.scale) != (rect.w, rect.h, scale);
         if resized {
             if self.scale != 0.0 {
@@ -126,9 +144,63 @@ impl Window {
             self.needs_solve = true;
             self.shm.set_window(rect.w as u32, rect.h as u32);
         }
-        self.moved |= resized || rect != self.rect;
-        (self.rect, self.scale) = (rect, scale);
+        self.moved |= resized || frame != self.frame;
+        (self.frame, self.rect, self.scale) = (frame, rect, scale);
+        self.decor.place(frame);
         self.painted.place((rect.x, rect.y), (rect.w, rect.h));
+    }
+
+    /// While the user resizes the window, its regions stay on their fallbacks.
+    pub fn set_resizing(&mut self, resizing: bool) {
+        if resizing {
+            self.quiet.begin_gesture();
+        } else {
+            self.quiet.end_gesture();
+        }
+    }
+
+    /// The close button was clicked: ask the app, or disconnect it if it has not answered.
+    pub fn close_clicked(&mut self, now: Instant) {
+        if self.stuck(now) {
+            warn!("session {} did not answer a close request; disconnecting", self.session);
+            self.disconnect();
+        } else if self.asked.is_none() || !self.shm.asked_to_close() {
+            self.asked = Some(now);
+            self.shm.ask_to_close();
+        }
+    }
+
+    /// Whether the app has left a close request unanswered for too long.
+    fn stuck(&self, now: Instant) -> bool {
+        self.asked.is_some_and(|at| now.saturating_duration_since(at) >= PATIENCE) && self.shm.asked_to_close()
+    }
+
+    /// Close the connection. The IPC thread notices, and reports that the client is gone.
+    pub fn disconnect(&self) {
+        let Some(stream) = self.stream.upgrade() else { return };
+        // best effort: neither blocks
+        let _ = (&*stream).write(b"closed by the user");
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+
+    /// Bring the decorations up to date. True if they have changed: then `uploads` must be
+    /// uploaded.
+    pub fn decorate(
+        &mut self,
+        active: bool,
+        close: Button,
+        now: Instant,
+        ranges: &mut Ranges,
+        uploads: &mut Uploads,
+        worker: &LayoutWorker,
+    ) -> bool {
+        if self.updated {
+            // only now the glyphs of a new title are uploaded
+            self.decor.set_title(self.cache.title(), |old| worker.retire_layout(old));
+        }
+        let size = (self.frame.w, self.frame.h);
+        let look = Look { size, scale: self.scale, active, close, stuck: self.stuck(now) };
+        self.decor.compose(look, ranges, uploads)
     }
 
     /// Whether the window has another place than in the last frame.
@@ -294,6 +366,7 @@ impl Window {
     /// Cancel the pending jobs, give back GPU memory and have the rest freed elsewhere.
     pub fn close(mut self: Box<Self>, worker: &LayoutWorker, ranges: &mut Ranges) {
         self.painted.clear(ranges);
+        self.decor.clear(ranges);
         worker.close(self.session);
         worker.retire(Retired::Window(self));
     }

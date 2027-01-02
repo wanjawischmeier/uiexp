@@ -149,6 +149,14 @@ impl SceneVersion {
                 }
                 // ingest has already dropped what an outdated answer placed
                 Patch::Answer { .. } => {}
+                Patch::SetTitle(ref title) => {
+                    if !title.bytes.get(..title.len as usize).is_some_and(|b| std::str::from_utf8(b).is_ok()) {
+                        return Err(ApplyError::Text(NO_NODE));
+                    }
+                    if next.title() != title.text() {
+                        (next.title, next.title_rev) = (Some(**title), commit.seq);
+                    }
+                }
                 Patch::RemoveBehavior { id } => {
                     if next.behaviors.iter().any(|b| b.id == id) {
                         Arc::make_mut(&mut next.behaviors).retain(|b| b.id != id);

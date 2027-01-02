@@ -88,8 +88,12 @@ fn fs(v: VsOut) -> @location(0) vec4<f32> {
     }
     let outer = 1.0 - smoothstep(-aa, aa, distance);
     let inner = 1.0 - smoothstep(-aa, aa, distance + v.shape.y);
-    let fill_weight = select(inner, 1.0, v.shape.y <= 0.0);
-    let fill = v.color * fill_weight;
+    if v.shape.y <= 0.0 {
+        // only round corners are smoothed: neighbours share their straight edges
+        let inside = select(clamp(0.5 - distance / aa, 0.0, 1.0), 1.0, v.shape.x <= 0.0);
+        return vec4<f32>(v.color.rgb, v.color.a * inside);
+    }
+    let fill = v.color * inner;
     let border = v.border_color * max(outer - inner, 0.0);
     return fill + border;
 }

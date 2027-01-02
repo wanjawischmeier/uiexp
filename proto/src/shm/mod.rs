@@ -104,6 +104,24 @@ impl Shm {
         (hd.win_w.load(Ordering::Relaxed), hd.win_h.load(Ordering::Relaxed))
     }
 
+    /// Ask the app to close its window, and wake it.
+    pub fn ask_to_close(&self) {
+        self.header().close_asked.fetch_add(1, Ordering::Release);
+        self.wake_app();
+    }
+
+    /// Whether the app was asked to close its window, and has not refused.
+    pub fn asked_to_close(&self) -> bool {
+        let hd = self.header();
+        hd.close_asked.load(Ordering::Acquire) != hd.close_refused.load(Ordering::Acquire)
+    }
+
+    /// The app's side: keep the window.
+    pub fn refuse_to_close(&self) {
+        let hd = self.header();
+        hd.close_refused.store(hd.close_asked.load(Ordering::Acquire), Ordering::Release);
+    }
+
     pub fn set_mouse(&self, x: f32, y: f32, buttons: u32) {
         let hd = self.header();
         hd.mouse_x.store(x.to_bits(), Ordering::Relaxed);

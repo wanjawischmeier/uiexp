@@ -6,9 +6,11 @@
 //! tabs or space, and toggle an overlay with `o`. On the dashboard, drag widgets: the app
 //! computes where the others go. Escape cancels a drag.
 //!
-//! usage: demo3 [--stall] [--drop-timeout] [--stress | --small]
+//! usage: demo3 [--stall] [--drop-timeout] [--keep-open | --ignore-close] [--stress | --small]
 //!   --stall          every 10th tick, block for 2 s before committing
 //!   --drop-timeout   a dropped widget goes back if the app does not answer within 500 ms
+//!   --keep-open      refuse to close the window
+//!   --ignore-close   don't even answer: after 2 s, a second click disconnects the app
 //!   --stress         instead of all that, a page that fills the caps; `o` toggles large
 //!                    overlapping boxes
 //!   --small          likewise, a window with little in it
@@ -52,8 +54,17 @@ fn send(client: &mut Client, patches: &mut Patches) -> Result<(), ClientError> {
     Ok(())
 }
 
-fn run(client: &mut Client, demo: &mut dyn Demo, stall: bool) -> Result<(), ClientError> {
+/// What to do if the user wants to close the window.
+#[derive(Clone, Copy, PartialEq)]
+enum OnClose {
+    Close,
+    Refuse,
+    Ignore,
+}
+
+fn run(client: &mut Client, demo: &mut dyn Demo, title: &str, stall: bool, on_close: OnClose) -> Result<(), ClientError> {
     let mut patches = Patches::new();
+    patches.title(title);
     demo.build(&mut patches);
     send(client, &mut patches)?;
 
@@ -61,6 +72,16 @@ fn run(client: &mut Client, demo: &mut dyn Demo, stall: bool) -> Result<(), Clie
     let mut next = Instant::now() + TICK;
     while client.is_connected() {
         let mut events = client.wait_events(next.saturating_duration_since(Instant::now()));
+        if client.close_requested() {
+            match on_close {
+                OnClose::Close => return Ok(()),
+                OnClose::Refuse => {
+                    info!("asked to close the window; refusing");
+                    client.refuse_close();
+                }
+                OnClose::Ignore => {}
+            }
+        }
         let intent = client.intent();
         // An intent without a drag follows its drop event, which may have arrived since.
         events.extend(client.events());
@@ -100,6 +121,13 @@ fn main() {
     let (stress, small) = (flag("--stress"), flag("--small"));
     let drop_timeout = flag("--drop-timeout").then_some(DROP_TIMEOUT);
 
+    let on_close = match (flag("--keep-open"), flag("--ignore-close")) {
+        (true, _) => OnClose::Refuse,
+        (_, true) => OnClose::Ignore,
+        _ => OnClose::Close,
+    };
+    let name = if stress { "demo3 stress" } else if small { "demo3 small" } else { "demo3" };
+
     let mut announced = false;
     loop {
         match Client::connect() {
@@ -113,11 +141,15 @@ fn main() {
                 } else {
                     Box::new(model::Model::new(drop_timeout))
                 };
-                if let Err(e) = run(&mut client, &mut *demo, stall) {
+                if let Err(e) = run(&mut client, &mut *demo, &format!("{name} #{}", client.session()), stall, on_close) {
                     warn!("session failed: {e:?}");
                 }
                 if let Some(why) = client.rejection() {
                     warn!("renderd: {why}");
+                }
+                if client.close_requested() {
+                    info!("the window was closed");
+                    return;
                 }
                 info!("session ended; re-attaching");
             }

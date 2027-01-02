@@ -69,6 +69,9 @@ fn subtract(part: Clip, cover: Clip, rest: &mut Vec<Clip>) {
     rest.extend(around.into_iter().filter(|&c| !thin(c)));
 }
 
+/// A part of a window that has its own position table: the first entry of that, and its draws.
+pub type Part<'a> = (&'a Entry, &'a [(Draw, Extent)]);
+
 /// What to draw of all windows. Rebuilt in every frame.
 #[derive(Default)]
 pub struct Visible {
@@ -76,7 +79,7 @@ pub struct Visible {
     parts: Vec<Clip>,  // scratch
     rest: Vec<Clip>,   // scratch
     draws: Vec<Draw>,
-    windows: Vec<(usize, Range<usize>)>, // the topmost first, with its draws
+    lists: Vec<(usize, usize, Range<usize>)>, // the topmost first: window, part of it, its draws
     area: f32,
 }
 
@@ -84,17 +87,26 @@ impl Visible {
     pub fn clear(&mut self) {
         self.covers.clear();
         self.draws.clear();
-        self.windows.clear();
+        self.lists.clear();
         self.area = 0.0;
     }
 
-    /// Add the window below those that were added before. `entry` is its place. Returns whether
-    /// any of it can be seen, no matter what it draws.
-    pub fn add(&mut self, window: usize, entry: &Entry, draws: &[(Draw, Extent)], surface: (f32, f32)) -> bool {
-        let place = common(entry.clip, [0.0, 0.0, surface.0, surface.1]);
-        if self.hides(place) {
+    /// Add the window below those that were added before. It fills `place`. Each of its parts has
+    /// a place of its own in there, and no two overlap. Returns whether any of the window can be
+    /// seen, no matter what it draws.
+    pub fn add(&mut self, window: usize, place: Clip, parts: &[Part], surface: (f32, f32)) -> bool {
+        let surface = [0.0, 0.0, surface.0, surface.1];
+        if self.hides(common(place, surface)) {
             return false;
         }
+        for (part, &(entry, draws)) in parts.iter().enumerate() {
+            self.add_part((window, part), entry, draws, surface);
+        }
+        true
+    }
+
+    fn add_part(&mut self, (window, part): (usize, usize), entry: &Entry, draws: &[(Draw, Extent)], surface: Clip) {
+        let place = common(entry.clip, surface);
         let [x, y] = entry.offset;
         let on_surface = |c: Clip| common([c[0] + x, c[1] + y, c[2] + x, c[3] + y], place);
         let first = self.draws.len();
@@ -108,13 +120,12 @@ impl Visible {
             self.cover(on_surface(extent.cover));
         }
         self.draws[first..].reverse();
-        self.windows.push((window, first..self.draws.len()));
-        true
+        self.lists.push((window, part, first..self.draws.len()));
     }
 
-    /// The visible windows in paint order, each with what to draw of it.
-    pub fn windows(&self) -> impl Iterator<Item = (usize, &[Draw])> {
-        self.windows.iter().rev().map(|(window, draws)| (*window, &self.draws[draws.clone()]))
+    /// The parts of visible windows in paint order, each with its window and what to draw of it.
+    pub fn lists(&self) -> impl Iterator<Item = (usize, usize, &[Draw])> {
+        self.lists.iter().rev().map(|(window, part, draws)| (*window, *part, &self.draws[draws.clone()]))
     }
 
     /// How much the draws cover, px².
@@ -170,11 +181,12 @@ mod tests {
         let front = Extent { bounds: [0.0, 0.0, 10.0, 10.0], cover: NOTHING, area: 100.0 };
         let draw = |start| Draw { page: 0, start, end: start + 1 };
         let entry = Entry::new([x, y], [x, y, x + w, y + h]);
-        all.add(window, &entry, &[(draw(0), back), (draw(5), front)], SURFACE)
+        let draws = [(draw(0), back), (draw(5), front)];
+        all.add(window, entry.clip, &[(&entry, &draws[..])], SURFACE)
     }
 
     fn shown(all: &Visible) -> Vec<(usize, Vec<u32>)> {
-        all.windows().map(|(w, draws)| (w, draws.iter().map(|d| d.start).collect())).collect()
+        all.lists().map(|(w, _, draws)| (w, draws.iter().map(|d| d.start).collect())).collect()
     }
 
     #[test]

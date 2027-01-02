@@ -14,6 +14,8 @@ pub struct Header {
     pub event_signal: AtomicU32,  // futex word, changes with every event
     pub event_head: AtomicU64,    // seq of the newest event, written by renderd
     pub event_tail: AtomicU64,    // seq of the last event taken, written by the app
+    pub close_asked: AtomicU32,   // how often the app was asked to close, written by renderd
+    pub close_refused: AtomicU32, // `close_asked` when the app last refused, written by the app
 }
 
 impl Header {
@@ -29,8 +31,10 @@ impl Header {
             event_signal: AtomicU32::new(0),
             event_head: AtomicU64::new(0),
             event_tail: AtomicU64::new(0),
+            close_asked: AtomicU32::new(0),
+            close_refused: AtomicU32::new(0),
         }
     }
 }
 
-const _: () = assert!(size_of::<Header>() == 48);
+const _: () = assert!(size_of::<Header>() == 56);

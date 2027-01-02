@@ -16,6 +16,8 @@ pub enum Patch {
     /// drag has started and the commit acks nothing new, so they should hold every rect that
     /// drag may have changed.
     Answer { gesture: u64, seq: u64 },
+    /// What the title bar of the window says. Only the words count, not their looks.
+    SetTitle(Box<WireText>),
 }
 
 #[derive(Clone, Debug)]

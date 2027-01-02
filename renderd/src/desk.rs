@@ -1,4 +1,5 @@
-//! Where the windows are on the surface, which is above which, and which gets the input.
+//! Where the windows are on the surface, which is above which, and which gets the input. The
+//! rect of a window includes its decorations here: see `content`.
 
 use crate::input::Input;
 use crate::layout::LRect;
@@ -7,7 +8,22 @@ use crate::layout::LRect;
 const STEP: f32 = 32.0;
 
 /// At least this much of a window stays on the surface, so that it can be moved back.
-const REACH: f32 = 48.0;
+const REACH: f32 = 64.0;
+
+/// The height of the title bar, which has no border above it.
+pub const BAR: f32 = 28.0;
+pub const BORDER: f32 = 1.0;
+pub const CLOSE: f32 = 36.0; // the width of the close button
+
+/// Windows can't be made smaller than this.
+const MIN_SIZE: (f32, f32) = (160.0, BAR + 60.0);
+
+/// How far outside of its border a window can still be resized.
+const GRIP: f32 = 6.0;
+/// The same inside, at the top, as there is no room outside if the window is at the top of the
+/// surface.
+const TOP_GRIP: f32 = 4.0;
+const CORNER: f32 = 16.0; // how far from a corner both of its edges are resized
 
 /// Where the `i`th window opens on a surface of this size: a bit further down and to the right
 /// than the one before.
@@ -17,17 +33,89 @@ pub fn cascade(i: usize, size: (f32, f32)) -> LRect {
     LRect { x: along(size.0 - w), y: along(size.1 - h), w, h }
 }
 
+fn snap(v: f32, scale: f32) -> f32 {
+    (v * scale).round() / scale
+}
+
 /// The closest place on physical pixels, or text blurs, and within reach. Moving a window never
 /// changes its size.
 pub fn keep(r: LRect, size: (f32, f32), scale: f32) -> LRect {
-    let snap = |v: f32| (v * scale).round() / scale;
     let x = r.x.min(size.0 - REACH).max(REACH - r.w);
     let y = r.y.min(size.1 - REACH).max(0.0);
-    LRect { x: snap(x), y: snap(y), w: snap(r.w), h: snap(r.h) }
+    LRect { x: snap(x, scale), y: snap(y, scale), w: snap(r.w, scale), h: snap(r.h, scale) }
 }
 
-fn contains(r: LRect, x: f32, y: f32) -> bool {
-    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+/// Move these edges of a window, as far as they may go. The others stay.
+fn stretch(r: LRect, edges: Edges, (dx, dy): (f32, f32), size: (f32, f32), scale: f32) -> LRect {
+    let (mut x0, mut y0, mut x1, mut y1) = (r.x, r.y, r.x + r.w, r.y + r.h);
+    if edges.left {
+        x0 = (x0 + dx).min(x1 - MIN_SIZE.0).min(size.0 - REACH);
+    }
+    if edges.right {
+        x1 = (x1 + dx).max(x0 + MIN_SIZE.0).max(REACH);
+    }
+    if edges.top {
+        y0 = (y0 + dy).min(y1 - MIN_SIZE.1).min(size.1 - REACH).max(0.0);
+    }
+    if edges.bottom {
+        y1 = (y1 + dy).max(y0 + MIN_SIZE.1);
+    }
+    let (x, y) = (snap(x0, scale), snap(y0, scale));
+    LRect { x, y, w: snap(snap(x1, scale) - x, scale), h: snap(snap(y1, scale) - y, scale) }
+}
+
+/// The part of a window that belongs to the app.
+pub fn content(r: LRect, scale: f32) -> LRect {
+    let (bar, line) = (snap(BAR, scale), snap(BORDER, scale));
+    let inner = |length: f32, around: f32| snap((length - around).max(0.0), scale);
+    LRect { x: r.x + line, y: r.y + bar, w: inner(r.w, 2.0 * line), h: inner(r.h, bar + line) }
+}
+
+/// Edges of a window that move together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Edges {
+    pub left: bool,
+    pub right: bool,
+    pub top: bool,
+    pub bottom: bool,
+}
+
+/// What of a window is at some position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    Content,
+    Title,
+    Close,
+    Edge(Edges),
+}
+
+fn part_at(r: LRect, (x, y): (f32, f32)) -> Option<Part> {
+    // how far inside, seen from each edge
+    let (left, right, top, bottom) = (x - r.x, r.x + r.w - x, y - r.y, r.y + r.h - y);
+    if left.min(right).min(top).min(bottom) < -GRIP {
+        return None;
+    }
+    if left.min(right).min(bottom) < BORDER || top < TOP_GRIP {
+        let (left, top) = (left < CORNER, top < CORNER);
+        // one of them, even in a tiny window
+        let (right, bottom) = (!left && right < CORNER, !top && bottom < CORNER);
+        return Some(Part::Edge(Edges { left, right, top, bottom }));
+    }
+    Some(if top >= BAR {
+        Part::Content
+    } else if right <= CLOSE {
+        Part::Close
+    } else {
+        Part::Title
+    })
+}
+
+/// How the close button looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Idle,
+    Hovered,
+    Pressed,
 }
 
 /// Lets `n` windows take turns: `step` is called once for each, starting with `first`, until
@@ -53,6 +141,22 @@ pub fn take_turns(
     (next, waited)
 }
 
+/// What a held button does with a window itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Move,
+    Resize(Edges),
+    Close,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Hold {
+    window: u64,
+    action: Action,
+    from: (f32, f32), // the pointer, when it began
+    rect: LRect,      // of the window, likewise
+}
+
 /// Keeps the stacking order and the focus, and decides which window gets an input event.
 /// Windows are known by their session, and all positions are on the surface. `rect`
 /// says where a window is, if it has a place.
@@ -62,11 +166,13 @@ pub struct Router {
     pointer: (f32, f32),
     inside: bool, // the pointer is on the surface
     held: u32,    // buttons: bit 0 left, 1 right, 2 middle
-    under: Option<u64>, // has the pointer
+    over: Option<(u64, Part)>, // what the pointer is over
+    under: Option<u64>, // has the pointer, which is over its content or was pressed there
     grab: Option<u64>,  // where the first held button was pressed: keeps the pointer until all are up
+    hold: Option<Hold>, // or what it does, if that was not in the content
     keys: Option<u64>,  // has the focus
     mover: bool, // the key is held with which a press moves the window
-    moving: Option<(u64, (f32, f32))>, // the window being moved, and where in it the pointer holds it
+    closing: Option<u64>, // its close button was clicked
 }
 
 impl Router {
@@ -84,14 +190,8 @@ impl Router {
             }
             Input::Button { button, down: true } => {
                 if self.held == 0 {
-                    self.focus(self.under, &mut out);
-                    let moved = self.under.filter(|_| self.mover && button == 0);
-                    if let Some((w, r)) = moved.and_then(|w| Some((w, rect(w)?))) {
-                        self.moving = Some((w, (self.pointer.0 - r.x, self.pointer.1 - r.y)));
-                        self.point(rect, &mut out);
-                    } else {
-                        self.grab = self.under;
-                    }
+                    self.focus(self.over.map(|(window, _)| window), &mut out);
+                    self.press(button, rect, &mut out);
                 }
                 self.held |= 1 << button;
                 out.extend(self.grab.map(|w| (w, input)));
@@ -100,19 +200,41 @@ impl Router {
                 self.held &= !(1 << button);
                 out.extend(self.grab.map(|w| (w, input)));
                 if self.held == 0 {
-                    (self.grab, self.moving) = (None, None);
+                    if let Some(Hold { window, action: Action::Close, .. }) = self.hold {
+                        self.closing = (self.over == Some((window, Part::Close))).then_some(window);
+                    }
+                    (self.grab, self.hold) = (None, None);
                     self.point(rect, &mut out);
                 }
             }
             Input::Key(_) => out.extend(self.keys.map(|w| (w, input))),
             Input::FocusLost => {
                 // the buttons may come up without us hearing of it
-                (self.held, self.mover, self.moving) = (0, false, None);
+                (self.held, self.mover, self.hold) = (0, false, None);
                 out.extend(self.grab.take().map(|w| (w, input)));
                 self.point(rect, &mut out);
             }
         }
         out
+    }
+
+    /// The first button goes down: for the content, or for the window itself.
+    fn press(&mut self, button: u8, rect: impl Fn(u64) -> Option<LRect>, out: &mut Vec<(u64, Input)>) {
+        let Some((window, part)) = self.over else { return };
+        let action = match part {
+            Part::Content if !self.mover || button != 0 => {
+                self.grab = Some(window);
+                return;
+            }
+            _ if button != 0 => return,
+            _ if self.mover => Action::Move,
+            Part::Edge(edges) => Action::Resize(edges),
+            Part::Close => Action::Close,
+            Part::Content | Part::Title => Action::Move,
+        };
+        let Some(at) = rect(window) else { return };
+        self.hold = Some(Hold { window, action, from: self.pointer, rect: at });
+        self.point(rect, out);
     }
 
     /// The windows have changed: tell them where the pointer is now.
@@ -122,11 +244,13 @@ impl Router {
         out
     }
 
-    /// No window has the pointer while one is being moved.
+    /// No content has the pointer while something is done with a window.
     fn point(&mut self, rect: impl Fn(u64) -> Option<LRect>, out: &mut Vec<(u64, Input)>) {
         let (x, y) = self.pointer;
-        let topmost = || self.order.iter().rev().copied().find(|&w| rect(w).is_some_and(|r| contains(r, x, y)));
-        let target = self.grab.or_else(|| if self.inside && self.moving.is_none() { topmost() } else { None });
+        let topmost = || self.order.iter().rev().find_map(|&w| Some((w, part_at(rect(w)?, (x, y))?)));
+        self.over = if self.inside { topmost() } else { None };
+        let content = self.over.filter(|&(_, part)| part == Part::Content && self.hold.is_none());
+        let target = self.grab.or(content.map(|(window, _)| window));
         if self.under != target {
             out.extend(self.under.map(|w| (w, Input::Leave)));
             self.under = target;
@@ -152,9 +276,45 @@ impl Router {
         self.mover = held;
     }
 
-    /// The window that is being moved, and where its corner should be.
-    pub fn moving(&self) -> Option<(u64, (f32, f32))> {
-        self.moving.map(|(w, (x, y))| (w, (self.pointer.0 - x, self.pointer.1 - y)))
+    /// The window that is being moved or resized, and where it should be.
+    pub fn placing(&self, size: (f32, f32), scale: f32) -> Option<(u64, LRect)> {
+        let Hold { window, action, from, rect: r } = self.hold?;
+        let by = (self.pointer.0 - from.0, self.pointer.1 - from.1);
+        match action {
+            Action::Move => Some((window, keep(LRect { x: r.x + by.0, y: r.y + by.1, ..r }, size, scale))),
+            Action::Resize(edges) => Some((window, stretch(r, edges, by, size, scale))),
+            Action::Close => None,
+        }
+    }
+
+    /// The window that is being resized.
+    pub fn resizing(&self) -> Option<u64> {
+        self.hold.filter(|h| matches!(h.action, Action::Resize(_))).map(|h| h.window)
+    }
+
+    /// The edges the pointer holds, or would resize.
+    pub fn edges(&self) -> Option<Edges> {
+        match (self.hold, self.over) {
+            (Some(Hold { action: Action::Resize(edges), .. }), _) => Some(edges),
+            (None, Some((_, Part::Edge(edges)))) if self.grab.is_none() && !self.mover => Some(edges),
+            _ => None,
+        }
+    }
+
+    pub fn close_button(&self, window: u64) -> Button {
+        if self.over != Some((window, Part::Close)) {
+            return Button::Idle;
+        }
+        match self.hold {
+            Some(Hold { window: w, action: Action::Close, .. }) if w == window => Button::Pressed,
+            None if self.grab.is_none() => Button::Hovered,
+            _ => Button::Idle,
+        }
+    }
+
+    /// The window whose close button was clicked since the last call.
+    pub fn take_closing(&mut self) -> Option<u64> {
+        self.closing.take()
     }
 
     /// A new window gets the focus and is above all others. While a button is held, it opens
@@ -174,7 +334,9 @@ impl Router {
         let is = |w: &mut u64| *w == window;
         self.under.take_if(is);
         self.grab.take_if(is);
-        self.moving.take_if(|(w, _)| *w == window);
+        self.hold.take_if(|h| h.window == window);
+        self.over.take_if(|(w, _)| *w == window);
+        self.closing.take_if(is);
         if self.keys.take_if(is).is_some() {
             self.keys = self.order.last().copied();
         }
@@ -216,8 +378,8 @@ mod tests {
             let r = keep(LRect { x, y, w: 60.0, h: 60.0 }, (100.0, 100.0), 1.0);
             (r.x, r.y)
         };
-        assert_eq!(at(-500.0, -500.0), (-12.0, 0.0));
-        assert_eq!(at(500.0, 500.0), (52.0, 52.0));
+        assert_eq!(at(-500.0, -500.0), (4.0, 0.0));
+        assert_eq!(at(500.0, 500.0), (36.0, 36.0));
     }
 
     #[test]
@@ -243,7 +405,7 @@ mod tests {
     #[test]
     fn a_press_keeps_the_pointer_in_its_window_and_takes_the_keys() {
         // window 1 on the left, 2 on the right, nothing from 200 on
-        let rect = |w: u64| Some(LRect { x: 100.0 * (w - 1) as f32, y: 0.0, w: 100.0, h: 50.0 });
+        let rect = |w: u64| Some(LRect { x: 100.0 * (w - 1) as f32, y: 0.0, w: 100.0, h: 100.0 });
         let mut router = Router::default();
         assert!(router.handle(Input::Key('a'), rect).is_empty());
         router.opened(2);
@@ -262,39 +424,39 @@ mod tests {
         let button = |button, down| Input::Button { button, down };
 
         assert_eq!(send(Input::Key('a')).0, [(1, "key")]);
-        assert_eq!(send(Input::Move(10.0, 0.0)), (vec![(1, "move")], Some(0)));
-        assert_eq!(send(Input::Move(110.0, 0.0)), (vec![(1, "leave"), (2, "move")], None));
-        send(Input::Move(10.0, 0.0));
+        assert_eq!(send(Input::Move(10.0, 50.0)), (vec![(1, "move")], Some(0)));
+        assert_eq!(send(Input::Move(110.0, 50.0)), (vec![(1, "leave"), (2, "move")], None));
+        send(Input::Move(10.0, 50.0));
         assert_eq!(send(button(0, true)), (vec![(1, "down")], Some(1)));
-        assert_eq!(send(Input::Move(110.0, 0.0)), (vec![(1, "move")], Some(1)));
+        assert_eq!(send(Input::Move(110.0, 50.0)), (vec![(1, "move")], Some(1)));
         send(button(1, true));
         assert_eq!(send(button(0, false)), (vec![(1, "up")], Some(2)));
         assert_eq!(send(button(1, false)), (vec![(1, "up"), (1, "leave"), (2, "move")], None));
         assert_eq!(send(Input::Key('a')).0, [(1, "key")]);
 
         // a press beside the windows takes the focus away
-        send(Input::Move(210.0, 0.0));
+        send(Input::Move(210.0, 50.0));
         assert_eq!(send(button(0, true)).0, [(1, "lost")]);
         assert!(send(button(0, false)).0.is_empty());
         assert!(send(Input::Key('a')).0.is_empty());
 
-        send(Input::Move(110.0, 0.0));
+        send(Input::Move(110.0, 50.0));
         assert_eq!(send(button(0, true)).0, [(2, "down")]);
         assert_eq!(send(Input::FocusLost).0, [(2, "lost"), (2, "move")]);
         assert_eq!(send(button(0, false)).0, [(2, "move")]);
         assert_eq!(send(Input::Key('a')).0, [(2, "key")]);
 
         // the press that changes the focus also reaches the window
-        send(Input::Move(10.0, 0.0));
+        send(Input::Move(10.0, 50.0));
         assert_eq!(send(button(0, true)).0, [(2, "lost"), (1, "down")]);
     }
 
     #[test]
     fn a_press_raises_the_topmost_window_under_it() {
         // 1 from 50 to 150, 2 from 100 to 200, 3 from 150 to 250
-        let rect = |w: u64| Some(LRect { x: 50.0 * w as f32, y: 0.0, w: 100.0, h: 50.0 });
+        let rect = |w: u64| Some(LRect { x: 50.0 * w as f32, y: 0.0, w: 100.0, h: 100.0 });
         let click = |router: &mut Router, x| {
-            router.handle(Input::Move(x, 0.0), rect);
+            router.handle(Input::Move(x, 50.0), rect);
             router.handle(Input::Button { button: 0, down: true }, rect);
             router.handle(Input::Button { button: 0, down: false }, rect);
             (router.order().to_vec(), router.active())
@@ -335,30 +497,100 @@ mod tests {
         assert_eq!((router.order(), router.active()), (&[1, 3, 2][..], Some(2)));
     }
 
+    /// The left button goes down or up.
+    fn left(down: bool) -> Input {
+        Input::Button { button: 0, down }
+    }
+
     #[test]
     fn a_press_with_the_key_moves_the_window_and_not_its_content() {
-        let rect = |w: u64| Some(LRect { x: 50.0 * w as f32, y: 20.0, w: 100.0, h: 50.0 });
-        let button = |down| Input::Button { button: 0, down };
+        let (size, rect) = ((500.0, 500.0), |w: u64| Some(LRect { x: 50.0 * w as f32, y: 20.0, w: 100.0, h: 90.0 }));
         let mut router = Router::default();
         router.opened(1);
         router.opened(2);
-        router.handle(Input::Move(60.0, 30.0), rect);
+        router.handle(Input::Move(60.0, 60.0), rect);
         router.set_mover(true);
-        let sent = router.handle(button(true), rect);
+        let sent = router.handle(left(true), rect);
         assert!(matches!(sent[..], [(2, Input::FocusLost), (1, Input::Leave)]));
-        assert_eq!((router.order(), router.moving()), (&[2, 1][..], Some((1, (50.0, 20.0)))));
+        assert_eq!((router.order(), router.placing(size, 1.0)), (&[2, 1][..], Some((1, rect(1).unwrap()))));
 
         // other windows don't notice, and the key may be released
         router.set_mover(false);
-        assert!(router.handle(Input::Move(160.0, 35.0), rect).is_empty());
-        assert_eq!(router.moving(), Some((1, (150.0, 25.0))));
+        assert!(router.handle(Input::Move(160.0, 65.0), rect).is_empty());
+        let moved = LRect { x: 150.0, y: 25.0, ..rect(1).unwrap() };
+        assert_eq!(router.placing(size, 1.0), Some((1, moved)));
         assert!(router.pointer_in(1).is_none() && router.pointer_in(2).is_none());
 
-        assert!(matches!(router.handle(button(false), rect)[..], [(2, Input::Move(..))]));
-        assert_eq!(router.moving(), None);
+        assert!(matches!(router.handle(left(false), rect)[..], [(2, Input::Move(..))]));
+        assert_eq!(router.placing(size, 1.0), None);
         router.set_mover(true);
-        router.handle(button(true), rect);
+        router.handle(left(true), rect);
         router.closed(2);
-        assert_eq!(router.moving(), None);
+        assert_eq!(router.placing(size, 1.0), None);
+    }
+
+    #[test]
+    fn a_window_has_parts() {
+        let r = LRect { x: 100.0, y: 100.0, w: 200.0, h: 200.0 };
+        let edges = |left, right, top, bottom| Some(Part::Edge(Edges { left, right, top, bottom }));
+        for (at, part) in [
+            ((200.0, 200.0), Some(Part::Content)),
+            ((101.0, 200.0), Some(Part::Content)),
+            ((110.0, 110.0), Some(Part::Title)),
+            ((290.0, 110.0), Some(Part::Close)),
+            ((95.0, 200.0), edges(true, false, false, false)),
+            ((95.0, 105.0), edges(true, false, true, false)),
+            ((200.0, 102.0), edges(false, false, true, false)),
+            ((303.0, 290.0), edges(false, true, false, true)),
+            ((200.0, 305.0), edges(false, false, false, true)),
+            ((93.0, 200.0), None),
+            ((200.0, 307.0), None),
+        ] {
+            assert_eq!(part_at(r, at), part, "{at:?}");
+        }
+        assert_eq!(content(r, 1.0), LRect { x: 101.0, y: 128.0, w: 198.0, h: 171.0 });
+    }
+
+    #[test]
+    fn edges_move_as_far_as_they_may_and_the_others_stay() {
+        let r = LRect { x: 100.0, y: 100.0, w: 200.0, h: 200.0 };
+        let stretch = |edges, by| stretch(r, edges, by, (1000.0, 1000.0), 1.0);
+        let corner = Edges { left: true, top: true, ..Edges::default() };
+        assert_eq!(stretch(corner, (-10.0, 20.0)), LRect { x: 90.0, y: 120.0, w: 210.0, h: 180.0 });
+        assert_eq!(stretch(corner, (500.0, -500.0)), LRect { x: 140.0, y: 0.0, w: 160.0, h: 300.0 });
+        let corner = Edges { right: true, bottom: true, ..Edges::default() };
+        assert_eq!(stretch(corner, (10.0, -500.0)), LRect { w: 210.0, h: MIN_SIZE.1, ..r });
+    }
+
+    #[test]
+    fn the_title_bar_and_the_edges_are_not_for_the_content() {
+        let (size, r) = ((1000.0, 1000.0), LRect { x: 100.0, y: 100.0, w: 200.0, h: 200.0 });
+        let rect = |_: u64| Some(r);
+        let mut router = Router::default();
+        router.opened(1);
+
+        router.handle(Input::Move(150.0, 110.0), rect);
+        assert!(router.handle(left(true), rect).is_empty());
+        router.handle(Input::Move(160.0, 110.0), rect);
+        assert_eq!(router.placing(size, 1.0), Some((1, LRect { x: 110.0, ..r })));
+        router.handle(left(false), rect);
+
+        router.handle(Input::Move(302.0, 200.0), rect);
+        assert!(router.edges().is_some_and(|e| e.right) && router.resizing().is_none());
+        router.handle(left(true), rect);
+        router.handle(Input::Move(322.0, 250.0), rect);
+        assert_eq!((router.placing(size, 1.0), router.resizing()), (Some((1, LRect { w: 220.0, ..r })), Some(1)));
+        router.handle(left(false), rect);
+
+        // the close button only counts if the button also comes up there
+        for (x, closing) in [(150.0, None), (290.0, Some(1))] {
+            router.handle(Input::Move(285.0, 110.0), rect);
+            assert_eq!(router.close_button(1), Button::Hovered);
+            router.handle(left(true), rect);
+            assert_eq!(router.close_button(1), Button::Pressed);
+            router.handle(Input::Move(x, 110.0), rect);
+            router.handle(left(false), rect);
+            assert_eq!((router.take_closing(), router.take_closing()), (closing, None));
+        }
     }
 }

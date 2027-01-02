@@ -66,7 +66,7 @@ pub fn cleanup() {
 
 struct Client {
     session: u64,
-    stream: UnixStream, // closing it tells the client; the fd must not be duplicated
+    stream: Arc<UnixStream>, // closing it tells the client; the fd must not be duplicated
     ingest: Ingest,
     active: bool, // there may be something in its ring
 }
@@ -140,7 +140,7 @@ impl Server {
                     Err(why) => {
                         warn!("ipc: session {}: {why}", client.session);
                         // best effort: the client may be gone already
-                        let _ = client.stream.write_all(why.as_bytes());
+                        let _ = (&*client.stream).write_all(why.as_bytes());
                         self.close(i);
                         continue;
                     }
@@ -155,7 +155,7 @@ impl Server {
         let Some(i) = self.clients.iter().position(|c| c.session == session) else { return };
         let client = &mut self.clients[i];
         let mut buf = [0u8; 256];
-        match client.stream.read(&mut buf) {
+        match (&*client.stream).read(&mut buf) {
             Ok(0) => {
                 info!("ipc: session {session}: client closed the connection");
                 self.close(i);
@@ -211,9 +211,10 @@ impl Server {
             return stream.write_all(b"no room for another window");
         };
         self.epoll.add(&stream, session)?;
+        let stream = Arc::new(stream);
 
         let (ingest, inbox, newest_drag) = Ingest::new(shm.clone());
-        let window = Box::new(Window::new(session, pid, shm, newest_drag, inbox, text));
+        let window = Box::new(Window::new(session, pid, shm, Arc::downgrade(&stream), newest_drag, inbox, text));
         let _ = self.tx.send(IpcEvent::Attached(window));
         // It can commit before we first look, and does not ring before we have.
         self.clients.push(Client { session, stream, ingest, active: true });
@@ -294,6 +295,17 @@ mod tests {
             let n = stream.read(&mut why).unwrap();
             assert!(why[..n].starts_with(b"commit decode failed"));
         }
+
+        // the user closes a window whose app does not answer
+        let mut stream = UnixStream::connect(&path).unwrap();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
+        proto::recv_hello(&stream).unwrap();
+        let Ok(IpcEvent::Attached(window)) = rx.recv_timeout(PATIENCE) else { panic!("not attached") };
+        window.disconnect();
+        assert!(matches!(rx.recv_timeout(PATIENCE), Ok(IpcEvent::Detached { session: 3 })));
+        let mut why = String::new();
+        stream.read_to_string(&mut why).unwrap();
+        assert_eq!(why, "closed by the user");
         let _ = fs::remove_file(&path);
     }
 }
