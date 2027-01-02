@@ -6,18 +6,20 @@
 use crate::desk::{self, Button};
 use crate::frame::{self, decor::{Decor, Look}, Stats};
 use crate::input::{self, Input};
-use crate::gfx::{Ranges, Uploads};
+use crate::gfx::{Ranges, Uploads, INSTANCE_BYTES};
+use crate::ipc::Link;
 use crate::layout::{LRect, Placed, Scaffold};
 use crate::scene::{NewestDrag, SceneInbox, SceneVersion};
-use crate::text::{Bitmap, Upload, WindowText};
+use crate::text::{Bitmap, Upload, WindowText, PAGE_SIZE};
 use crate::worker::{Job, LayoutWorker, RegionResult, Retired};
 use log::{debug, warn};
 use proto::{caps::MAX_PLACED, scene::LAYOUT_PLACED, ContainerBox, IntentWriter, Shm};
 use std::{
-    io::Write,
-    net::Shutdown,
-    os::unix::net::UnixStream,
-    sync::{mpsc::Receiver, Arc, Mutex, Weak},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc::Receiver,
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -33,8 +35,10 @@ pub struct Window {
     pub shm: Arc<Shm>,
     pub seq: u64, // newest scene seen by the render thread
     pub last_update: Option<Instant>,
-    stream: Weak<UnixStream>, // the IPC thread's
-    asked: Option<Instant>,   // to close
+    pub link: Link,
+    asked: Option<Instant>, // to close
+    pub minimized: bool, // it has nothing on the GPU, and nothing is done for it
+    pub dropped: bool,   // nor has it layouts, and its commits are not read
     frame: LRect, // on the surface, with the decorations
     rect: LRect,  // the content, likewise
     scale: f32,  // 0 until the window has a place
@@ -44,7 +48,8 @@ pub struct Window {
     inbox: SceneInbox,
     placed: Vec<Placed>,       // boxes of the current scene version
     cache: frame::RegionCache, // newest region contents
-    text: Arc<Mutex<WindowText>>, // only workers lock it
+    text: Arc<Mutex<WindowText>>, // the render thread never locks it
+    pages: Arc<AtomicUsize>,      // of the atlas
     glyphs: Receiver<Upload>,     // what they added to the atlas
     early: Option<Upload>,        // taken from `glyphs`, but for content that is not there yet
     pub painted: frame::Painted,
@@ -72,7 +77,7 @@ impl Window {
         session: u64,
         pid: i32,
         shm: Arc<Shm>,
-        stream: Weak<UnixStream>,
+        link: Link,
         newest_drag: NewestDrag,
         inbox: SceneInbox,
         (text, glyphs): (WindowText, Receiver<Upload>),
@@ -83,8 +88,10 @@ impl Window {
             shm,
             seq: 0,
             last_update: None,
-            stream,
+            link,
             asked: None,
+            minimized: false,
+            dropped: false,
             frame: LRect::default(),
             rect: LRect::default(),
             scale: 0.0,
@@ -94,6 +101,7 @@ impl Window {
             inbox,
             placed: Vec::new(),
             cache: frame::RegionCache::new(),
+            pages: text.pages(),
             text: Arc::new(Mutex::new(text)),
             glyphs,
             early: None,
@@ -163,7 +171,7 @@ impl Window {
     pub fn close_clicked(&mut self, now: Instant) {
         if self.stuck(now) {
             warn!("session {} did not answer a close request; disconnecting", self.session);
-            self.disconnect();
+            self.link.disconnect();
         } else if self.asked.is_none() || !self.shm.asked_to_close() {
             self.asked = Some(now);
             self.shm.ask_to_close();
@@ -175,20 +183,55 @@ impl Window {
         self.asked.is_some_and(|at| now.saturating_duration_since(at) >= PATIENCE) && self.shm.asked_to_close()
     }
 
-    /// Close the connection. The IPC thread notices, and reports that the client is gone.
-    pub fn disconnect(&self) {
-        let Some(stream) = self.stream.upgrade() else { return };
-        // best effort: neither blocks
-        let _ = (&*stream).write(b"closed by the user");
-        let _ = stream.shutdown(Shutdown::Both);
+    /// Keep only what it takes to show the window again at once.
+    pub fn minimize(&mut self, ranges: &mut Ranges, worker: &LayoutWorker) {
+        self.minimized = true;
+        self.covered = false;
+        self.painted.clear(ranges);
+        self.decor.clear(ranges);
+        worker.retire(Retired::Runs(self.text.clone()));
+    }
+
+    /// The next frame shows it again, or as soon as there are layouts if they were dropped.
+    pub fn restore(&mut self) {
+        self.minimized = false;
+        self.needs_compose = true;
+        if std::mem::take(&mut self.dropped) {
+            self.needs_submit = true;
+            self.link.resume();
+        }
+    }
+
+    /// Of a minimized window: drop the layouts too, and have the app wait.
+    pub fn drop_layouts(&mut self, worker: &LayoutWorker) {
+        self.dropped = true;
+        self.link.pause();
+        self.decor.set_title(None, |old| worker.retire_layout(old));
+        self.shown.clear(|old| worker.retire_layout(old));
+        self.cache.clear(|old| worker.retire_layout(old));
+    }
+
+    /// What `drop_layouts` would free, in bytes.
+    pub fn layout_bytes(&self) -> usize {
+        self.cache.bytes()
+    }
+
+    /// About what renderd keeps for the window, in bytes: scene, layouts, GPU instances, atlas
+    /// pages and shared memory.
+    pub fn bytes(&self) -> usize {
+        self.inbox.current().map_or(0, |scene| scene.bytes())
+            + self.cache.bytes()
+            + (self.painted.instances() + self.decor.instances()) * INSTANCE_BYTES as usize
+            + self.pages.load(Ordering::Relaxed) * (PAGE_SIZE * PAGE_SIZE) as usize
+            + proto::REGION_SIZE
     }
 
     /// Bring the decorations up to date. True if they have changed: then `uploads` must be
-    /// uploaded.
+    /// uploaded. `buttons`: minimize and close.
     pub fn decorate(
         &mut self,
         active: bool,
-        close: Button,
+        [minimize, close]: [Button; 2],
         now: Instant,
         ranges: &mut Ranges,
         uploads: &mut Uploads,
@@ -199,7 +242,7 @@ impl Window {
             self.decor.set_title(self.cache.title(), |old| worker.retire_layout(old));
         }
         let size = (self.frame.w, self.frame.h);
-        let look = Look { size, scale: self.scale, active, close, stuck: self.stuck(now) };
+        let look = Look { size, scale: self.scale, active, minimize, close, stuck: self.stuck(now) };
         self.decor.compose(look, ranges, uploads)
     }
 
@@ -241,6 +284,12 @@ impl Window {
     /// A result of this window.
     pub fn take_result(&mut self, result: RegionResult, worker: &LayoutWorker, stats: &mut Stats) {
         stats.job(result.latency);
+        if self.minimized {
+            worker.retire(Retired::Runs(self.text.clone())); // it has shaped some again
+        }
+        if self.dropped {
+            return worker.retire_layout(result.layout);
+        }
         self.cache.accept(result.layout, |old| worker.retire_layout(old));
         self.needs_submit = true; // a cleared atlas drops content
         self.needs_compose = true;
@@ -416,7 +465,7 @@ impl Window {
 
     /// Post what the last results or changes ask for. A busy mailbox is retried next time.
     pub fn post_jobs(&mut self, budget: Duration, worker: &LayoutWorker) {
-        let Some(scene) = self.scene.as_ref().filter(|_| self.needs_submit) else { return };
+        let Some(scene) = self.scene.as_ref().filter(|_| self.needs_submit && !self.minimized) else { return };
         if let Some(mut post) = worker.post() {
             let (session, text, covered) = (self.session, &self.text, self.covered);
             let reorders = self.runtime.edits.reorders();

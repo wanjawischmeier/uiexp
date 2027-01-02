@@ -19,7 +19,7 @@ use std::{sync::Arc, time::Duration, time::Instant};
 use winit::window::Window;
 
 const OVERLAY: usize = 3; // rects
-const INSTANCE_BYTES: u64 = std::mem::size_of::<Instance>() as u64;
+pub const INSTANCE_BYTES: u64 = std::mem::size_of::<Instance>() as u64;
 const ENTRY_BYTES: u64 = std::mem::size_of::<Entry>() as u64;
 
 const SHADER: &str = include_str!("quad.wgsl");

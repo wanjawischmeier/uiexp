@@ -5,6 +5,7 @@ mod gfx;
 mod input;
 mod ipc;
 mod layout;
+mod memory;
 mod platform;
 mod scene;
 mod text;
@@ -78,14 +79,17 @@ fn main() {
     }
 
     let (tx, rx) = mpsc::channel();
-    if let Err(e) = ipc::start(tx) {
-        error!("cannot start IPC: {e}");
-        std::process::exit(1);
-    }
+    let full = match ipc::start(tx) {
+        Ok(full) => full,
+        Err(e) => {
+            error!("cannot start IPC: {e}");
+            std::process::exit(1);
+        }
+    };
 
     let el = EventLoop::new().expect("cannot create event loop");
     el.set_control_flow(ControlFlow::Wait); // redraws are driven by request_redraw (frame-paced)
-    let mut app = app::App::new(rx);
+    let mut app = app::App::new(rx, full);
     if let Err(e) = el.run_app(&mut app) {
         error!("event loop error: {e}");
     }

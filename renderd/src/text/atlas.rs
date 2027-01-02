@@ -4,7 +4,10 @@
 
 use super::fonts::FontEntry;
 use super::*;
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Mutex,
+};
 
 pub const PAGE_SIZE: u32 = 256;
 pub const POOL_PAGES: u32 = 256; // for all windows; 16 MB, and as many layers as wgpu promises
@@ -98,6 +101,7 @@ pub struct Upload {
 pub(super) struct Atlas {
     pool: Arc<PagePool>,
     pages: Vec<Page>,
+    pub count: Arc<AtomicUsize>, // of the pages, for others to read
     new: Vec<Bitmap>, // not sent yet
 }
 
@@ -105,7 +109,7 @@ impl Atlas {
     /// None if there is no page left for another window.
     pub fn new(pool: Arc<PagePool>) -> Option<Atlas> {
         let pages = vec![pool.take(true)?];
-        Some(Atlas { pool, pages, new: Vec::new() })
+        Some(Atlas { pool, pages, count: Arc::new(AtomicUsize::new(1)), new: Vec::new() })
     }
 
     /// Start over in the same pages. None goes back to the pool: older content, which is on
@@ -136,6 +140,7 @@ impl Atlas {
         let mut page = self.pool.take(false)?;
         let at = page.packer.alloc(w, h).map(|(x, y)| (page.layer, x, y));
         self.pages.push(page);
+        self.count.store(self.pages.len(), Ordering::Relaxed);
         at
     }
 

@@ -171,7 +171,8 @@ impl Effects {
         let operands = [to_node(node), to_num(dx), to_num(dy)];
         self.effect(Op::Translate, operands.map(Some), 0);
     }
-    /// Draw the node and its subtree on top of everything, for this frame.
+    /// Draw the node and its subtree on top of everything, for this frame. If the root is a
+    /// scaffold stack, its later children, such as an overlay, stay above it.
     pub fn raise(&self, node: impl Into<Node>) {
         self.effect(Op::Raise, [Some(to_node(node)), None, None], 0);
     }

@@ -396,13 +396,30 @@ These replace the earlier op list, output table and state variables.
 - **The socket is the doorbell,** not an `eventfd`. There is one anyway, and its blocking mode is renderd's own; that of an `eventfd` is shared with the app, which could make renderd block on it. The app only rings if renderd has announced that it stops looking, so a busy ring needs no system calls.
 - **Old scenes are freed by the IPC thread.** It keeps a reference to each until it has the only one, and looks every 100 ms while any are left. Nothing wakes it for that.
 - **Each window has its own position table,** a range in the instance pages, as an entry is as large as an instance. Instances hold indices relative to it. So there is no table with a fixed size, and no window has to fit its block: growing it only writes the table and the scaffold's boxes again.
-- **Entry 0 is the window's place and clip,** and the shader adds it to every other entry. Moving a window writes one entry, and composing, hit-testing and behaviours only know window coordinates. Raised nodes leave their containers, but not the window.
+- **Entry 0 is the window's place and clip,** and the shader adds it to every other entry. Moving a window writes one entry, and composing, hit-testing and behaviours only know window coordinates. Raised nodes leave their containers, but not the window, and stay below the later children of a stack at the root: an overlay should cover a card that is being dragged.
 - **A held button keeps the pointer in its window,** or a drag that leaves the window would never hear of its release. Losing the surface's focus ends that.
 - **Frame counters are gone from the header:** no app read them, and they were written in every frame.
 - **A region is unproven until a job of it was fast.** Slow and new ones together hold at most two workers, so an app can't take all three by making new regions. Within a window only one slow region runs at a time, or two of them would use up its share. A region that turns slow still has one free job.
-- **The window in use is the one that was clicked last,** not the one under the pointer, so moving across others changes no priorities.
+- **The window in use is the one with the focus,** not the one under the pointer, so moving across others changes no priorities.
 - **Other windows are updated within a number of nodes per frame.** An update is all or nothing: scene, input, solve and compose wait together, so input always meets the image it was meant for. The limit may be exceeded by the last one, so that every window fits.
 - **A window with nothing to do is not looked at,** apart from checking that.
 - **A thread of its own frees things,** not the workers: they only did so with the next job, which may never come.
 - **Atlas pages are 256 px,** not 512, in 256 layers. That is the same 16 MB, but enough for a page for every window. Half of them are kept for first pages, so windows that grow don't keep others from opening. Glyphs above 250 physical px are stretched.
 - **A client without a page is refused.** A window that shows no text would be worse, and harder to notice.
+
+## Window management (milestone 8)
+
+- **The stacking order is apart from the list of windows,** which stays sorted by session, for taking turns and for lookups.
+- **The press that focuses a window reaches its content,** and windows without the focus hover, as on other desktops. A press beside all windows takes the focus away.
+- **A new window takes the focus,** unless a button is held: then it opens below the window in use, so it can't interrupt a drag.
+- **Covering is worked out anew in every frame.** That is a few comparisons per draw, and nothing can be out of date. Several windows can cover one together, or a cascade of many would all be drawn; for a draw, one box has to do it. Rounded, bordered and translucent boxes cover nothing.
+- **Covered windows are still updated,** last in line, so that they are current when uncovered.
+- **renderd draws the title bar,** outside of the app's area, so an app can neither fake nor hide it. The app only sends the words. Their glyphs are in the window's own atlas pages: a page per window more would halve the number of windows, and in a shared one apps could evict each other's titles.
+- **Resizing a window counts as a gesture,** like dragging a wall in it: regions stay on their fallbacks until the button is released.
+- **Close requests are counters in the header,** not events: the event ring may be full, and an app that does not read it is just the one to be closed. The app refuses by copying the counter. An app that refuses every time can't be closed.
+- **Disconnecting shuts the socket down** from the render thread. The IPC thread then sees the client go as if it had left by itself.
+- **Minimizing drops what can be made again without the app or a layout:** instances, and the shaped runs, which are freed elsewhere as a worker may hold their lock. The slots of the position table stay, as the layouts' instances refer to them.
+- **The memory budget drops layouts of minimized windows only.** Then it also pauses their commits: nobody would lay them out. The app notices by its ring filling up, and nothing is lost.
+- **Shaped runs are not counted.** A count would need the lock of the text, and they are bounded by what is on screen.
+- **Alt and a digit restore a window** until there is a design for the dock, the taskbar and the like.
+- **Round corners without a border** are smoothed only if the radius is not zero, so that neighbouring boxes still share their edges without a seam.

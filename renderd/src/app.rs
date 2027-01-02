@@ -1,4 +1,4 @@
-use crate::{desk, frame, gfx, input::Input, ipc, layout::LRect, window::Window, worker};
+use crate::{desk, frame, gfx, input::Input, ipc, layout::LRect, memory::Budget, window::Window, worker};
 use gfx::{Gfx, Rect};
 use ipc::IpcEvent;
 use log::{debug, info, warn};
@@ -15,7 +15,7 @@ use winit::{
     dpi::LogicalSize,
     event::{ElementState, MouseButton, WindowEvent},
     event_loop::ActiveEventLoop,
-    keyboard::{Key, NamedKey},
+    keyboard::{Key, KeyCode, NamedKey, PhysicalKey},
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
     window::{CursorIcon, Window as Surface, WindowId},
 };
@@ -34,6 +34,21 @@ pub(crate) extern "C" fn on_signal(_sig: libc::c_int) {
 const UPDATE_NODES: usize = 4096;
 
 const LISTED: usize = 8; // clients in the log
+
+const COUNT_MEMORY: Duration = Duration::from_millis(250); // between two times
+
+/// With Alt, these bring minimized windows back. For as long as there is no bar for them.
+const DIGITS: [KeyCode; 9] = [
+    KeyCode::Digit1,
+    KeyCode::Digit2,
+    KeyCode::Digit3,
+    KeyCode::Digit4,
+    KeyCode::Digit5,
+    KeyCode::Digit6,
+    KeyCode::Digit7,
+    KeyCode::Digit8,
+    KeyCode::Digit9,
+];
 
 const GREEN: [f32; 4] = [0.2, 0.9, 0.3, 1.0];
 const YELLOW: [f32; 4] = [0.95, 0.8, 0.1, 1.0];
@@ -72,6 +87,11 @@ pub(crate) struct App {
     resizing: Option<u64>, // the window that knows that it is being resized
     cursor: CursorIcon,
     uploads: gfx::Uploads, // scratch, for decorations
+    alt: bool, // the key is held
+    budget: Budget,
+    kept: usize, // bytes of all windows, when last counted
+    counted: Instant,
+    full: Arc<AtomicBool>, // tells the IPC thread to refuse new clients
     layout_worker: worker::LayoutWorker,
     deadline: frame::Deadline,
     scratch: frame::Scratch,
@@ -84,7 +104,7 @@ pub(crate) struct App {
 }
 
 impl App {
-    pub(crate) fn new(rx: Receiver<IpcEvent>) -> App {
+    pub(crate) fn new(rx: Receiver<IpcEvent>, full: Arc<AtomicBool>) -> App {
         let now = Instant::now();
         App {
             gfx: None,
@@ -99,6 +119,11 @@ impl App {
             resizing: None,
             cursor: CursorIcon::Default,
             uploads: gfx::Uploads::default(),
+            alt: false,
+            budget: Budget::from_env(),
+            kept: 0,
+            counted: now,
+            full,
             layout_worker: worker::LayoutWorker::new(),
             deadline: frame::Deadline::new(),
             scratch: frame::Scratch::new(),
@@ -145,13 +170,64 @@ impl App {
                 self.windows[i].arrange(rect, scale);
             }
         }
-        if let Some(i) = self.router.take_closing().and_then(|s| index_of(&self.windows, s)) {
-            self.windows[i].close_clicked(Instant::now());
+        match self.router.take_clicked() {
+            Some((session, desk::Control::Close)) => {
+                if let Some(i) = index_of(&self.windows, session) {
+                    self.windows[i].close_clicked(Instant::now());
+                }
+            }
+            Some((session, desk::Control::Minimize)) => self.minimize(session),
+            None => {}
         }
         let cursor = cursor_for(self.router.edges());
         if let Some(gfx) = self.gfx.as_ref().filter(|_| cursor != self.cursor) {
             gfx.window.set_cursor(cursor);
             self.cursor = cursor;
+        }
+    }
+
+    fn minimize(&mut self, session: u64) {
+        let (Some(i), Some(gfx)) = (index_of(&self.windows, session), self.gfx.as_mut()) else { return };
+        self.windows[i].minimize(&mut gfx.ranges, &self.layout_worker);
+        self.router.minimize(session);
+        info!("session {session} is minimized; Alt+{} brings it back", self.router.minimized().len());
+        self.refresh_pointer();
+    }
+
+    /// Bring back the minimized window at this position, if there is one.
+    fn restore(&mut self, position: usize) {
+        let Some((session, inputs)) = self.router.restore(position) else { return };
+        self.deliver(inputs);
+        if let Some(i) = index_of(&self.windows, session) {
+            self.windows[i].restore();
+        }
+        self.refresh_pointer();
+    }
+
+    /// The windows have changed below the pointer.
+    fn refresh_pointer(&mut self) {
+        let inputs = self.router.refresh(|w| rect_of(&self.windows, w));
+        self.deliver(inputs);
+    }
+
+    /// Count what the windows keep. Over the budget, minimized ones lose their layouts, the
+    /// longest minimized first, and if that is not enough, there are no new windows.
+    fn count_memory(&mut self) {
+        if self.counted.elapsed() < COUNT_MEMORY {
+            return;
+        }
+        self.counted = Instant::now();
+        let windows = &mut self.windows;
+        self.kept = windows.iter().map(|w| w.bytes()).sum();
+        let mut minimized: Vec<usize> = self.router.minimized().iter().filter_map(|&s| index_of(&*windows, s)).collect();
+        minimized.retain(|&i| !windows[i].dropped);
+        let (drop, full) = self.budget.fit(self.kept, minimized.iter().map(|&i| windows[i].layout_bytes()));
+        for &i in &minimized[..drop] {
+            info!("over the memory budget: dropping the layouts of session {}", windows[i].session);
+            windows[i].drop_layouts(&self.layout_worker);
+        }
+        if self.full.swap(full, Ordering::Relaxed) != full {
+            warn!("memory: {}", if full { "over the budget, refusing new windows" } else { "within the budget again" });
         }
     }
 
@@ -178,8 +254,7 @@ impl App {
             debug!("session {} is at {rect:?}", w.session);
             w.arrange(rect, scale);
         }
-        let inputs = self.router.refresh(|w| rect_of(&self.windows, w));
-        self.deliver(inputs);
+        self.refresh_pointer();
     }
 
     fn poll_ipc(&mut self) {
@@ -228,7 +303,7 @@ impl App {
             let first = windows.iter().position(|w| w.session >= *turn).unwrap_or(0);
             let (next, waited) = desk::take_turns(first, windows.len(), &mut left, |i, may| {
                 let w = &mut windows[i];
-                if w.covered != covered || Some(w.session) == active || !w.wants_update() {
+                if w.minimized || w.covered != covered || Some(w.session) == active || !w.wants_update() {
                     return None;
                 }
                 Some(if may { w.update(start, budget, solver, worker, stats) } else { 0 })
@@ -292,6 +367,7 @@ impl App {
         self.frame(&mut gfx);
         gfx.window.request_redraw(); // client commits are not the render clock
         self.gfx = Some(gfx);
+        self.count_memory();
         self.maybe_report();
     }
 
@@ -383,11 +459,12 @@ impl App {
         let stats = &mut self.stats;
         let (mut compose, mut upload) = (Duration::ZERO, Duration::ZERO);
         let (mut any_composed, mut any_uploaded) = (false, false);
-        for w in &mut self.windows {
+        for w in self.windows.iter_mut().filter(|w| !w.minimized) {
             let moved = w.take_moved();
-            let (active, close) = (self.router.active() == Some(w.session), self.router.close_button(w.session));
+            let active = self.router.active() == Some(w.session);
+            let buttons = [desk::Control::Minimize, desk::Control::Close].map(|c| self.router.button(w.session, c));
             let decorating = Instant::now();
-            if w.decorate(active, close, now, &mut gfx.ranges, &mut self.uploads, &self.layout_worker) {
+            if w.decorate(active, buttons, now, &mut gfx.ranges, &mut self.uploads, &self.layout_worker) {
                 gfx.upload(&self.uploads, w.decor.table());
                 any_uploaded = true;
                 upload += decorating.elapsed();
@@ -480,6 +557,17 @@ impl App {
             st.instances_max,
             st.area_max,
         );
+        let mb = |bytes: usize| bytes as f64 / (1 << 20) as f64;
+        let listed = self.windows.iter().take(LISTED);
+        let windows: Vec<String> = listed.map(|w| format!("{}:{:.2}", w.session, mb(w.bytes()))).collect();
+        info!(
+            "memory: kept_mb={:.1} budget_mb={:.0} minimized={:?} dropped={} windows=[{}]",
+            mb(self.kept),
+            mb(self.budget.limit),
+            self.router.minimized(),
+            self.windows.iter().filter(|w| w.dropped).count(),
+            windows.join(" "),
+        );
         // regions that were not on their final layout in some frames
         let degraded: Vec<String> = st
             .rungs
@@ -562,6 +650,7 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(f) => {
                 debug!("focused: {f}");
                 if !f {
+                    self.alt = false;
                     self.input(Input::FocusLost);
                 }
             }
@@ -571,7 +660,7 @@ impl ApplicationHandler for App {
                     self.input(Input::Move((position.x / sf) as f32, (position.y / sf) as f32));
                 }
             }
-            WindowEvent::ModifiersChanged(m) => self.router.set_mover(m.state().alt_key()),
+            WindowEvent::ModifiersChanged(m) => self.alt = m.state().alt_key(),
             WindowEvent::CursorLeft { .. } => self.input(Input::Leave),
             WindowEvent::MouseInput { state, button, .. } => {
                 let down = state == ElementState::Pressed;
@@ -587,6 +676,13 @@ impl ApplicationHandler for App {
                 debug!("mouse {button:?} {state:?}");
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                let digit = DIGITS.iter().position(|&d| event.physical_key == PhysicalKey::Code(d));
+                if let Some(position) = digit.filter(|_| self.alt) {
+                    if event.state == ElementState::Pressed && !event.repeat {
+                        self.restore(position);
+                    }
+                    return;
+                }
                 let key = match &event.logical_key {
                     Key::Named(NamedKey::Escape) => Some('\u{1b}'),
                     Key::Named(NamedKey::Enter) => Some('\r'),

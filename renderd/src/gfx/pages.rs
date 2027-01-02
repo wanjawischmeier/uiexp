@@ -44,6 +44,13 @@ pub struct Range {
     len: u32,
 }
 
+impl Range {
+    /// In instances.
+    pub fn size(&self) -> usize {
+        self.len as usize
+    }
+}
+
 /// What is free in each page. None where there is no page (any more).
 #[derive(Default)]
 pub struct Ranges {

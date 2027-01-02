@@ -1,9 +1,8 @@
 # renderd handoff: milestones 6-8
 
-Milestones 5 to 7 are done. This file planned the renderer redesign (M6) and multiple clients
-(M7), and plans window management (M8). Sections 3 and 4 are kept for reference;
-`ARCHITECTURE.md` and `DECISIONS.md` say how those milestones turned out. Where section 4 turned
-out differently, and what M8 can build on, is at its end.
+Milestones 5 to 8 are written. This file planned the renderer redesign (M6), multiple clients (M7)
+and window management (M8), and is kept for reference; `ARCHITECTURE.md` and `DECISIONS.md` say how
+those milestones turned out. What is left is measuring, with the stress test at the end.
 
 Repo `wanjawischmeier/uiexp`, branch **`engine-refactor`** (not `main`). `ARCHITECTURE.md`
 describes the code as it is, `DECISIONS.md` the reasons, `renderd-handoff.md` the original
@@ -273,7 +272,7 @@ with the focus gives it to the topmost of the others.
 ### Chunk 8.2: Moving and covering
 
 - Tiles go, and windows keep their own places. **Settled:** new windows cascade, at 2/3 of the
-  surface's size. Alt and the left button move a window, from anywhere in it. A new window takes
+  surface's size. A new window takes
   the focus, unless a button is held: then it opens below the window in use.
 - Moving a window changes only the first entry of its table: `Window::arrange` and
   `Gfx::move_window` do that already if the size stays the same.
@@ -319,3 +318,10 @@ button goes next to the close button: `part_at` in `desk.rs` and `Decor::compose
 
 **Done when:** moving a window over others uploads no instances and posts no layout jobs, and
 restoring a minimized window takes one frame.
+
+**How it turned out:** the budget is in `memory.rs`, and `App::count_memory` applies it four times a
+second. `RENDERD_MEMORY_BUDGET_MB` lowers it. Alt and a digit bring a minimized window back. Moving
+windows with Alt is gone. Raised nodes now stay below the later children of a stack at the root.
+
+**Next:** a design for the windows of the system itself (dock, taskbar, start menu) before any of
+them is built.

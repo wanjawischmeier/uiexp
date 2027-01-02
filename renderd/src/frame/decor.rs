@@ -1,9 +1,9 @@
-//! What renderd draws around a window: the title bar with the close button, and the border. It
+//! What renderd draws around a window: the title bar with its buttons, and the border. It
 //! is outside of what the app can draw on, in a position table of its own, and only written
 //! again if it looks different. The title is shaped by a worker, like the app's texts.
 
 use super::cover::Extent;
-use crate::desk::{Button, BAR, BORDER, CLOSE};
+use crate::desk::{Button, BAR, BORDER, BUTTON};
 use crate::gfx::{rgba8, Draw, Entry, Instance, Range, Ranges, Rect, Table, Uploads, Write};
 use crate::layout::LRect;
 use crate::text::{emit_glyphs, GlyphList, Shaped};
@@ -22,8 +22,10 @@ const ACTIVE: [f32; 4] = [0.2, 0.23, 0.34, 1.0];
 const INACTIVE: [f32; 4] = [0.12, 0.13, 0.17, 1.0];
 const ACTIVE_TEXT: [f32; 4] = [0.92, 0.94, 1.0, 1.0];
 const INACTIVE_TEXT: [f32; 4] = [0.55, 0.57, 0.63, 1.0];
-const HOVER: [f32; 4] = [0.78, 0.25, 0.25, 1.0];
-const PRESSED: [f32; 4] = [0.6, 0.15, 0.15, 1.0];
+const HOVER: [f32; 4] = [0.33, 0.37, 0.52, 1.0];
+const PRESSED: [f32; 4] = [0.15, 0.17, 0.25, 1.0];
+const CLOSE_HOVER: [f32; 4] = [0.78, 0.25, 0.25, 1.0];
+const CLOSE_PRESSED: [f32; 4] = [0.6, 0.15, 0.15, 1.0];
 const STUCK: [f32; 4] = [0.5, 0.2, 0.1, 1.0]; // the app does not answer
 
 /// The entries of the position table, after the window's own.
@@ -45,7 +47,7 @@ pub fn lay_out(inputs: Inputs, epoch: u64, shaped: &[Option<Arc<Shaped>>]) -> Re
     let snap = |v: f32| (v * inputs.scale).round() / inputs.scale;
     let rects: Vec<Rect> = shaped
         .iter()
-        .zip([0.0, CLOSE])
+        .zip([0.0, BUTTON])
         .map(|(text, w)| {
             let height = text.as_ref().map_or(0.0, |t| t.line_height);
             Rect { y: snap((BAR - height) / 2.0), w, ..Rect::default() }
@@ -62,6 +64,7 @@ pub struct Look {
     pub size: (f32, f32), // with the decorations
     pub scale: f32,
     pub active: bool,
+    pub minimize: Button,
     pub close: Button,
     pub stuck: bool, // the app has not answered a close request
 }
@@ -123,14 +126,19 @@ impl Decor {
 
         let snap = |v: f32| (v * look.scale).round() / look.scale;
         let ((w, h), bar, line) = (look.size, snap(BAR), snap(BORDER));
-        let close_at = snap(w - CLOSE);
-        self.entries[TITLE_AT] = Entry::new([snap(PADDING), 0.0], [0.0, 0.0, close_at, bar]);
+        let (minimize_at, close_at) = (snap(w - 2.0 * BUTTON), snap(w - BUTTON));
+        self.entries[TITLE_AT] = Entry::new([snap(PADDING), 0.0], [0.0, 0.0, minimize_at, bar]);
         self.entries[CLOSE_AT] = Entry::new([close_at, 0.0], [close_at, 0.0, w, bar]);
 
         let (color, text_color) = if look.active { (ACTIVE, ACTIVE_TEXT) } else { (INACTIVE, INACTIVE_TEXT) };
-        let close_color = match look.close {
+        let minimize_color = match look.minimize {
             Button::Pressed => PRESSED,
             Button::Hovered => HOVER,
+            Button::Idle => color,
+        };
+        let close_color = match look.close {
+            Button::Pressed => CLOSE_PRESSED,
+            Button::Hovered => CLOSE_HOVER,
             Button::Idle if look.stuck => STUCK,
             Button::Idle => color,
         };
@@ -139,6 +147,8 @@ impl Decor {
             ([0.0, bar, line, h - bar], color),
             ([w - line, bar, line, h - bar], color),
             ([0.0, h - line, w, line], color),
+            ([minimize_at, 0.0, close_at - minimize_at, bar], minimize_color),
+            ([snap(minimize_at + BUTTON / 2.0 - 5.0), snap(BAR / 2.0), snap(10.0), line], ACTIVE_TEXT),
             ([close_at, 0.0, w - close_at, bar], close_color),
         ];
         for ([x, y, w, h], color) in boxes {
@@ -166,7 +176,12 @@ impl Decor {
         true
     }
 
-    /// Give everything back.
+    /// What it has on the GPU, in instances.
+    pub fn instances(&self) -> usize {
+        [&self.table, &self.range].into_iter().flatten().map(Range::size).sum()
+    }
+
+    /// Give back everything on the GPU.
     pub fn clear(&mut self, ranges: &mut Ranges) {
         ranges.free(self.range.take());
         ranges.free(self.table.take());
@@ -185,12 +200,12 @@ mod tests {
     fn it_is_only_written_if_it_looks_different() {
         let mut ranges = Ranges::default();
         let (mut decor, mut uploads) = (Decor::new(), Uploads::default());
-        let look = Look { size: (200.0, 100.0), scale: 1.0, active: true, close: Button::Idle, stuck: false };
+        let look = Look { size: (200.0, 100.0), scale: 1.0, active: true, minimize: Button::Idle, close: Button::Idle, stuck: false };
         decor.place(LRect { x: 10.0, y: 20.0, w: 200.0, h: 100.0 });
         assert!(!decor.compose(look, &mut ranges, &mut uploads)); // no page yet
         ranges.add_page();
         assert!(decor.compose(look, &mut ranges, &mut uploads));
-        assert_eq!(uploads.instances.len(), 5);
+        assert_eq!(uploads.instances.len(), 7);
         assert!(!decor.compose(look, &mut ranges, &mut uploads));
         decor.place(LRect { x: 50.0, y: 20.0, w: 200.0, h: 100.0 });
         assert!(!decor.compose(look, &mut ranges, &mut uploads));
@@ -202,7 +217,7 @@ mod tests {
         let title = Arc::new(RegionLayout::new(TITLE, inputs, 0, Vec::new(), Vec::new(), glyphs));
         decor.set_title(Some(&title), |_| panic!("there was none"));
         assert!(decor.compose(look, &mut ranges, &mut uploads));
-        let entries: Vec<_> = uploads.instances[5..].iter().map(|i| i.entry()).collect();
+        let entries: Vec<_> = uploads.instances[7..].iter().map(|i| i.entry()).collect();
         assert_eq!(entries, [TITLE_AT, CLOSE_AT]);
         assert!(decor.compose(Look { active: false, ..look }, &mut ranges, &mut uploads));
 

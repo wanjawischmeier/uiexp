@@ -52,6 +52,13 @@ impl SceneVersion {
     /// alone don't count: they need a new one.
     pub fn paint_seq(&self) -> u64 { self.paint_seq }
     pub fn root(&self) -> Option<NodeId> { self.root }
+    /// About what the scene takes in memory.
+    pub fn bytes(&self) -> usize {
+        const PER_NODE: usize = 64; // the index, and the list of children
+        self.chunks.len() * CHUNK_SIZE * std::mem::size_of::<Option<Entry>>()
+            + self.index.len() * PER_NODE
+            + self.behaviors.len() * std::mem::size_of::<WireBehavior>()
+    }
     pub fn node_count(&self) -> usize { self.index.len() }
     pub fn node(&self, id: NodeId) -> Option<&WireNode> {
         Some(&self.entry(id)?.node)

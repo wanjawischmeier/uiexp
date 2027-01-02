@@ -23,7 +23,7 @@ restricts clients to renderd's user. Each client has one window.
 
 | In the mapping | Direction | Semantics |
 |---|---|---|
-| header | renderd → app | window size, pointer: plain atomics, written when they change |
+| header | renderd → app | window size, pointer, close requests: plain atomics, written when they change. The app writes one, to refuse a close request |
 | commit ring | app → renderd | 64 KB byte stream, never lost; full means the app waits |
 | event ring | renderd → app | behaviour ends and drops, never lost (slot reserved up front) |
 | slot | renderd → app | `Intent`: container sizes and the running drag, latest wins |
@@ -34,12 +34,13 @@ sends a byte. Clients take turns, one commit each.
 A commit may be larger than the ring (up to 512 KB): it goes through in pieces, and is decoded
 once all of it has arrived. Everything read from the mapping or the socket is untrusted:
 copied, then validated. A rejected commit is reported over the socket and the client is
-disconnected.
+disconnected. The render thread can also disconnect a client, or have its commits wait in the
+ring.
 
 ## Scene
 
 A retained tree with app-assigned ids, changed by atomic commits of patches (insert, remove,
-move, set node, set text, set and remove behaviour, place, answer). `scene/apply.rs`
+move, set node, set text, set and remove behaviour, place, answer, set title). `scene/apply.rs`
 validates a commit against the caps and produces a new immutable `SceneVersion` (chunked
 copy-on-write), which `scene/exchange.rs` hands to the render thread; newer versions
 replace unread ones. The IPC thread holds on to every version until nobody else uses it, so
@@ -82,7 +83,7 @@ logical px.
    CPU and GPU cost - a quarter period).
 4. Compose the updated windows where something changed, upload what that changed, publish window
    state and intents.
-5. Draw all windows, present.
+5. Find what is covered, draw the rest of the windows from the bottom up, present.
 
 ## Rendering
 
@@ -98,9 +99,15 @@ everything else is relative to the window.
 - The position table is a range in the pages too. It is bound with its offset for each window,
   so it can move and grow without any instance being written again.
 - A dragged or easing node has its own table entry, so moving it changes only that. A raised
-  one is left out of its region's draw and drawn last.
+  one is left out of its region's draw and drawn last. If the root is a stack, that is after
+  the child it is in, so that later ones, such as an overlay, stay above it.
 - A window draws at most `MAX_AREA` times its own area. Raised nodes come first in that count,
   then the others in paint order. The rest is not drawn.
+- **Covering** (`frame/cover.rs`): in every frame, windows that opaque boxes above them cover
+  completely are left out, and draws that a single one covers. Only square, borderless boxes
+  that the scaffold or the title bar places cover anything.
+- The title bar and the border (`frame/decor.rs`) have a position table of their own, outside of
+  what the app can draw on. The title is laid out by a worker and cached like a region.
 - New pages are made on a thread of their own, ahead of need.
 
 Input does not read any of this. `frame/view.rs` keeps the boxes, layouts and visibility of the
@@ -162,12 +169,31 @@ A container with `ease` lets its children glide to new positions, visually only.
 
 ## Windows
 
-They are tiled over the surface in the order their clients came (`desk.rs`), with edges on
-physical pixels. The pointer belongs to the window under it, and while a button is held, to the
-one where it was pressed. The **window in use** is the one that was clicked last. Until there is
-one, it is the first, and if it closes, the newest. It gets the keys, is updated in every frame,
-and is the only one a frame waits for. A window whose update has to wait keeps its last image,
-and its input waits with it. One with nothing to do costs nothing but being drawn.
+`Router` (`desk.rs`) has the stacking order, the focus and the minimized windows, and decides what
+a pointer event means: for the content of the topmost window there, or for the window itself.
+
+- A new window opens in a cascade at 2/3 of the surface's size, on top and with the focus. While a
+  button is held, it opens below the window in use instead.
+- A press raises a window, gives it the focus and also reaches its content. A press beside all
+  windows takes the focus away. Windows without the focus hover.
+- The title bar moves a window and its edges resize it. Meanwhile its content has no pointer, and
+  while it is resized, its regions stay on their fallbacks.
+- While a button is held, the pointer belongs to the content where it was pressed.
+- The close button asks the app, which can refuse. If it does not answer within 2 s, the next
+  click disconnects it.
+
+The **window in use** is the one with the focus. It gets the keys, is updated in every frame, and
+is the only one a frame waits for. The others take turns, covered ones last. A window whose update
+has to wait keeps its last image, and its input waits with it. One with nothing to do costs
+nothing but being drawn.
+
+A **minimized** window has nothing on the GPU, and nothing is done for it. Its scene, layouts and
+atlas pages stay, so it is back within a frame. For now, Alt and a digit bring it back.
+
+**Memory:** four times a second renderd counts what it keeps for each window: scene, layouts,
+instances, atlas pages and shared memory. Over the budget (`memory.rs`), minimized windows lose
+their layouts, the longest minimized first, and their commits are no longer read until they are
+restored. If that is not enough, new clients are refused.
 
 ## Where to look in renderd
 
@@ -175,11 +201,12 @@ and its input waits with it. One with nothing to do costs nothing but being draw
 |---|---|
 | `app.rs` | winit wiring and the frame |
 | `window.rs` | per-client state |
-| `desk.rs` | tiles, and which window gets the input |
+| `desk.rs` | where windows are, and what a pointer event does |
+| `memory.rs` | the budget |
 | `scene/` | store, apply, ingest, edits, order previews, instances |
 | `layout/` | scaffold solve; Taffy |
 | `worker/` | the pool and its mailbox |
-| `frame/` | region cache, ladder, compose, view for input, deadline, stats |
+| `frame/` | region cache, ladder, compose, covering, decorations, view for input, deadline, stats |
 | `input/` | hit-testing and the behaviour runtime |
 | `text/`, `gfx/` | shaping and atlas; wgpu |
 | `ipc/`, `platform/` | socket; realtime setup and signals |
@@ -189,7 +216,8 @@ and its input waits with it. One with nothing to do costs nothing but being draw
 Caps are in `proto/src/caps.rs` and are rough guesses. Among them: 2048 nodes, 64 regions,
 8 app-placed containers, 256 texts of 120 bytes, 64 behaviours, 8 unacked instances.
 
-Known gaps: windows can't be moved or overlap; hit-testing uses layout slots, so a held or easing
+Known gaps: nothing limits the area of many windows that overlap without covering each other; an
+app can refuse every close request; hit-testing uses layout slots, so a held or easing
 node is not hit where it is drawn; a held card keeps its window position if the window is
 resized meanwhile.
 
@@ -199,13 +227,15 @@ resized meanwhile.
 |---|---|
 | `RENDERD_LAYOUT_DELAY_MS`, `..._REGIONS`, `..._SESSIONS` | slow down layout jobs (demo3: regions 61 and 70) |
 | `RENDERD_FRAME_BUDGET_MS` | replace the deadline estimate |
+| `RENDERD_MEMORY_BUDGET_MB` | replace the memory budget of 512 MB |
 | `demo3 --stall` | the app blocks for 2 s every 5 s |
 | `demo3 --drop-timeout` | dashboard drops give up after 500 ms |
+| `demo3 --keep-open`, `--ignore-close` | refuse close requests, or don't answer them |
 | `demo3 --small` | a window with little in it |
 | `demo3 --stress` | a page that fills the caps; `o` toggles 64 large translucent boxes |
 
 Every second renderd logs `stats:` (frame times), `render:` (compose, upload, GPU time, what
-was drawn) and `layout:` (deadline, jobs, fallbacks). Averages are over the frames that did
+was drawn), `memory:` (what the windows keep) and `layout:` (deadline, jobs, fallbacks). Averages are over the frames that did
 the work, `draws`, `instances` and `area` are the highest of any frame. `waited` counts
-updates that were put off to the next frame. `memory` lines show
+updates that were put off to the next frame. Other `memory` lines show
 what is resident and locked before a client attaches, before its window is freed and after that.

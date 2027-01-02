@@ -18,7 +18,7 @@ use log::warn;
 use proto::{
     caps::{MAX_AREA, MAX_NODES, MAX_REGIONS},
     program::NodeId,
-    scene::{WireNode, FLAG_EASE},
+    scene::{WireNode, FLAG_EASE, LAYOUT_STACK},
 };
 use std::{
     collections::HashMap,
@@ -326,13 +326,22 @@ impl Painted {
         self.regions.get(&region)?.scanned
     }
 
-    /// Give everything back.
+    /// What the window has on the GPU, in instances.
+    pub fn instances(&self) -> usize {
+        let regions = self.regions.values().map(|r| &r.range);
+        regions.chain([&self.boxes, &self.table]).flatten().map(Range::size).sum()
+    }
+
+    /// Give back everything on the GPU. The next compose writes it again: the slots stay, so
+    /// that is all it takes.
     pub fn clear(&mut self, ranges: &mut Ranges) {
-        for (_, region) in self.regions.drain() {
-            ranges.free(region.range);
+        for region in self.regions.values_mut() {
+            ranges.free(region.range.take());
+            region.written = None;
         }
         ranges.free(self.boxes.take());
         ranges.free(self.table.take());
+        self.boxes_written = 0;
         self.draws.clear();
     }
 
@@ -454,7 +463,8 @@ struct Work {
     boxes: Vec<Instance>,
     grain: f32, // pieces cover at most this, if they can be divided
     normal: Vec<Piece>,
-    raised: Vec<Piece>, // drawn after all others
+    raised: Vec<Piece>, // drawn after all others of their layer
+    layers: Vec<[usize; 2]>, // where each but the first starts in those two
     open: Vec<Open>,
     roots: Vec<(u32, u32)>, // nodes that may be lifted, with the easing container they are in
     spans: Vec<Span>,       // in paint order; they nest
@@ -469,14 +479,16 @@ impl Work {
         self.boxes.clear();
         self.normal.clear();
         self.raised.clear();
+        self.layers.clear();
         self.open.clear();
         self.spans.clear();
     }
 
     fn draw(&mut self, raised: bool, draw: Draw, extent: Extent) {
         let list = if raised { &mut self.raised } else { &mut self.normal };
+        let new_layer = self.layers.last().is_some_and(|l| l[usize::from(raised)] == list.len());
         match list.last_mut() {
-            Some(last) if last.draw.joins(&draw) && last.extent.area + extent.area <= self.grain => {
+            Some(last) if !new_layer && last.draw.joins(&draw) && last.extent.area + extent.area <= self.grain => {
                 last.draw.end = draw.end;
                 last.extent.join(&extent);
             }
@@ -553,8 +565,13 @@ pub fn compose(
         ranges,
         out,
     };
+    // what is raised stays below the later children of a stack at the root, such as dialogs
+    let layered = scene.root().filter(|&root| scene.node(root).is_some_and(|n| n.layout == LAYOUT_STACK));
     for at in placed.iter().filter(|at| at.visible) {
         let (Some(node), Some(handle)) = (scene.node(at.id), scene.handle(at.id)) else { continue };
+        if layered == Some(at.parent) {
+            c.work.layers.push([c.work.normal.len(), c.work.raised.len()]);
+        }
         let lift = c.enter(at, node, handle);
         let rect = paint(node, at, looks.get(handle));
         c.add_box(&rect, &lift);
@@ -820,19 +837,33 @@ impl Composer<'_> {
         if out.table.is_none() {
             return;
         }
-        for piece in normal.iter().chain(raised) {
-            let mut draw = piece.draw;
-            if draw.page == BOXES {
-                let Some(range) = &out.boxes else { continue };
-                draw = Draw { page: range.page, start: range.start + draw.start, end: range.start + draw.end };
-            }
-            match out.draws.last_mut() {
-                Some((last, extent)) if last.joins(&draw) => {
-                    last.end = draw.end;
-                    extent.join(&piece.extent);
+        let ends = work.layers.iter().copied().chain([[work.normal.len(), work.raised.len()]]);
+        let mut from = [0; 2];
+        for to in ends {
+            for (i, list) in [normal, raised].into_iter().enumerate() {
+                for piece in &list[from[i].min(list.len())..to[i].min(list.len())] {
+                    out.show(piece);
                 }
-                _ => out.draws.push((draw, piece.extent)),
             }
+            from = to;
+        }
+    }
+}
+
+impl Painted {
+    /// Draw this after what is already in the list.
+    fn show(&mut self, piece: &Piece) {
+        let mut draw = piece.draw;
+        if draw.page == BOXES {
+            let Some(range) = &self.boxes else { return };
+            draw = Draw { page: range.page, start: range.start + draw.start, end: range.start + draw.end };
+        }
+        match self.draws.last_mut() {
+            Some((last, extent)) if last.joins(&draw) => {
+                last.end = draw.end;
+                extent.join(&piece.extent);
+            }
+            _ => self.draws.push((draw, piece.extent)),
         }
     }
 }
@@ -1093,6 +1124,36 @@ mod tests {
         let drawn = stage.drawn();
         assert_eq!(drawn.len(), 3);
         assert_eq!((drawn[2].at, drawn[2].clip), ((100.0, 5.0), NO_CLIP));
+    }
+
+    #[test]
+    fn what_is_raised_stays_in_its_layer() {
+        let mut root = row_root();
+        root.layout = LAYOUT_STACK;
+        let mut page = node(2, 1);
+        page.layout = LAYOUT_ROW;
+        let blue = |mut node: WireNode| {
+            node.color = [0.0, 0.0, node.id as f32 / 255.0, 1.0];
+            node
+        };
+        let scene = scene_of(&[root, page, node(5, 1), node(3, 2), node(4, 2)].map(blue));
+        let mut edits = Edits::default();
+        edits.frame(scene.handle(3).unwrap(), Change::Raise);
+        let mut stage = Stage::new();
+        stage.show(&scene, (150.0, 50.0), &edits);
+        assert_eq!(stage.drawn().iter().map(|d| d.color[2]).collect::<Vec<_>>(), [1, 2, 4, 3, 5]);
+    }
+
+    #[test]
+    fn what_was_given_back_is_written_again() {
+        let (scene, mut stage) = cards(false);
+        let (size, before) = ((300.0, 50.0), stage.drawn());
+        assert!(stage.painted.instances() > 0);
+        stage.painted.clear(&mut stage.ranges);
+        assert!(stage.ranges.unused() && stage.painted.instances() == 0);
+        stage.show(&scene, size, &Edits::default());
+        assert_eq!(stage.drawn(), before);
+        assert_eq!(stage.written(), stage.painted.draws().iter().map(|(d, _)| (d.end - d.start) as usize).sum::<usize>());
     }
 
     #[test]

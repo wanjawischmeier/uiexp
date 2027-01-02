@@ -3,7 +3,10 @@ use super::atlas::Atlas;
 use crate::scene::Handle;
 use std::{
     collections::HashSet,
-    sync::mpsc::{channel, Receiver, Sender},
+    sync::{
+        atomic::AtomicUsize,
+        mpsc::{channel, Receiver, Sender},
+    },
 };
 
 // ---------------------------------------------------------------------------------------
@@ -56,6 +59,16 @@ impl WindowText {
             uploads,
         };
         Some((text, rx))
+    }
+
+    /// How many atlas pages the window has, now and later.
+    pub fn pages(&self) -> Arc<AtomicUsize> {
+        self.atlas.count.clone()
+    }
+
+    /// Drop the shaped runs. The atlas stays, so nothing on screen is affected.
+    pub fn forget_runs(&mut self) {
+        (self.shapes, self.used) = (HashMap::new(), HashMap::new());
     }
 
     /// Changes when the atlas is cleared: everything shaped before is then invalid.

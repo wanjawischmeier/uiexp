@@ -67,6 +67,11 @@ impl View {
         View::default()
     }
 
+    /// Forget everything, until the next `update`.
+    pub fn clear(&mut self, mut retire: impl FnMut(Arc<RegionLayout>)) {
+        self.boxes.drain(..).filter_map(|b| b.content).for_each(|c| retire(c.layout));
+    }
+
     /// Take over what `compose` has just shown, called with what it got and made.
     pub fn update(
         &mut self,

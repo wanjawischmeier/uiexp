@@ -127,6 +127,19 @@ impl RegionCache {
         });
     }
 
+    /// What the layouts take, in bytes.
+    pub fn bytes(&self) -> usize {
+        self.regions.values().flat_map(|r| [&r.content, &r.next]).flatten().map(|l| l.bytes()).sum()
+    }
+
+    /// Drop all layouts. They are asked for again with the next `requests`.
+    pub fn clear(&mut self, mut retire: impl FnMut(Arc<RegionLayout>)) {
+        for region in self.regions.values_mut() {
+            [region.content.take(), region.next.take()].into_iter().flatten().for_each(&mut retire);
+            (region.held, region.requested) = (None, false);
+        }
+    }
+
     fn want(&mut self, handle: Handle, wanted: Inputs, visible: bool) {
         let pass = self.pass;
         let region = self.regions.entry(handle).or_insert(Region {
@@ -290,6 +303,13 @@ mod tests {
         assert_eq!(resize(&mut cache, 200.0), [small[0]]);
         cache.accept(layout(small[0], 1), |_| {});
         assert!(!cache.pending(true));
+
+        // dropped layouts are asked for again
+        assert!(cache.bytes() > 0);
+        cache.clear(|_| {});
+        assert_eq!(cache.bytes(), 0);
+        assert_eq!(resize(&mut cache, 200.0).len(), 2);
+        cache.accept(layout(small[0], 1), |_| {});
 
         // a result from before the atlas was cleared is dropped and asked for again
         let wide = resize(&mut cache, 400.0);

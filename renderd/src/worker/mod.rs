@@ -107,6 +107,16 @@ impl RegionLayout {
         RegionLayout { serial, handle, inputs, epoch, nodes, rects, glyphs }
     }
 
+    /// What it takes in memory.
+    pub fn bytes(&self) -> usize {
+        use std::mem::size_of;
+        size_of::<RegionLayout>()
+            + self.nodes.capacity() * size_of::<ContentNode>()
+            + self.rects.capacity() * size_of::<Rect>()
+            + self.glyphs.glyphs.capacity() * size_of::<text::Glyph>()
+            + self.glyphs.runs.capacity() * size_of::<text::TextRun>()
+    }
+
     /// The index after the subtree of node `i`.
     pub fn after(&self, i: usize) -> usize {
         self.nodes.get(i).map_or(0, |n| n.end as usize).clamp(i + 1, self.nodes.len().max(i + 1))
@@ -126,14 +136,23 @@ pub enum Retired {
     Glyphs(Upload),
     Job(Job),
     Window(Box<Window>),
+    Runs(Arc<Mutex<WindowText>>), // only the shaped runs of it, as its lock may be taken
 }
 
 fn free(retired: Receiver<Retired>) {
     for old in retired {
-        if let Retired::Window(window) = old {
-            let session = window.session;
-            drop(window);
-            log_memory(&format!("after the window of session {session} is freed"));
+        match old {
+            Retired::Window(window) => {
+                let session = window.session;
+                drop(window);
+                log_memory(&format!("after the window of session {session} is freed"));
+            }
+            Retired::Runs(text) => {
+                if let Ok(mut text) = text.lock() {
+                    text.forget_runs();
+                }
+            }
+            _ => {}
         }
     }
 }
